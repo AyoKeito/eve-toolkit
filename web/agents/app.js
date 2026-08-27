@@ -207,10 +207,15 @@ function countChips(group) {
     .join("");
 }
 
+// Escapes quotes too (innerHTML round-tripping does not), since callers interpolate
+// into attribute values like title="...".
 function escapeText(value) {
-  const span = document.createElement("span");
-  span.textContent = value ?? "";
-  return span.innerHTML;
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 // Per-row badges: LOCATOR, STORYLINE, and a plain EPIC ARC badge for mid-arc epic agents.

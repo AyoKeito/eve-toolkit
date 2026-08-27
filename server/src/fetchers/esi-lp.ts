@@ -85,8 +85,10 @@ export async function fetchLpOffers(db: Db): Promise<number> {
   return runFetcher(db, "esi-lp", async () => {
     for (const corp of corps) {
       try {
-        const offers = await esi.getJson<EsiLpOffer[]>(`/latest/loyalty/stores/${corp.corp_id}/offers/?datasource=tranquility`);
-        persist(corp.corp_id, offers);
+        // A 204 / empty-bodied 200 surfaces as null — treat it like an empty offer list
+        // (persist keeps the corp's existing offers) instead of crashing the whole run.
+        const offers = await esi.getJson<EsiLpOffer[] | null>(`/latest/loyalty/stores/${corp.corp_id}/offers/?datasource=tranquility`);
+        persist(corp.corp_id, offers ?? []);
       } catch (error) {
         if (isEsiClientError(error, 400, 404)) continue;
         throw error;

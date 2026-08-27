@@ -329,8 +329,10 @@ export function migrate(db: Db): void {
       ingested_at TEXT NOT NULL
     );
 
-    -- Full victim item list, kept lossless (flag + qty) so the fit fingerprint can be
-    -- recomputed later if the normalization rules change.
+    -- Normalized fitted-module list as ingested (charges/cargo/drones already stripped,
+    -- slots collapsed, flag stored as 0). NOT the raw victim item list: fingerprints
+    -- cannot be recomputed from here if the normalization rules change — re-ingest the
+    -- source archives instead.
     CREATE TABLE IF NOT EXISTS killmail_items(
       killmail_id INTEGER NOT NULL,
       flag INTEGER NOT NULL,

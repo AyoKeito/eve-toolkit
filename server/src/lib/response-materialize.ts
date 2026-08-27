@@ -129,8 +129,11 @@ export function readMaterializedResponse(db: Db, key: string): CachedResponse | 
 
 function csvCell(value: unknown): string {
   const text = value === null || value === undefined ? "" : String(value);
-  const safeText = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
-  return /[",\n\r]|^[=+\-@\t\r]/.test(text) ? `"${safeText.replaceAll('"', '""')}"` : safeText;
+  // Formula-injection guard — but a plain negative number ("-0.53") is data, not a
+  // formula, and apostrophe-prefixing it would corrupt every losing offer's metrics.
+  const formulaRisk = /^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(text);
+  const safeText = formulaRisk ? `'${text}` : text;
+  return /[",\n\r]/.test(text) || formulaRisk ? `"${safeText.replaceAll('"', '""')}"` : safeText;
 }
 
 export function offerRowsToCsv(rows: OfferSummary[]): string {
@@ -324,6 +327,11 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
 
   const groups = new Map<string, { row: SummaryCacheRow; summary: OfferSummary }>();
   for (const row of rows) {
+    const key = groupSignature(row);
+    // Once the page is full, keep scanning for duplicate-store rows of the groups already
+    // kept (they merge into store_count/store_options) but create no new groups. Breaking
+    // outright here dropped the tail duplicates of the limit-th group.
+    if (!groups.has(key) && groups.size >= limit) continue;
     const parsed = row.summary ? (JSON.parse(row.summary) as OfferSummary) : fallbackSummary(row, basis);
     const selectedRatio = ratioForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis);
     parsed.flags = currentFlags(row);
@@ -334,7 +342,6 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
     parsed.access_risk_tier = normalizeRiskTier(
       (parsed.access_risk_tier ?? row.access_risk_tier) as RiskTier
     ) as OfferSummary["access_risk_tier"];
-    const key = groupSignature(row);
     const existing = groups.get(key);
     if (!existing) {
       parsed.store_count = 1;
@@ -349,7 +356,6 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
       existing.summary.detail_summary.store.storeCount = storeOptions.length;
       existing.summary.detail_summary.store.storeNames = storeOptions.map((option) => option.corp_name).join(", ");
     }
-    if (groups.size >= limit) break;
   }
 
   return [...groups.values()].slice(0, limit).map(({ summary }, index) => ({ ...summary, rank: index + 1 }));
