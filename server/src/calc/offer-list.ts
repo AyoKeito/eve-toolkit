@@ -433,7 +433,8 @@ function listCachedOfferCalcs(
   let offset = 0;
   const chunkSize = Math.max(250, wanted * 10);
 
-  while ((shouldGroup ? groups.size : rows.length) < wanted) {
+  let done = false;
+  while (!done) {
     const ids = cachedCandidateIds(db, query, maxRiskTier, sortBy, sortDir, chunkSize, offset);
     if (ids.length === 0) break;
     offset += ids.length;
@@ -444,11 +445,25 @@ function listCachedOfferCalcs(
       if (seen.has(offerId)) continue;
       seen.add(offerId);
       const row = calculateOffer(db, offerId, query, memo);
-      if (row && rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo)) {
-        if (shouldGroup) addGroupedRow(groups, row);
-        else rows.push(row);
+      // Duplicate-store rows sort adjacently (identical economics tie on every sort key),
+      // so once `wanted` groups exist keep merging the trailing duplicates of the last
+      // group and stop at the first row of any other signature. Stopping the moment
+      // groups.size reached `wanted` dropped the final group's remaining stores.
+      if (shouldGroup && groups.size >= wanted && (!row || !groups.has(offerEconomicsSignature(row)))) {
+        done = true;
+        break;
       }
-      if ((shouldGroup ? groups.size : rows.length) >= wanted) break;
+      if (row && rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo)) {
+        if (shouldGroup) {
+          addGroupedRow(groups, row);
+        } else {
+          rows.push(row);
+          if (rows.length >= wanted) {
+            done = true;
+            break;
+          }
+        }
+      }
     }
   }
 

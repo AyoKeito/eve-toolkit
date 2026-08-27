@@ -133,11 +133,13 @@ async function fetchAllOrderPages(esi: EsiClient, typeId: number): Promise<Fetch
 
   while (true) {
     const url = `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&type_id=${typeId}&page=${page}`;
-    const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[]>(url);
+    // ESI occasionally answers 204 / an empty-bodied 200, which the client surfaces as
+    // data=null — treat it as an empty page instead of crashing the whole price run.
+    const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url);
     pages += 1;
     if (xPages !== null) totalPages = xPages;
-    orders.push(...rows);
-    if (rows.length < 1000) break;
+    if (rows) orders.push(...rows);
+    if (!rows || rows.length < 1000) break;
     if (totalPages !== null && page >= totalPages) break;
     page += 1;
   }
@@ -255,8 +257,9 @@ function bucketKnownOrders(ordersByType: Map<number, EsiOrder[]>, knownTypeIds: 
 
 async function fetchRegionBulkPage(esi: EsiClient, page: number): Promise<{ rows: EsiOrder[]; xPages: number | null }> {
   const url = `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=${page}`;
-  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[]>(url);
-  return { rows, xPages };
+  // A 204 / empty-bodied 200 surfaces as data=null — an empty page, not a crash.
+  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url);
+  return { rows: rows ?? [], xPages };
 }
 
 async function fetchPricesRegionBulk(db: Db, esi: EsiClient, typeIds: number[]): Promise<FetchPricesResult> {

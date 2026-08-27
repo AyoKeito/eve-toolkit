@@ -209,6 +209,7 @@ export async function importMissionsFromSeed(db: Db, dir = defaultSeedDir): Prom
       imported_at=excluded.imported_at
   `);
   const deleteArcMissions = db.prepare("DELETE FROM missions WHERE arc_id=?");
+  const deleteMission = db.prepare("DELETE FROM missions WHERE mission_id=?");
   const deleteArcLinks = db.prepare("DELETE FROM mission_links WHERE arc_id=?");
   const insertLink = db.prepare(
     "INSERT OR IGNORE INTO mission_links(arc_id, from_mission_id, to_mission_id, label) VALUES (?, ?, ?, ?)"
@@ -290,6 +291,11 @@ export async function importMissionsFromSeed(db: Db, dir = defaultSeedDir): Prom
       summary.arcs += 1;
 
       for (const mission of arc.missions ?? []) {
+        // deleteArcMissions only clears missions still assigned to THIS arc. A mission that
+        // moved here from another arc's seed file still has its old row (and its cascading
+        // pockets/objective items) — delete it explicitly so the child inserts below don't
+        // collide with the leftovers.
+        deleteMission.run(mission.mission_id);
         insertMission.run(
           mission.mission_id,
           arc.arc_id,

@@ -42,7 +42,9 @@ export function deriveOfferMetrics(rows, lpPerHourValue, basisValue = "best") {
     lpPerHour > 0 && bestBasis?.value != null
       ? round2(bestBasis.value * lpPerHour)
       : null;
-  const totalLpVolume = sumBy(list, (row) => row.lp_cost, (row) => row.runs ?? 1);
+  // row.lp_cost is already the all-runs total (per-run cost * runs server-side),
+  // so no runs multiplier here — mirrors totalIskVolume below.
+  const totalLpVolume = sumBy(list, (row) => row.lp_cost);
   const totalIskVolume = sumBy(list, (row) => row.capital_required ?? row.isk_cost);
   const flaggedRows = list.filter((row) => Array.isArray(row.flags) && row.flags.length > 0);
   const strongRows = flaggedRows.filter((row) => row.flags.some((flag) => flag.severity === "strong"));

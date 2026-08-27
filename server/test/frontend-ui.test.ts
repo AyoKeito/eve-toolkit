@@ -60,7 +60,8 @@ test("deriveOfferMetrics returns desktop metric-strip values from loaded rows", 
   assert.equal(metrics.bestPatient?.isk_per_lp_patient, 4128.77);
   assert.equal(metrics.bestIskPerHour, 123863100);
   assert.equal(metrics.medianIskPerLp, 3985.48);
-  assert.equal(metrics.totalLpVolume, 510000);
+  // lp_cost rows arrive from the API as all-runs totals, so LP volume is a plain sum.
+  assert.equal(metrics.totalLpVolume, 330000);
   assert.equal(metrics.totalIskVolume, 1200000000);
   assert.deepEqual(metrics.priceHealth, { label: "Watch", tone: "warn", note: "1 flagged row" });
 });

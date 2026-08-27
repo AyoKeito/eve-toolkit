@@ -596,7 +596,9 @@ function capitalPerRun(
 ): number {
   // Budget capital uses the ME-reduced materials (matching displayed build_cost); the BPC
   // opportunity cost is not ISK the player fronts, so it stays out of the affordable-runs math.
-  const { targets, materials, baseMaterials } = buildTargetsAndMaterials(db, products, 1, memo, "base", facility.meMult);
+  // Build for the row's actual variant: a (sell) row never buys build materials, so capping
+  // its affordable runs against the base variant's build cost would hide affordable rows.
+  const { targets, materials, baseMaterials } = buildTargetsAndMaterials(db, products, 1, memo, variant, facility.meMult);
   let inputCost = 0;
   for (const item of required) {
     inputCost += lineCost(db, item.type_id, item.type_name, item.quantity, "sell", memo).walk.total_value;
