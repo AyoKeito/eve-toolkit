@@ -3,12 +3,13 @@
   "title": "BEARS PVE Guide",
   "author": "BEARS Community",
   "url": "https://docs.google.com/document/d/1qcqJlUdPuBUYtpuwQcqoAATOm4VuvhPoEoDrsoVGdew/",
-  "updated": "2026-05-04",
+  "updated": "2026-09-22",
   "dedication": "You will be missed but never forgotten my friend"
  },
  "intro": [
   "Your time is worth more than the wrecks on the field. Blitzing is about chaining missions and completing them as efficiently as possible, prioritising engagement and momentum over the tangible loot you'd get from looting and salvaging.",
-  "Blitzing focuses on speed, flow, and staying in the action. The only exceptions are Burner wrecks and Zor, as they have a chance to drop faction modules or high-value implants that justify the brief pause to loot them."
+  "Blitzing focuses on speed, flow, and staying in the action. The only exceptions are Burner wrecks and Zor, as they have a chance to drop faction modules or high-value implants that justify the brief pause to loot them.",
+  "There's no single 'correct' way to run missions. Full clears, looting, and salvaging are all valid approaches. What we highlight here is simply a different philosophy - one built around efficiency, pace, and maintaining high engagement throughout your mission running."
  ],
  "extras": {
   "location_advice": {
@@ -666,6 +667,40 @@
        "eft": "[Caldari Navy Hookbill, Team Hookbill]\nBallistic Control System II\nBallistic Control System II\nAstro-Inertial Compact Missile Guidance Computer\nAstro-Inertial Compact Missile Guidance Computer\n5MN Cold-Gas Enduring Microwarpdrive\nPeripheral Compact Target Painter\nPolarized Rocket Launcher\nPolarized Rocket Launcher\nPolarized Rocket Launcher\nSmall Bay Loading Accelerator I\nSmall Hydraulic Bay Thrusters I\nSmall Rocket Fuel Cache Partition I\nCaldari Navy Mjolnir Rocket x2664\nMissile Range Script x2\nCaldari Navy Inferno Rocket x3000\nCaldari Navy Nova Rocket x822"
       }
      ]
+    },
+    {
+     "id": "teams-hookbill-ecm",
+     "name": "Anomic Team Hookbill (ECM Strategy)",
+     "enemy": "Any Team burner (Enyo / Hawk / Jaguar / Vengeance) - ECM alternative covering all four Team missions",
+     "variants": [
+      {
+       "id": "hookbill-ecm",
+       "label": "Caldari Navy Hookbill (ECM)",
+       "ship": "Caldari Navy Hookbill",
+       "tier": "alt",
+       "author": "bears",
+       "cost": null,
+       "missions_to_profit": null,
+       "quick": {
+        "orbit": "Keep at range 34 km on the main burner",
+        "ammo": [
+         "Caldari Navy Scourge Light Missile",
+         "Caldari Navy Inferno Light Missile",
+         "Caldari Navy Nova Light Missile",
+         "Caldari Navy Mjolnir Light Missile"
+        ],
+        "note": "Jam both logistics frigates until they turn away, then kill the unsupported burner - works for all four Team missions."
+       },
+       "instructions": [
+        "On entering the mission, set Keep at Range to 34 km (34,000 m) against the main Burner target.",
+        "Apply the mission-appropriate ECM to each logistics frigate until it is successfully jammed. Once jammed, the logistics frigate will turn around and return towards its original position. Because both you and the Burner target are moving at speed, the logistics frigates should be unable to catch back up and resume repairs.",
+        "After both logistics frigates have been successfully jammed and forced away, begin firing on the main Burner target. Maintain range, continue applying damage until it is destroyed, and then loot the wreck.",
+        "ECM and ammunition by burner target: Enyo - Green (Gallente) ECM, deal Explosive; Hawk - Blue (Caldari) ECM, deal EM; Jaguar - Red (Minmatar) ECM, deal Kinetic; Vengeance - Yellow (Amarr) ECM, deal Thermal."
+       ],
+       "warnings": [],
+       "eft": "[Caldari Navy Hookbill, Team Hookbill ECM]\nPhotonic Upgraded Co-Processor\nBallistic Control System II\nPeripheral Compact Target Painter\nFZ-3a Enduring Gravimetric ECM\n5MN Quad LiF Restrained Microwarpdrive\nGravimetric ECM II\nSmall Compact Pb-Acid Cap Battery\nArbalest Compact Light Missile Launcher\nArbalest Compact Light Missile Launcher\nArbalest Compact Light Missile Launcher\nSmall Warhead Flare Catalyst I\nSmall Processor Overclocking Unit I\nSmall Warhead Rigor Catalyst I\nCaldari Navy Scourge Light Missile x1500\nCaldari Navy Inferno Light Missile x1500\nCaldari Navy Nova Light Missile x1500\nCaldari Navy Mjolnir Light Missile x1500\nMagnetometric ECM II x1\nRadar ECM II x1\nUmbra Scoped Radar ECM x1\nEnfeebling Scoped Ladar ECM x1\nHypnos Scoped Magnetometric ECM x1\nLadar ECM II x1"
+      }
+     ]
     }
    ]
   },
@@ -894,9 +929,9 @@
      "enemy": "Burner Daredevil",
      "variants": [
       {
-       "id": "harpy",
-       "label": "Harpy",
-       "ship": "Harpy",
+       "id": "hawk",
+       "label": "Hawk",
+       "ship": "Hawk",
        "tier": "standard",
        "author": "bears",
        "cost": null,
@@ -904,15 +939,16 @@
        "quick": {
         "orbit": null,
         "ammo": [
-         "Null S"
+         "Nova Rage Rocket",
+         "Federation Navy Tungsten Charge S"
         ],
-        "note": null
+        "note": "New build (22/09/2026), currently in validation."
        },
        "instructions": [
-        "Enter the mission and approach the Daredevil. Activate the Guns and Web and wait for the Daredevil to explode."
+        "Enter the mission and approach the Daredevil. Activate the Rockets, Gun and Webs and wait for the Daredevil to explode."
        ],
        "warnings": [],
-       "eft": "[Harpy, Agent Serpentis]\nMagnetic Field Stabilizer II\nMagnetic Field Stabilizer II\nFourier Compact Tracking Enhancer\nGistum C-Type Medium Shield Booster\nSmall Compact Pb-Acid Cap Battery\nFederation Navy Stasis Webifier\nGistum A-Type Kinetic Shield Amplifier\nLight Neutron Blaster II\nLight Neutron Blaster II\nLight Neutron Blaster II\nLight Neutron Blaster II\nSmall Hybrid Locus Coordinator II\nSmall Hybrid Locus Coordinator II\nNull S x2632"
+       "eft": "[Hawk, Agent Serp V6]\nCrosslink Compact Ballistic Control System\nCrosslink Compact Ballistic Control System\nGistum C-Type Kinetic Shield Amplifier\nGistum C-Type Medium Shield Booster\nSmall Compact Pb-Acid Cap Battery\nDread Guristas Stasis Webifier\nDread Guristas Stasis Webifier\nRocket Launcher II\nRocket Launcher II\nRocket Launcher II\nRocket Launcher II\n75mm Gatling Rail II\nSmall Rocket Fuel Cache Partition II\nSmall Warhead Flare Catalyst II\nNova Rage Rocket x4864\nFederation Navy Tungsten Charge S x200"
       }
      ]
     }
@@ -1023,6 +1059,30 @@
        "eft": "[Vagabond, Blood Raiders Base]\nCapacitor Flux Coil II\nCapacitor Flux Coil II\nGyrostabilizer II\nGyrostabilizer II\nTracking Enhancer II\nRepublic Fleet Large Cap Battery\nMultispectrum Shield Hardener II\nMultispectrum Shield Hardener II\nPith X-Type Large Shield Booster\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\nRapid Light Missile Launcher II\nMedium Capacitor Control Circuit II\nMedium Capacitor Control Circuit II\nHail M x4220\nRepublic Fleet Phased Plasma M x4710\nInferno Fury Light Missile x4900"
       },
       {
+       "id": "deimos",
+       "label": "Deimos (alt)",
+       "ship": "Deimos",
+       "tier": "alt",
+       "author": "bears",
+       "cost": null,
+       "missions_to_profit": null,
+       "quick": {
+        "orbit": "Keep at range 5000 on Sentinels, 7500 on Ashimmu",
+        "ammo": [
+         "Caldari Navy Antimatter Charge M",
+         "Federation Navy Antimatter Charge M"
+        ],
+        "note": null
+       },
+       "instructions": [
+        "Mission plan: kill both Sentinels and then the Ashimmu.",
+        "Sentinel x2 - Keep at range 5000, overheat the stasis web for 1-2 cycles to capture the Sentinel, and fire.",
+        "Ashimmu - Keep at range 7500, web and fire."
+       ],
+       "warnings": [],
+       "eft": "[Deimos, Blood Base]\nMedium Armor Repairer II\nMedium Armor Repairer II\nReactive Armor Hardener\nMultispectrum Energized Membrane II\nEM Armor Hardener II\nExplosive Armor Hardener II\n10MN Afterburner II\nRepublic Fleet Large Cap Battery\nRepublic Fleet Large Cap Battery\nShadow Serpentis Stasis Webifier\nDual 150mm Railgun II\nDual 150mm Railgun II\nDual 150mm Railgun II\nDual 150mm Railgun II\nDual 150mm Railgun II\nMedium Hybrid Burst Aerator II\nMedium Auxiliary Nano Pump I\nFederation Navy Antimatter Charge M x800\nCaldari Navy Antimatter Charge M x4000"
+      },
+      {
        "id": "xvassilov-vagabond-blood-raider-base",
        "label": "Vagabond - Blood Raider Base (advanced)",
        "ship": "Vagabond",
@@ -1080,6 +1140,54 @@
        ],
        "warnings": [],
        "eft": "[Vagabond, Guristas Base]\nDamage Control II\nCapacitor Flux Coil II\nCapacitor Flux Coil II\nCapacitor Flux Coil II\nCapacitor Flux Coil II\nDomination X-Large Shield Booster\nFederation Navy 10MN Afterburner\nFederation Navy Stasis Webifier\nFederation Navy Stasis Webifier\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\n220mm Vulcan AutoCannon II\nRapid Light Missile Launcher II\nMedium Semiconductor Memory Cell II\nMedium Capacitor Control Circuit II\nAcolyte II x5\nRepublic Fleet EMP M x10800\nMjolnir Precision Light Missile x5020"
+      },
+      {
+       "id": "phantom-ishtar",
+       "label": "Ishtar (alt)",
+       "ship": "Ishtar",
+       "tier": "alt",
+       "author": "Phantom_6_",
+       "cost": null,
+       "missions_to_profit": null,
+       "quick": {
+        "orbit": null,
+        "ammo": [
+         "Acolyte II",
+         "Hobgoblin II"
+        ],
+        "note": "6 waves - 3 Dragonflies then 3 Mantis, repeated. Reset the Reactive Armor Hardener between waves."
+       },
+       "instructions": [
+        "6 Waves - 3 Dragonflies > 3 Mantis > Repeat. Reset the Reactive Armor hardener between waves.",
+        "Dragonflies: upon warp in and each wave of dragonflies keep drones inside the drone hangar. Activate all of your modules and approach any of the three dragonflies. Once you have solid aggro, put out Acolytes and kill each.",
+        "Mantis: approach one, deploy Hobgoblins, kill and repeat."
+       ],
+       "warnings": [],
+       "eft": "[Ishtar, Guristas Base]\nThermal Armor Hardener II\nMedium Armor Repairer II\nMedium Armor Repairer II\nReactive Armor Hardener\nDrone Damage Amplifier II\nDrone Damage Amplifier II\nRepublic Fleet Large Cap Battery\nStasis Webifier II\nStasis Webifier II\n10MN Afterburner II\nSmall Focused Beam Laser II\nSmall Focused Beam Laser II\nSmall Focused Beam Laser II\nSmall Focused Beam Laser II\nMedium Explosive Armor Reinforcer II\nMedium Auxiliary Nano Pump II\nHobgoblin II x34\nAcolyte II x35\nStandard S x4"
+      },
+      {
+       "id": "phantom-vni",
+       "label": "Vexor Navy Issue (alt)",
+       "ship": "Vexor Navy Issue",
+       "tier": "alt",
+       "author": "Phantom_6_",
+       "cost": null,
+       "missions_to_profit": null,
+       "quick": {
+        "orbit": null,
+        "ammo": [
+         "Acolyte II",
+         "Hammerhead II"
+        ],
+        "note": "6 waves - 3 Dragonflies then 3 Mantis, repeated. Reset the Reactive Armor Hardener between waves."
+       },
+       "instructions": [
+        "6 Waves - 3 Dragonflies > 3 Mantis > Repeat. Reset the Reactive Armor hardener between waves.",
+        "Dragonflies: upon warp in and each wave of dragonflies keep drones inside the drone hangar. Activate all of your modules and approach any of the three dragonflies. Once you have solid aggro, put out Acolytes and kill each.",
+        "Mantis: approach one, deploy Hammerheads, kill and repeat."
+       ],
+       "warnings": [],
+       "eft": "[Vexor Navy Issue, Base - Guristas]\nMultispectrum Energized Membrane II\nMultispectrum Energized Membrane II\nMedium Armor Repairer II\nMedium Armor Repairer II\nReactive Armor Hardener\nDrone Damage Amplifier II\nRepublic Fleet Large Cap Battery\nStasis Webifier II\nStasis Webifier II\nOmnidirectional Tracking Link II\nSmall Focused Beam Laser II\nSmall Focused Beam Laser II\nSmall Focused Beam Laser II\nMedium Explosive Armor Reinforcer II\nMedium Capacitor Control Circuit II\nMedium Capacitor Control Circuit II\nHammerhead II x10\nAcolyte II x20\nStandard S x3\nOptimal Range Script x1"
       },
       {
        "id": "xvassilov-vagabond-gurista-base",
@@ -1525,7 +1633,9 @@
   "Vagabond": 11999,
   "Deimos": 12023,
   "Cerberus": 11993,
+  "Ishtar": 12005,
   "Enyo": 12044,
+  "Vexor Navy Issue": 17843,
   "Nergal": 52250,
   "Hawk": 11379,
   "Jaguar": 11400,
