@@ -1,3 +1,8 @@
+# NOTE (2026-09-06): eve-lp is now deployed as Portainer stack "eve" (stack id 65, restart: always).
+# Do NOT `docker compose up` this file on skyfall — it would fight the stack for the eve-lp name.
+# This file is kept for local dev and as the build recipe. To ship a code change:
+#   docker build -t eve-lp-store-calculator:local .   # then Portainer > Stacks > eve > Update the stack
+
 services:
   eve-lp:
     build:
