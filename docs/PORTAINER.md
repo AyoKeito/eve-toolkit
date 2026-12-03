@@ -112,16 +112,30 @@ Portainer:
 tail -f /app/logs/scheduler.log
 ```
 
-Expected scheduler cadence:
+Expected scheduler cadence (UTC; EVE downtime starts at 11:00):
 
 ```text
-startup-warmup   once when the server process begins
-esi-prices-hot   every 15 minutes
-esi-prices-cold  hourly at minute 7
-esi-lp           daily at 11:10
-esi-history      daily at 11:20
-snapshot         daily at 11:45
-vacuum           monthly at 03:00 UTC on the 1st
+startup-warmup       once when the server process begins
+esi-prices-hot       every 15 minutes
+compute-debounced    every 2 minutes (recomputes only when data changed)
+fetcher-catch-up     hourly at minute 25, except 11:25
+esi-prices-cold      hourly at minute 53
+snapshot             daily at 11:51
+sde-refresh          daily at 12:03
+esi-lp               daily at 12:09
+esi-adjusted-prices  daily at 12:13
+esi-history          daily at 12:17
+killmails            daily at 12:37
+esi-contracts        daily at 13:07
+vacuum               monthly at 03:13 on the 1st
+```
+
+`fetcher-catch-up` reruns one of the five daily fetchers (`esi-lp`, `esi-adjusted-prices`, `esi-history`, `killmails`, `esi-contracts`) when its last run failed or its slot passed without a successful run, and reruns `killmails` while days in its window are due. It takes the same per-job lock as the scheduled run and logs `catch_up_skip` when that run is still going; the startup warmup takes the same locks and logs `warmup_skip`. A job that starts more than a second after its slot logs `late` with `late_ms`. A slot dropped because the process was blocked for more than 10 minutes logs `missed`. For a daily fetcher the next catch-up reruns it within the hour. `esi-prices-hot` and `esi-prices-cold` run again at their next 15-minute or hourly slot. A missed `snapshot`, `sde-refresh` or `vacuum` waits for its next slot: the next day, or the next month for `vacuum`.
+
+`killmails` keeps the last `KILLMAILS_WINDOW_DAYS` (default and maximum 90) archive days complete, reading at most 7 due days per run, newest first. The older `KILLMAILS_BACKFILL_DAYS` is no longer read: it meant days back per run, and an older `.env.example` set it to 1. If it is still set in the stack, the fetcher logs `retired_env_ignored` and carries on with the 90-day window; remove it when convenient. Progress is in the `killmail_days` table. A day EVE-Ref has not published stays `pending` and every run asks for it again. After three 404s for a day that ended more than seven days ago it becomes `missing`: it is listed in the fetcher's `last_warning_msg` on every run and asked for once a day until it leaves the 90-day window. A download error (5xx, dropped connection, corrupt archive) fails the run and keeps the day `pending`. The next run retries it; after a second error the day waits 2 hours, then 4, 8 and 16, then a day between tries:
+
+```bash
+docker exec eve-lp sqlite3 /app/data/lp.db "SELECT day, status, attempts, next_attempt_at, last_error FROM killmail_days WHERE status != 'ingested' ORDER BY day;"
 ```
 
 Each job writes `start` and then either `success` or `failure` to `/app/logs/scheduler.log`. Public HTTP `4xx` and `5xx` responses write one JSON line to `/app/logs/http-problems.log` with `request_id`, optional `client_id`, method, URL, status, duration, IP, user agent, and referrer. The LP, price, and history fetchers also update `fetcher_status`. When a run succeeds but keeps old rows for some items because ESI sent an empty body, `last_warning_msg` lists them and `/api/health` shows `fetcher_partial:<name>` until the next clean run. More than 5% of a run's items empty fails the run.

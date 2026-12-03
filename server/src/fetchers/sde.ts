@@ -855,6 +855,9 @@ export interface SdeRefreshResult {
 // import was written by an older importer, in which case that build is re-imported
 // (reimportRecordedBuild). On a new build, or when the remote build can't be determined and
 // we can't safely skip, we force a fresh download + import and prune superseded archives.
+// Neither path moves to a lower build than the one imported: a lower number from the HEAD fails
+// the run before the download, and importSde refuses a downloaded archive older than the
+// imported build (or without a build number) before writing anything.
 export async function refreshSde(appDb: Db, options: OpenSdeArchiveOptions = {}): Promise<SdeRefreshResult> {
   const record = readSdeImportRecord(appDb);
   const previousBuild = record?.buildNumber ?? null;
@@ -866,7 +869,13 @@ export async function refreshSde(appDb: Db, options: OpenSdeArchiveOptions = {})
     const summary = await reimportRecordedBuild(appDb, record, options);
     return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, pruned: [], summary };
   }
-  const summary = await importSde(appDb, { ...options, forceDownload: true });
+  if (previousBuild !== null && latestBuild !== null && latestBuild < previousBuild) {
+    throw new Error(
+      `CCP's latest SDE is build ${latestBuild}, older than the imported build ${previousBuild}; ` +
+        "refusing to move to an older SDE"
+    );
+  }
+  const summary = await importSde(appDb, { ...options, forceDownload: true, minimumBuild: previousBuild ?? undefined });
   const pruned = pruneCachedArchives(options);
   return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, pruned, summary };
 }

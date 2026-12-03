@@ -168,10 +168,20 @@ export function killmailsWarzoneRegions(): number[] {
   return parseRegionCsv(process.env.KILLMAILS_WARZONE_REGIONS, WARZONE_REGION_DEFAULTS);
 }
 
-/** How many days back (ending yesterday UTC) the killmail fetcher pulls per run.
- * 1 = just yesterday; larger values warm up history or recover missed days. */
-export function killmailsBackfillDays(): number {
-  return clamp(parseIntegerEnv("KILLMAILS_BACKFILL_DAYS", 1), 1, 90);
+/** How many days (ending with the newest finished day the EVE-Ref archive holds) the killmail
+ * fetcher keeps complete. Every day in that window that was not ingested yet is read, so a
+ * missed run or an archive that was late is backfilled. Capped at 90, the killmail retention.
+ *
+ * The retired KILLMAILS_BACKFILL_DAYS is deliberately not read. It meant "days back per run"
+ * and old example files set it to 1; read as a window size, that leftover value would limit
+ * the window to yesterday and stop every backfill. */
+export function killmailsWindowDays(): number {
+  return clamp(parseIntegerEnv("KILLMAILS_WINDOW_DAYS", 90), 1, 90);
+}
+
+/** True while the retired KILLMAILS_BACKFILL_DAYS is still set; the killmail fetcher logs it. */
+export function retiredKillmailsBackfillDaysSet(): boolean {
+  return (process.env.KILLMAILS_BACKFILL_DAYS ?? "").trim() !== "";
 }
 
 export function loadConfig(options: RuntimeConfigOptions = {}): RuntimeConfig {

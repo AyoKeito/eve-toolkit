@@ -151,7 +151,7 @@ test("a mirrored write through runFetcher invalidates the snapshot (warmup/CLI s
   // Warmup and write CLIs invoke fetchers directly, bypassing markComputeDirty. The
   // fetcher shell must still bump the data version, or the live path serves the stale
   // snapshot until the next scheduled ingest (the regression this guards).
-  await runFetcher(db, "test-prices", async () => {
+  await runFetcher(db, "test-prices", { feedsCalc: true }, async () => {
     db.prepare("UPDATE prices SET sell_min=? WHERE type_id=?").run(9_999_999, 100);
   });
   const after = getMarketSnapshot(db);

@@ -1,12 +1,12 @@
 import path from "node:path";
-import cron from "node-cron";
+import cron, { type ScheduledTask as CronTask, type TaskContext, type TaskOptions } from "node-cron";
 import { computeDebounceMs, dataDir, loadConfig } from "../config.js";
 import { countRows, type Db } from "../db.js";
 import { recomputeAndPersist } from "../calc/ratio.js";
 import { fetchAdjustedPrices } from "../fetchers/esi-adjusted-prices.js";
 import { fetchContracts } from "../fetchers/esi-contracts.js";
 import { fetchHistory } from "../fetchers/esi-history.js";
-import { fetchKillmails } from "../fetchers/killmails.js";
+import { countOutstandingKillmailDays, fetchKillmails } from "../fetchers/killmails.js";
 import { fetchLpOffers } from "../fetchers/esi-lp.js";
 import { fetchPrices } from "../fetchers/esi-prices.js";
 import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty } from "../lib/compute-generation.js";
@@ -14,6 +14,16 @@ import { tryAcquireRefreshLock, type RefreshLockOwner } from "../lib/refresh-loc
 import { importSde, refreshSde } from "../fetchers/sde.js";
 import { purgeMissionsAgentsEdge } from "../lib/cloudflare-purge.js";
 import { createSchedulerLogger, runLoggedJob, type SchedulerLogger } from "./scheduler-log.js";
+import {
+  catchUpDecision,
+  cronMissedExecutionToleranceMs,
+  fetcherSchedule,
+  lateStartLogThresholdMs,
+  maintenanceSchedule,
+  type CatchUpDecision,
+  type MaintenanceJob,
+  type ScheduledFetcher
+} from "./schedule.js";
 import { runSnapshot } from "./snapshot.js";
 
 interface ScheduledTask {
@@ -44,12 +54,21 @@ interface StartupWarmupDeps {
 }
 
 interface StartupWarmupOptions {
+  /**
+   * Directory holding the per-job scheduler locks (dataDir in production). Each warmup fetch
+   * takes the same lock as that fetcher's scheduled run and the catch-up, so the three never
+   * run the same fetcher at once.
+   */
+  lockRoot: string;
   deps?: StartupWarmupDeps;
   nowMs?: number;
+  logger?: SchedulerLogger;
 }
 
 interface StartupWarmupResult {
   ran: string[];
+  /** Warmup fetches left to a scheduled run or the catch-up that held the fetcher's lock. */
+  skipped: string[];
   recomputedRows: number | null;
 }
 
@@ -58,13 +77,6 @@ interface DebouncedComputeOptions {
   lockDir?: string;
   nowMs?: number;
   recomputeAndPersist?: (db: Db) => number;
-}
-
-interface FetchJob {
-  cron: string;
-  job: string;
-  run: (db: Db) => Promise<unknown>;
-  markDirty: boolean;
 }
 
 const fetcherFreshnessMs = {
@@ -105,101 +117,151 @@ function fetcherNeedsWarmup(db: Db, name: keyof typeof fetcherFreshnessMs, nowMs
   return !Number.isFinite(lastSuccessMs) || nowMs - lastSuccessMs > fetcherFreshnessMs[name];
 }
 
-// A fetcher is failing when its most recent attempt errored (error newer than the
-// last success). Used by the hourly catch-up so a transient ESI outage during the
-// once-a-day fetch window doesn't cost a full extra day of staleness.
-function fetcherIsFailing(db: Db, name: string): boolean {
+/** How the scheduler runs each fetcher it owns. */
+const fetcherRunners: Record<ScheduledFetcher, (db: Db) => Promise<unknown>> = {
+  "esi-prices-hot": (db) => fetchPrices(db, "hot"),
+  "esi-prices-cold": (db) => fetchPrices(db, "cold"),
+  "esi-lp": (db) => fetchLpOffers(db),
+  "esi-adjusted-prices": (db) => fetchAdjustedPrices(db),
+  "esi-history": (db) => fetchHistory(db),
+  killmails: (db) => fetchKillmails(db),
+  "esi-contracts": (db) => fetchContracts(db)
+};
+
+function parseTimestampMs(value: string | null | undefined, column: string, name: string): number | null {
+  if (value === null || value === undefined) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw new Error(`fetcher_status.${column} for ${name} is not a timestamp: ${value}`);
+  return ms;
+}
+
+function readFetcherRunState(db: Db, name: ScheduledFetcher, nowMs: number) {
   const row = db.prepare("SELECT last_success, last_error_at FROM fetcher_status WHERE name=?").get(name) as
     | { last_success: string | null; last_error_at: string | null }
     | undefined;
-  if (!row?.last_error_at) return false;
-  if (!row.last_success) return true;
-  return Date.parse(row.last_error_at) > Date.parse(row.last_success);
+  return {
+    lastSuccessMs: parseTimestampMs(row?.last_success, "last_success", name),
+    lastErrorMs: parseTimestampMs(row?.last_error_at, "last_error_at", name),
+    outstandingWork: name === "killmails" ? countOutstandingKillmailDays(db, nowMs) : 0
+  };
 }
 
-type FetcherCatchUpDeps = Pick<StartupWarmupDeps, "fetchLpOffers" | "fetchHistory"> & {
-  // Optional so existing callers/tests that only inject lp/history still type-check;
-  // the killmails/contracts branches fall back to the real fetcher.
-  fetchKillmails?: (db: Db) => Promise<unknown>;
-  fetchContracts?: (db: Db) => Promise<unknown>;
-};
+export interface FetcherCatchUpOptions {
+  /** Directory holding the per-job scheduler locks (dataDir in production). */
+  lockRoot: string;
+  /** Clock for the catch-up decision; tests pin it. */
+  nowMs?: number;
+  /** Replaces the real fetchers (tests). A due fetcher without a runner here uses the real one. */
+  runners?: Partial<Record<ScheduledFetcher, (db: Db) => Promise<unknown>>>;
+  logger?: SchedulerLogger;
+}
 
-// Retry the daily fetchers between their scheduled runs while they are failing.
-// Hot/cold prices retry on their own 15m/1h cadence and are deliberately excluded.
-const defaultFetcherCatchUpDeps: FetcherCatchUpDeps = {
-  fetchLpOffers,
-  fetchHistory,
-  fetchKillmails,
-  fetchContracts
-};
+export interface FetcherCatchUpRun {
+  fetcher: ScheduledFetcher;
+  decision: CatchUpDecision;
+  outcome: "ran" | "failed" | "skipped-lock-busy";
+}
 
-export async function runFetcherCatchUp(db: Db, options: { deps?: FetcherCatchUpDeps } = {}): Promise<string[]> {
-  const deps = options.deps ?? defaultFetcherCatchUpDeps;
-  const ran: string[] = [];
+/**
+ * Hourly catch-up for the fetchers that run once a day (see schedule.ts for the rules). A due
+ * fetcher runs under the same per-job lock as its scheduled run, so the two never overlap: if
+ * the scheduled run is still going, the catch-up skips it. One fetcher failing does not stop
+ * the others; the first error is rethrown at the end so the scheduler log records the catch-up
+ * as failed (each fetcher has already recorded its own failure in fetcher_status).
+ */
+export async function runFetcherCatchUp(db: Db, options: FetcherCatchUpOptions): Promise<FetcherCatchUpRun[]> {
+  const nowMs = options.nowMs ?? Date.now();
+  const runs: FetcherCatchUpRun[] = [];
   const errors: unknown[] = [];
 
-  if (fetcherIsFailing(db, "esi-lp")) {
+  for (const entry of fetcherSchedule) {
+    const decision = catchUpDecision(entry.catchUp, readFetcherRunState(db, entry.job, nowMs), nowMs);
+    if (!decision.due) continue;
+
+    const lock = await tryAcquireRefreshLock({
+      job: `scheduler:fetcher-catch-up:${entry.job}`,
+      lockDir: jobLockDir(options.lockRoot, entry.job)
+    });
+    if (!lock.acquired) {
+      options.logger?.write({
+        component: "scheduler",
+        job: "fetcher-catch-up",
+        event: "catch_up_skip",
+        fetcher: entry.job,
+        reason: "refresh_lock_busy",
+        due: decision.reason,
+        lock_owner: publicLockOwner(lock.owner)
+      });
+      runs.push({ fetcher: entry.job, decision, outcome: "skipped-lock-busy" });
+      continue;
+    }
+
+    options.logger?.write({
+      component: "scheduler",
+      job: "fetcher-catch-up",
+      event: "catch_up_run",
+      fetcher: entry.job,
+      due: decision.reason,
+      ...(decision.slot ? { slot: decision.slot } : {})
+    });
     try {
-      await deps.fetchLpOffers(db);
-      markComputeDirty(db, "esi-lp");
-      ran.push("esi-lp");
+      await (options.runners?.[entry.job] ?? fetcherRunners[entry.job])(db);
+      if (entry.marksComputeDirty) markComputeDirty(db, entry.job);
+      runs.push({ fetcher: entry.job, decision, outcome: "ran" });
     } catch (error) {
       errors.push(error);
+      runs.push({ fetcher: entry.job, decision, outcome: "failed" });
+    } finally {
+      lock.lock.release();
     }
   }
 
-  if (fetcherIsFailing(db, "esi-history")) {
-    try {
-      await deps.fetchHistory(db);
-      markComputeDirty(db, "esi-history");
-      ran.push("esi-history");
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
-  // Killmails are independent of offer economics (no markComputeDirty). Retry only
-  // on a recorded download/parse failure; a not-yet-published archive 404s without
-  // erroring, so it is simply picked up by the next daily run.
-  if (fetcherIsFailing(db, "killmails")) {
-    try {
-      await (deps.fetchKillmails ?? fetchKillmails)(db);
-      ran.push("killmails");
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
-  // Contracts run once daily now, so a failed run would otherwise sit stale for ~24h (both the
-  // BPC price rollup and the /fits/ saturation data). Retry on a recorded failure, like killmails.
-  if (fetcherIsFailing(db, "esi-contracts")) {
-    try {
-      await (deps.fetchContracts ?? fetchContracts)(db);
-      markComputeDirty(db, "esi-contracts");
-      ran.push("esi-contracts");
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-
-  // Surface the first failure so the scheduler log records the job as failed
-  // (the fetchers have already recorded their own per-fetcher failure state).
   if (errors.length > 0) throw errors[0];
-  return ran;
+  return runs;
 }
 
 interface WarmupStep {
-  name: keyof typeof fetcherFreshnessMs;
+  name: keyof typeof fetcherFreshnessMs & ScheduledFetcher;
   table: string;
   run: () => Promise<unknown>;
   // Overrides the default "presence table empty || fetcher stale" check (prices guards two tables).
   needs?: () => boolean;
 }
 
-export async function runStartupWarmup(db: Db, options: StartupWarmupOptions = {}): Promise<StartupWarmupResult> {
+/**
+ * Run one warmup fetch under the fetcher's scheduler lock. Returns false, after logging, when a
+ * scheduled run or the catch-up already holds it: that run is doing the same fetch and marks
+ * compute dirty when it finishes.
+ */
+async function runWarmupFetch(options: StartupWarmupOptions, name: ScheduledFetcher, run: () => Promise<unknown>): Promise<boolean> {
+  const lock = await tryAcquireRefreshLock({
+    job: `scheduler:startup-warmup:${name}`,
+    lockDir: jobLockDir(options.lockRoot, name)
+  });
+  if (!lock.acquired) {
+    options.logger?.write({
+      component: "scheduler",
+      job: "startup-warmup",
+      event: "warmup_skip",
+      fetcher: name,
+      reason: "refresh_lock_busy",
+      lock_owner: publicLockOwner(lock.owner)
+    });
+    return false;
+  }
+  try {
+    await run();
+    return true;
+  } finally {
+    lock.lock.release();
+  }
+}
+
+export async function runStartupWarmup(db: Db, options: StartupWarmupOptions): Promise<StartupWarmupResult> {
   const deps = options.deps ?? defaultStartupWarmupDeps;
   const nowMs = options.nowMs ?? Date.now();
   const ran: string[] = [];
+  const skipped: string[] = [];
   let recomputeNeeded = countRows(db, "calc") === 0;
   let recomputedRows: number | null = null;
 
@@ -226,10 +288,12 @@ export async function runStartupWarmup(db: Db, options: StartupWarmupOptions = {
 
   for (const step of warmupSteps) {
     const needs = step.needs ?? (() => countRows(db, step.table) === 0 || fetcherNeedsWarmup(db, step.name, nowMs));
-    if (needs()) {
-      await step.run();
+    if (!needs()) continue;
+    if (await runWarmupFetch(options, step.name, step.run)) {
       ran.push(step.name);
       recomputeNeeded = true;
+    } else {
+      skipped.push(step.name);
     }
   }
 
@@ -239,13 +303,16 @@ export async function runStartupWarmup(db: Db, options: StartupWarmupOptions = {
   }
 
   if (hasRankedHotTypes(db) && fetcherNeedsWarmup(db, "esi-prices-hot", nowMs)) {
-    await deps.fetchPrices(db, "hot");
-    ran.push("esi-prices-hot");
-    recomputedRows = deps.recomputeAndPersist(db);
-    ran.push("compute");
+    if (await runWarmupFetch(options, "esi-prices-hot", () => deps.fetchPrices(db, "hot"))) {
+      ran.push("esi-prices-hot");
+      recomputedRows = deps.recomputeAndPersist(db);
+      ran.push("compute");
+    } else {
+      skipped.push("esi-prices-hot");
+    }
   }
 
-  return { ran, recomputedRows };
+  return { ran, skipped, recomputedRows };
 }
 
 export function safeCron(
@@ -268,11 +335,16 @@ export function safeCron(
   };
 }
 
+/** The lock directory a scheduled job and the catch-up share for `job`. */
+function jobLockDir(lockRoot: string, job: string): string {
+  return path.join(lockRoot, `scheduler-${job.replace(/[^a-z0-9_-]/gi, "_")}.lock`);
+}
+
 function perJobLockDir(job: string, explicitLockDir?: string): string {
   // If the caller provided an explicit path, honour it; otherwise derive a
   // per-job lock directory under dataDir so concurrent jobs never block each
   // other on a single shared lock.
-  return explicitLockDir ?? path.join(dataDir, `scheduler-${job.replace(/[^a-z0-9_-]/gi, "_")}.lock`);
+  return explicitLockDir ?? jobLockDir(dataDir, job);
 }
 
 async function runScheduledJob(
@@ -340,67 +412,102 @@ export function vacuumDatabase(db: Pick<Db, "prepare">): void {
   db.prepare("VACUUM").run();
 }
 
-// The recurring ESI/killmail fetch crons. Each fetch marks the compute generation dirty on success
-// so the debounced recompute picks up the new data (reason === job name in every case) — except
-// killmails, an independent dataset that does not feed offer economics (markDirty: false).
-const fetchJobs: FetchJob[] = [
-  { cron: "10 11 * * *", job: "esi-lp", run: (db) => fetchLpOffers(db), markDirty: true },
-  { cron: "*/15 * * * *", job: "esi-prices-hot", run: (db) => fetchPrices(db, "hot"), markDirty: true },
-  { cron: "7 * * * *", job: "esi-prices-cold", run: (db) => fetchPrices(db, "cold"), markDirty: true },
-  { cron: "20 11 * * *", job: "esi-history", run: (db) => fetchHistory(db), markDirty: true },
-  { cron: "22 11 * * *", job: "esi-adjusted-prices", run: (db) => fetchAdjustedPrices(db), markDirty: true },
-  // Once daily at 13:00 UTC, after the 12:30 killmail ingest: this one job feeds BOTH the BPC/
-  // contract-only price rollup AND the /fits/ competition signal. Faction-BPC supply churns on a
-  // days timescale (30-day price-freshness window) and the saturation data only pairs with daily
-  // killmail demand, so sub-daily scanning bought nothing. A failed run is retried within the hour
-  // by fetcher-catch-up (below). Not in startup warmup: the first run sweeps items for every active
-  // item_exchange contract, kicked off via `npm run fetch-contracts`.
-  { cron: "0 13 * * *", job: "esi-contracts", run: (db) => fetchContracts(db), markDirty: true },
-  // Daily lowsec-FW killmail ingestion. 12:30 UTC pulls "yesterday", whose EVE-Ref
-  // archive is finalized well before then. Independent dataset — no markComputeDirty.
-  { cron: "30 12 * * *", job: "killmails", run: (db) => fetchKillmails(db), markDirty: false }
-];
+/** node-cron's schedule(); a parameter of scheduleCron so tests can see the options a task gets. */
+export type CronScheduleFn = (expression: string, task: (context: TaskContext) => unknown, options: TaskOptions) => CronTask;
+
+/**
+ * Register one cron task. node-cron drops a slot whose timer fires more than
+ * missedExecutionTolerance late (default 1 s) and only console.warns about it, so the tolerance
+ * is raised and both cases are written to scheduler.log with the job name: a start more than
+ * lateStartLogThresholdMs after its slot as event "late", a dropped slot as event "missed".
+ */
+export function scheduleCron(
+  logger: SchedulerLogger,
+  job: string,
+  expression: string,
+  handler: () => Promise<void>,
+  schedule: CronScheduleFn = cron.schedule
+): CronTask {
+  const task = schedule(
+    expression,
+    (context) => {
+      const lateMs = Date.now() - context.date.getTime();
+      if (lateMs > lateStartLogThresholdMs) {
+        logger.write({ component: "scheduler", job, event: "late", slot: context.date.toISOString(), late_ms: lateMs });
+      }
+      return handler();
+    },
+    { name: job, timezone: "Etc/UTC", missedExecutionTolerance: cronMissedExecutionToleranceMs }
+  );
+  task.on("execution:missed", (context) => {
+    logger.write({
+      component: "scheduler",
+      job,
+      event: "missed",
+      slot: context.date.toISOString(),
+      late_ms: Date.now() - context.date.getTime()
+    });
+  });
+  return task;
+}
 
 export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
   const tasks: ScheduledTask[] = [];
   const logger = createSchedulerLogger();
   const inFlight = new Set<Promise<void>>();
 
-  for (const { cron: expr, job, run, markDirty } of fetchJobs) {
-    tasks.push(cron.schedule(expr, safeCron(logger, inFlight, job, async () => {
-      await run(db);
-      if (markDirty) markComputeDirty(db, job);
-    }, { lock: {} })));
+  for (const { cron: expression, job, marksComputeDirty } of fetcherSchedule) {
+    tasks.push(
+      scheduleCron(
+        logger,
+        job,
+        expression,
+        safeCron(logger, inFlight, job, async () => {
+          await fetcherRunners[job](db);
+          if (marksComputeDirty) markComputeDirty(db, job);
+        }, { lock: {} })
+      )
+    );
   }
 
-  tasks.push(cron.schedule("*/2 * * * *", safeCron(logger, inFlight, "compute-debounced", () => runDebouncedCompute(db))));
-
-  tasks.push(cron.schedule("25 * * * *", safeCron(logger, inFlight, "fetcher-catch-up", () => runFetcherCatchUp(db), { lock: {} })));
-
-  // CCP publishes a new JSONL SDE most weekdays after downtime (~11:00 UTC), landing by ~11:25.
-  // Pull at 11:35 UTC and re-import only when the build actually changed — a cheap HEAD gates the
-  // ~100MB download. On import, mark the compute generation dirty so the debounced recompute picks
-  // up new types/blueprints/corp data, and purge the missions/agents edge (best-effort) so SDE-driven
-  // agent/mission changes go live without waiting on the 24h backstop TTL. A missed/failed run is
-  // caught by the next day's run (the HEAD gate imports as soon as it next succeeds).
-  tasks.push(cron.schedule("35 11 * * *", safeCron(logger, inFlight, "sde-refresh", async () => {
-    const result = await refreshSde(db);
-    if (result.imported) {
-      markComputeDirty(db, "sde-refresh");
-      await purgeMissionsAgentsEdge(db, loadConfig().appUrl).catch(() => undefined);
+  const maintenanceActions: Record<MaintenanceJob, { action: () => Promise<unknown> | unknown; locked: boolean }> = {
+    "compute-debounced": { action: () => runDebouncedCompute(db), locked: false },
+    "fetcher-catch-up": { action: () => runFetcherCatchUp(db, { lockRoot: dataDir, logger }), locked: true },
+    // On import, mark the compute generation dirty so the debounced recompute picks up new
+    // types/blueprints/corp data, and purge the missions/agents edge (best-effort) so SDE-driven
+    // agent/mission changes go live without waiting on the 24h backstop TTL. A cheap HEAD gates
+    // the ~100MB download; a missed or failed run is caught by the next day's run.
+    "sde-refresh": {
+      action: async () => {
+        const result = await refreshSde(db);
+        if (result.imported) {
+          markComputeDirty(db, "sde-refresh");
+          await purgeMissionsAgentsEdge(db, loadConfig().appUrl).catch(() => undefined);
+        }
+        return result;
+      },
+      locked: true
+    },
+    snapshot: {
+      action: () => {
+        runSnapshot(db, dbPath);
+      },
+      locked: true
+    },
+    vacuum: {
+      action: () => {
+        vacuumDatabase(db);
+      },
+      locked: true
     }
-    return result;
-  }, { lock: {} })));
+  };
 
-  tasks.push(cron.schedule("45 11 * * *", safeCron(logger, inFlight, "snapshot", () => {
-    runSnapshot(db, dbPath);
-  }, { lock: {} })));
+  for (const { cron: expression, job } of maintenanceSchedule) {
+    const { action, locked } = maintenanceActions[job];
+    tasks.push(scheduleCron(logger, job, expression, safeCron(logger, inFlight, job, action, locked ? { lock: {} } : {})));
+  }
 
-  tasks.push(cron.schedule("0 3 1 * *", safeCron(logger, inFlight, "vacuum", () => {
-    vacuumDatabase(db);
-  }, { lock: {} })));
-
-  void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db), { lock: {} })();
+  void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db, { lockRoot: dataDir, logger }), { lock: {} })();
 
   return {
     stop() {

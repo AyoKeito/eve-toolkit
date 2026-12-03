@@ -73,11 +73,12 @@
         <h2 id="refresh-cadence">Refresh Cadence</h2>
         <p>The scheduler refreshes:</p>
         <ul>
-          <li>Hot market prices every 15 minutes.</li>
-          <li>Cold referenced market types hourly at minute 7.</li>
-          <li>LP offers daily at 11:10 UTC, market history daily at 11:20 UTC, adjusted reference prices daily at 11:22 UTC, and snapshots daily at 11:45 UTC.</li>
+          <li>Hot market prices every 15 minutes, for the market types behind the first 100 rows of each default sort.</li>
+          <li>Every referenced market type hourly at minute 53, from the full order book of The Forge, Jita's region.</li>
+          <li>After EVE downtime (11:00 UTC): snapshots at 11:51 UTC, LP offers at 12:09 UTC, adjusted reference prices at 12:13 UTC and market history at 12:17 UTC, after ESI publishes the previous day at 11:05 UTC.</li>
+          <li>An hourly check reruns any daily fetch that failed or missed its slot.</li>
         </ul>
-        <p>Startup warmup fills missing or stale SDE, LP, market, and history data before normal cadence takes over. Fetchers honor ESI <code>Expires</code> headers through the SQLite ESI cache, retry transient upstream failures carefully, and pause before exhausting the ESI error-limit budget. When ESI answers a market-order, market-history or LP-store request with an empty body, the fetcher keeps that item's previous prices, history or offers instead of reading the gap as "no orders", and the run records which items it skipped. If more than 5% of a run's items come back empty, the run counts as failed.</p>
+        <p>Startup warmup fills missing or stale SDE, LP, market, and history data before normal cadence takes over. Fetchers honor ESI <code>Expires</code> headers through the SQLite ESI cache, retry an ESI 5xx answer or a dropped connection or timeout once after a short wait, and pause before exhausting the ESI error-limit budget. When ESI answers a market-order, market-history or LP-store request with an empty body, the fetcher keeps that item's previous prices, history or offers instead of reading the gap as "no orders", and the run records which items it skipped. If more than 5% of a run's items come back empty, the run counts as failed.</p>
         <p>The leaderboard header reports hot and cold market-price ages separately, LP offer freshness as a daily feed, and an overall <strong>Updates OK</strong> or <strong>Needs attention</strong> state from <code>/api/health</code>. A fetcher run that skipped items because ESI returned an empty body for them shows <strong>Needs attention</strong> until that fetcher's next clean run. A daily LP timestamp that is a few hours old is expected; hot prices are the freshness signal that should normally move every 15 minutes. While the page is open and visible it asks <code>/api/health</code> again every 5 minutes, and at once when a hidden tab comes back after 5 minutes or more; between requests the ages and their colors are recomputed every minute. If a health request fails, or gets no answer within 15 seconds, the chips read <strong>unavailable</strong> instead of keeping the last good state.</p>
 
         <h2 id="core-calculation">Core Calculation</h2>

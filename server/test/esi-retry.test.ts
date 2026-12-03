@@ -24,16 +24,14 @@ async function withEsiEnv(body: () => Promise<void>): Promise<void> {
   }
 }
 
-test("ESI client retries transient 5xx and then succeeds", async () => {
+test("ESI client retries a transient 5xx and then succeeds", async () => {
   await withEsiEnv(async () => {
     const db = new Database(":memory:");
     migrate(db);
     let calls = 0;
-    // Two consecutive 504s then a 200 — the pre-bump single-retry client would
-    // have given up after the first retry and thrown.
     const fetchImpl: typeof fetch = async () => {
       calls += 1;
-      if (calls <= 2) return new Response("gateway timeout", { status: 504, statusText: "Gateway Timeout" });
+      if (calls === 1) return new Response("gateway timeout", { status: 504, statusText: "Gateway Timeout" });
       return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
     };
 
@@ -42,15 +40,15 @@ test("ESI client retries transient 5xx and then succeeds", async () => {
       const data = await esi.getJson<{ ok: boolean }>("/latest/status/?datasource=tranquility", { store: false });
       assert.deepEqual(data, { ok: true });
       const stats = esi.getStats();
-      assert.equal(stats.network_requests, 3, "1 original + 2 retried requests");
-      assert.equal(stats.retry_count, 2, "both 504s were retried");
+      assert.equal(stats.network_requests, 2, "1 original + 1 retried request");
+      assert.equal(stats.retry_count, 1);
     } finally {
       db.close();
     }
   });
 });
 
-test("ESI client gives up after the 5xx retry limit", async () => {
+test("ESI client retries a 5xx once, as the ESI rules require, then throws", async () => {
   await withEsiEnv(async () => {
     const db = new Database(":memory:");
     migrate(db);
@@ -64,10 +62,259 @@ test("ESI client gives up after the 5xx retry limit", async () => {
       const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
       await assert.rejects(esi.getJson("/latest/status/?datasource=tranquility", { store: false }), /ESI 504/);
       const stats = esi.getStats();
-      // 1 original attempt + serverErrorRetryLimit (3) retries = 4 requests.
-      assert.equal(stats.network_requests, 4, "original + 3 retries");
-      assert.equal(stats.retry_count, 3, "retried up to the cap");
-      assert.equal(calls, 4);
+      // Before: three 5xx retries, four requests, each 504 spending ESI error budget.
+      assert.equal(stats.network_requests, 2, "original + 1 retry");
+      assert.equal(stats.retry_count, 1);
+      assert.equal(calls, 2);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client waits for the error-limit reset before retrying a 5xx when the budget is nearly spent", async (t) => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("service unavailable", {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "x-esi-error-limit-remain": "4", "x-esi-error-limit-reset": "37" }
+        });
+      }
+      return new Response(JSON.stringify({ players: 21_000 }), {
+        status: 200,
+        headers: { "x-esi-error-limit-remain": "99", "x-esi-error-limit-reset": "37" }
+      });
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      const pending = esi.getJson("/latest/status/?datasource=tranquility", { store: false });
+      await flush();
+      assert.equal(calls, 1);
+      // Before: the retry went out after the 1 ms backoff, into a window with 4 errors left.
+      t.mock.timers.tick(36_999);
+      await flush();
+      assert.equal(calls, 1, "the 5xx retry waits for the 37 s error-limit window");
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(calls, 2);
+      assert.deepEqual(await pending, { players: 21_000 });
+      assert.equal(esi.getStats().retry_count, 1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client keeps its 429 retries apart from the single 5xx retry", async (t) => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    // Market history answered 429 (rate limited, Retry-After 1 s) and then a 502 before the
+    // history arrived. The 429 must not use up the 5xx retry.
+    const replies: Array<() => Response> = [
+      () => new Response("rate limited", { status: 429, statusText: "Too Many Requests", headers: { "retry-after": "1" } }),
+      () => new Response("bad gateway", { status: 502, statusText: "Bad Gateway" }),
+      () => new Response(JSON.stringify([{ date: "2026-12-02", average: 5.1, volume: 1_000_000 }]), { status: 200 })
+    ];
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => replies[calls++]!();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      const pending = esi.getJson("/latest/markets/10000002/history/?datasource=tranquility&type_id=34", { store: false });
+      await flush();
+      t.mock.timers.tick(1_000);
+      await flush();
+      t.mock.timers.tick(1);
+      await flush();
+      assert.deepEqual(await pending, [{ date: "2026-12-02", average: 5.1, volume: 1_000_000 }]);
+      assert.equal(calls, 3);
+      assert.equal(esi.getStats().retry_count, 2);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+/** Capture the client's console.warn JSON lines while `body` runs. */
+async function captureWarnings(body: () => Promise<void>): Promise<Array<Record<string, unknown>>> {
+  const lines: Array<Record<string, unknown>> = [];
+  const originalWarn = console.warn;
+  console.warn = (message?: unknown) => {
+    lines.push(JSON.parse(String(message)) as Record<string, unknown>);
+  };
+  try {
+    await body();
+  } finally {
+    console.warn = originalWarn;
+  }
+  return lines;
+}
+
+function connectionReset(): Error {
+  // What undici's fetch throws when the socket drops: TypeError("fetch failed") with the cause.
+  return new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+}
+
+test("ESI client retries a transport failure once, logs it, and counts it apart from status retries", async () => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    const methods: Array<string | undefined> = [];
+    let calls = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      calls += 1;
+      methods.push(init?.method);
+      if (calls === 1) throw connectionReset();
+      return new Response(JSON.stringify([{ type_id: 34, average: 4.1 }]), { status: 200 });
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      let data: unknown;
+      const warnings = await captureWarnings(async () => {
+        data = await esi.getJson("/latest/markets/prices/?datasource=tranquility", { store: false });
+      });
+      assert.deepEqual(data, [{ type_id: 34, average: 4.1 }]);
+      const stats = esi.getStats();
+      assert.equal(stats.network_requests, 2);
+      assert.equal(stats.transport_retries, 1);
+      assert.equal(stats.retry_count, 0, "a transport retry is not a status retry");
+      // Only idempotent GETs: the client never sets a method.
+      assert.deepEqual(methods, [undefined, undefined]);
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0]?.event, "transport_retry");
+      assert.equal(warnings[0]?.retry, 1);
+      assert.equal(warnings[0]?.of, 1);
+      assert.equal(warnings[0]?.error, "fetch failed");
+      assert.equal(warnings[0]?.cause, "read ECONNRESET");
+      assert.match(String(warnings[0]?.url), /\/latest\/markets\/prices\//);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client throws the second transport failure instead of retrying again", async () => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      throw connectionReset();
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      await captureWarnings(async () => {
+        await assert.rejects(esi.getJson("/latest/markets/prices/?datasource=tranquility", { store: false }), /fetch failed/);
+      });
+      assert.equal(calls, 2);
+      assert.equal(esi.getStats().transport_retries, 1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client transport retry does not use up the 5xx retry", async () => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    const replies: Array<() => Response> = [
+      () => {
+        throw connectionReset();
+      },
+      () => new Response("bad gateway", { status: 502, statusText: "Bad Gateway" }),
+      () => new Response(JSON.stringify({ players: 21_000 }), { status: 200 })
+    ];
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => replies[calls++]!();
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      let data: unknown;
+      await captureWarnings(async () => {
+        data = await esi.getJson("/latest/status/?datasource=tranquility", { store: false });
+      });
+      assert.deepEqual(data, { players: 21_000 });
+      const stats = esi.getStats();
+      assert.equal(stats.network_requests, 3);
+      assert.equal(stats.transport_retries, 1);
+      assert.equal(stats.retry_count, 1);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client retries a body that fails mid-read once", async () => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('[{"order_id":1'));
+            controller.error(new Error("other side closed"));
+          }
+        });
+        return new Response(body, { status: 200 });
+      }
+      return new Response(JSON.stringify([{ order_id: 1 }]), { status: 200 });
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      let data: unknown;
+      const warnings = await captureWarnings(async () => {
+        data = await esi.getJson("/latest/markets/10000002/orders/?datasource=tranquility&page=1", { store: false });
+      });
+      assert.deepEqual(data, [{ order_id: 1 }]);
+      assert.equal(calls, 2);
+      assert.equal(warnings[0]?.event, "transport_retry");
+      assert.equal(warnings[0]?.error, "other side closed");
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("ESI client does not retry an ordinary 4xx", async () => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: "Type not found!" }), { status: 404, statusText: "Not Found" });
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      await assert.rejects(esi.getJson("/latest/markets/10000002/history/?type_id=1", { store: false }), /^Error: ESI 404/);
+      assert.equal(calls, 1);
+      assert.equal(esi.getStats().transport_retries, 0);
+      assert.equal(esi.getStats().retry_count, 0);
     } finally {
       db.close();
     }

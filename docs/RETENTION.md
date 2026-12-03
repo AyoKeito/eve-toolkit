@@ -6,7 +6,7 @@ The app is designed to run for long periods without unbounded disk or memory gro
 |---|---:|---|---|
 | Daily DB backups | 30 days | `BACKUP_RETENTION_DAYS` | Roughly `lp.db size × N`; current default is about 6 GB at ~200 MB per backup. Values are clamped to `1..365`. |
 | SQLite WAL file | 64 MB after checkpoint | SQLite pragma | `journal_size_limit = 67108864`; large transactions can expand WAL temporarily until checkpoint truncates it. |
-| DB fragmentation | Monthly VACUUM | Scheduler cron | Runs at 03:00 UTC on the 1st of each month and can block SQLite briefly while reclaiming free pages. |
+| DB fragmentation | Monthly VACUUM | Scheduler cron | Runs at 03:13 UTC on the 1st of each month and can block SQLite briefly while reclaiming free pages. |
 | `esi_cache` rows | 20,000 rows | `ESI_CACHE_MAX_ROWS` | Expired rows are removed first; overflow pruning removes rows with the earliest `expires_at`. Steady state is expected around 4,000 rows. Contract items responses bypass this cache entirely (`store: false`). |
 | `contracts` + `contract_items` rows | 90 days after disappearance | Constant | The Forge holds ~35k active contracts (~265k item rows). Contracts vanished more than 90 days ago are pruned each fetch cycle; `contract_prices` rows go stale for the calc after 30 days and are pruned at 90. |
 | `ResponseCache` list leaderboard | 200 entries | Constant | In-process LRU for list responses. |

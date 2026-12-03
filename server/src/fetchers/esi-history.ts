@@ -21,7 +21,7 @@ const DAY_MS = 86_400_000;
  * endpoint's Expires header is 11:05 UTC every day. Before then the newest day it can
  * return is the day before yesterday.
  */
-const ESI_HISTORY_PUBLISH_UTC_MINUTES = 11 * 60 + 5;
+export const ESI_HISTORY_PUBLISH_UTC_MINUTES = 11 * 60 + 5;
 
 /** ISO calendar date (YYYY-MM-DD) `days` days before `dateStr`, in UTC. */
 function isoDateDaysBefore(dateStr: string, days: number): string {
@@ -93,7 +93,7 @@ export async function fetchHistory(db: Db, limit?: number, options: FetchHistory
 
   const nowTs = nowIso();
   let count = 0;
-  return runFetcher(db, "esi-history", async (run) => {
+  return runFetcher(db, "esi-history", { feedsCalc: true }, async (run) => {
     const emptyBodyTypeIds: number[] = [];
     for (const typeId of typeIds) {
       let history: HistoryDay[] | null;
@@ -115,6 +115,7 @@ export async function fetchHistory(db: Db, limit?: number, options: FetchHistory
       // the window moves every day even when the records do not.
       const summary = summarizeHistory(history, clock());
       upsert.run(typeId, summary.avgDailyVolume28d, summary.medianPrice28d, summary.maxPrice28d, summary.days, nowTs);
+      run.committed();
       count += 1;
     }
     settleEmptyBodySkips(run, "market history types", typeIds.length, emptyBodyTypeIds);

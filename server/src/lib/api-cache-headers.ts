@@ -58,7 +58,7 @@ export function setBurnersCacheHeaders(reply: FastifyReply): void {
 const contractPricesCdnCacheControl = "public, s-maxage=1800, stale-while-revalidate=3600";
 
 export function setContractPricesCacheHeaders(reply: FastifyReply): void {
-  // Contract prices refresh on the daily contract scan (13:00 UTC); the 30-minute edge hold is
+  // Contract prices refresh on the daily contract scan (13:07 UTC); the 30-minute edge hold is
   // just a staleness backstop (requires /api/contract-prices in the Cache Rule from docs/CLOUDFLARE.md).
   setEdgeCacheHeaders(reply, missionsCacheControl, contractPricesCdnCacheControl);
 }

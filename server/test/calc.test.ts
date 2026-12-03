@@ -1100,7 +1100,7 @@ test("required input off-hub flags collapse into one strong summary", () => {
   db.close();
 });
 
-test("recompute marks BPC required inputs and build materials as hot price legs", () => {
+test("recompute ranks the hot price tier from the rows the default leaderboard shows", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -1110,12 +1110,18 @@ test("recompute marks BPC required inputs and build materials as hot price legs"
   insertType.run(101, "Test Product");
   insertType.run(200, "Required Input");
   insertType.run(300, "Build Material");
+  insertType.run(102, "Navy Module");
+  insertType.run(201, "Navy Module Input");
 
-  db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 1, 1000, 0, 'now', '{}')").run(
-    1
+  const insertOffer = db.prepare(
+    "INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 1, 1000, 0, 'now', '{}')"
   );
-  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 100, 1)").run();
-  db.prepare("INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (1, 200, 1)").run();
+  // Offer 1 is a blueprint the calc manufactures: a manufacture row, which the default view
+  // hides (manufacturer mode shows it). Offer 2 sells a module and is on the default board.
+  insertOffer.run(1);
+  insertOffer.run(2);
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 100, 1), (2, 102, 1)").run();
+  db.prepare("INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (1, 200, 1), (2, 201, 1)").run();
   insertBlueprintRecipe(db, 100, 101, [{ type_id: 300, quantity: 1 }]);
 
   const insertPrice = db.prepare(`
@@ -1126,21 +1132,35 @@ test("recompute marks BPC required inputs and build materials as hot price legs"
     [100, 10],
     [101, 10_000_000],
     [200, 1_000_000],
-    [300, 1_000_000]
+    [300, 1_000_000],
+    [102, 3_000_000],
+    [201, 500_000]
   ]) {
     insertPrice.run(typeId, price, price);
   }
+  // 28 days of history with real volume, so the module row is not flagged and hidden.
+  const insertHistory = db.prepare(
+    "INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at) VALUES (?, 500, ?, ?, 28, 'now')"
+  );
+  insertHistory.run(102, 3_000_000, 3_100_000);
+  insertHistory.run(201, 500_000, 520_000);
+  // A stale rank from an earlier recompute must not survive.
+  db.prepare("UPDATE prices SET rank_hot=7 WHERE type_id=300").run();
 
   recomputeAndPersist(db);
 
-  const hot = db.prepare("SELECT type_id, rank_hot FROM prices WHERE type_id IN (101, 200, 300)").all() as Array<{
+  const hot = db.prepare("SELECT type_id, rank_hot FROM prices ORDER BY type_id").all() as Array<{
     type_id: number;
     rank_hot: number | null;
   }>;
-  assert.deepEqual(
-    Object.fromEntries(hot.map((row) => [row.type_id, row.rank_hot])),
-    { 101: 1, 200: 1, 300: 1 }
-  );
+  assert.deepEqual(Object.fromEntries(hot.map((row) => [row.type_id, row.rank_hot])), {
+    100: null,
+    101: null,
+    102: 1,
+    200: null,
+    201: 2,
+    300: null
+  });
 
   db.close();
 });

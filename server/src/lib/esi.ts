@@ -8,19 +8,48 @@ import {
   loadConfig
 } from "../config.js";
 import { Agent, fetch as undiciFetch } from "undici";
+import { errorMessage } from "./parse.js";
 import { sleep } from "./timers.js";
 
 const esiBaseUrl = "https://esi.evetech.net";
 const fallbackCacheTtlMs = 5 * 60 * 1000;
 
-// ESI 5xx — especially the 504 gateway timeouts CCP emits under load — are
-// retried with exponential backoff (2s, 4s, 8s). A single transient 5xx used to
-// abort the whole fail-fast hot-price batch (mapWithConcurrency), freezing
-// esi-prices-hot freshness and flipping /api/health to "degraded" even though
-// every other type fetched fine. Longer waits ride out a slow ESI recovery and
-// are cheap against the 15-minute hot cadence.
-const serverErrorRetryLimit = 3;
+// ESI 5xx (mostly the 504s CCP emits under load) are retried once after a 2 s backoff, as the
+// project's ESI rules require. Every 5xx also counts against ESI's error limit, so each extra
+// retry spends budget the rest of the run needs; with 15 requests in flight, the three retries
+// this client used to make could spend 60 of the 100 errors in one burst. A 5xx retry also
+// waits for the error-limit window to reset when the response says the budget is nearly spent.
+const serverErrorRetryLimit = 1;
 const defaultServerErrorBackoffMs = 2000;
+
+// 429 Too Many Requests is ESI's rate limit on routes such as market history, not an error the
+// request caused. It carries Retry-After, and the client waits that long (shared by every
+// request in flight) before retrying, up to this many times.
+const rateLimitRetryLimit = 3;
+
+// A transport failure (undici "fetch failed": connect timeout, reset, DNS) or our own request
+// timeout leaves no ESI response, so there is no status and no error-limit header to act on.
+// The client only sends GETs, which are idempotent, so the request is retried once after the
+// first backoff step. This budget is separate from the HTTP-status retries above: a transport
+// retry does not use up a 5xx retry and is counted in transport_retries, not retry_count.
+const transportRetryLimit = 1;
+
+// Remaining error-limit budget below which the client pauses until the window resets.
+const errorLimitFloor = 10;
+
+/** Retries one request has made so far, per cause; each cause has its own limit above. */
+interface RetryCounts {
+  /** After a 420 (error limit exceeded). */
+  errorLimit: number;
+  /** After a 429. */
+  rateLimit: number;
+  /** After a 5xx. */
+  serverError: number;
+  /** After a transport failure or timeout. */
+  transport: number;
+}
+
+const noRetries: RetryCounts = { errorLimit: 0, rateLimit: 0, serverError: 0, transport: 0 };
 
 export interface EsiClient {
   getJson<T>(pathOrUrl: string, options?: EsiRequestOptions): Promise<T>;
@@ -47,13 +76,19 @@ export interface EsiClientStats {
   network_requests: number;
   network_ms: number;
   backoff_ms: number;
+  /** Retries after an ESI status answer (420, 429, 5xx). */
   retry_count: number;
+  /** Retries after a transport failure or request timeout, which got no ESI answer at all. */
+  transport_retries: number;
 }
 
 export interface EsiClientOptions {
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
-  /** Base for the exponential 5xx-retry backoff (base * 2**attempt). Tests override it to keep retries instant. */
+  /**
+   * Wait before a 5xx or transport retry (base * 2**retries so far; both are retried once, so
+   * the wait is the base). Tests override it to keep retries instant.
+   */
   serverErrorBackoffMs?: number;
 }
 
@@ -147,11 +182,35 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
     network_requests: 0,
     network_ms: 0,
     backoff_ms: 0,
-    retry_count: 0
+    retry_count: 0,
+    transport_retries: 0
   };
 
   function timeoutError(url: string, cause: unknown): Error {
     return new Error(`ESI request timed out after ${requestTimeout}ms for ${url}`, { cause });
+  }
+
+  /**
+   * Log and wait before retrying a request that failed in transport. Returns false when the
+   * transport retry budget is spent and the caller must throw.
+   */
+  async function backOffForTransportRetry(url: string, error: unknown, transportAttempt: number): Promise<boolean> {
+    if (transportAttempt >= transportRetryLimit) return false;
+    stats.transport_retries += 1;
+    const cause = error instanceof Error && error.cause instanceof Error ? errorMessage(error.cause) : null;
+    console.warn(
+      JSON.stringify({
+        component: "esi",
+        event: "transport_retry",
+        url,
+        retry: transportAttempt + 1,
+        of: transportRetryLimit,
+        error: errorMessage(error),
+        cause
+      })
+    );
+    await trackedSleep(serverErrorBackoffMs * 2 ** transportAttempt, stats);
+    return true;
   }
 
   interface TimedFetch {
@@ -224,7 +283,12 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
     }
   }
 
-  async function requestWithMeta<T>(pathOrUrl: string, options: EsiRequestOptions = {}, attempt = 0): Promise<EsiResponse<T>> {
+  async function requestWithMeta<T>(
+    pathOrUrl: string,
+    options: EsiRequestOptions = {},
+    retries: RetryCounts = noRetries
+  ): Promise<EsiResponse<T>> {
+    const transportAttempt = retries.transport;
     const url = absoluteUrl(pathOrUrl);
     const store = options.store !== false;
     if (store) {
@@ -237,25 +301,35 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
       }
     }
 
-    const { response, controller, done } = await fetchWithTimeout(url);
+    let timed: TimedFetch;
+    try {
+      timed = await fetchWithTimeout(url);
+    } catch (error) {
+      if (await backOffForTransportRetry(url, error, transportAttempt)) {
+        return requestWithMeta<T>(pathOrUrl, options, { ...retries, transport: transportAttempt + 1 });
+      }
+      throw error;
+    }
+    const { response, controller, done } = timed;
     const metadata = responseHeaders(response);
     const remain = Number.parseInt(response.headers.get("x-esi-error-limit-remain") ?? "100", 10);
     const resetSeconds = Number.parseInt(response.headers.get("x-esi-error-limit-reset") ?? "0", 10);
     const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
+    const errorBudgetLow = remain < errorLimitFloor && resetSeconds > 0;
 
-    if (response.status === 420 && attempt < 1) {
+    if (response.status === 420 && retries.errorLimit < 1) {
       done();
       stats.retry_count += 1;
       await response.body?.cancel();
       await trackedSleep(Math.max(resetSeconds, 1) * 1000, stats);
-      return requestWithMeta<T>(pathOrUrl, options, attempt + 1);
+      return requestWithMeta<T>(pathOrUrl, options, { ...retries, errorLimit: retries.errorLimit + 1 });
     }
 
     // 429 Too Many Requests — ESI's rate-limited routes (e.g. market history) return this with a
     // Retry-After header. Honor it (falling back to the error-limit reset, then 1s) via the shared
-    // backoff so every in-flight request slows, then retry within the same budget as 5xx. Left
-    // unhandled, a 429 threw immediately and hammered the endpoint straight through the limit.
-    if (response.status === 429 && attempt < serverErrorRetryLimit) {
+    // backoff so every in-flight request slows, then retry. Left unhandled, a 429 threw
+    // immediately and hammered the endpoint straight through the limit.
+    if (response.status === 429 && retries.rateLimit < rateLimitRetryLimit) {
       done();
       stats.retry_count += 1;
       await response.body?.cancel();
@@ -263,15 +337,24 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
       const start = Date.now();
       await setSharedBackoff(waitSeconds * 1000);
       stats.backoff_ms += Date.now() - start;
-      return requestWithMeta<T>(pathOrUrl, options, attempt + 1);
+      return requestWithMeta<T>(pathOrUrl, options, { ...retries, rateLimit: retries.rateLimit + 1 });
     }
 
-    if (response.status >= 500 && attempt < serverErrorRetryLimit) {
+    if (response.status >= 500 && retries.serverError < serverErrorRetryLimit) {
       done();
       stats.retry_count += 1;
       await response.body?.cancel();
-      await trackedSleep(serverErrorBackoffMs * 2 ** attempt, stats);
-      return requestWithMeta<T>(pathOrUrl, options, attempt + 1);
+      const backoffMs = serverErrorBackoffMs * 2 ** retries.serverError;
+      if (errorBudgetLow) {
+        // This 5xx counted against the error limit and the window is nearly spent: every request
+        // in flight waits for the reset before this one is retried.
+        const start = Date.now();
+        await setSharedBackoff(Math.max(resetSeconds * 1000, backoffMs));
+        stats.backoff_ms += Date.now() - start;
+      } else {
+        await trackedSleep(backoffMs, stats);
+      }
+      return requestWithMeta<T>(pathOrUrl, options, { ...retries, serverError: retries.serverError + 1 });
     }
 
     if (!response.ok) {
@@ -281,7 +364,7 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
       // budget, so apply the same near-empty-budget slowdown the success path applies below —
       // otherwise a burst of client errors races past the budget without ever backing off.
       // Fire-and-forget so the caller sees the failure immediately while later requests wait.
-      if (remain < 10 && resetSeconds > 0) void setSharedBackoff(resetSeconds * 1000);
+      if (errorBudgetLow) void setSharedBackoff(resetSeconds * 1000);
       throw new Error(`ESI ${response.status} ${response.statusText} for ${url}`);
     }
 
@@ -290,8 +373,13 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
       text = await response.text();
     } catch (error) {
       done();
-      if (controller.signal.aborted) throw timeoutError(url, error);
-      throw error;
+      // The status line arrived but the body did not (stalled past the timeout, or the socket
+      // dropped mid-body): a transport failure like the ones above, retried the same way.
+      const failure = controller.signal.aborted ? timeoutError(url, error) : error;
+      if (await backOffForTransportRetry(url, failure, transportAttempt)) {
+        return requestWithMeta<T>(pathOrUrl, options, { ...retries, transport: transportAttempt + 1 });
+      }
+      throw failure;
     }
     done();
 
@@ -314,7 +402,7 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
       `).run(url, expiresAt, text, JSON.stringify(metadata), nowIso());
     }
 
-    if (remain < 10 && resetSeconds > 0) {
+    if (errorBudgetLow) {
       const start = Date.now();
       await setSharedBackoff(resetSeconds * 1000);
       stats.backoff_ms += Date.now() - start;

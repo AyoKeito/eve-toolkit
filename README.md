@@ -172,18 +172,32 @@ scheduler or opens the HTTP port, and marks the leaderboard for recompute:
 number is unchanged but the importer version is not. Until a re-import has succeeded,
 `npm run compute` refuses to run against the older import.
 
-`npm start` runs the HTTP API, startup warmup, and the built-in scheduler. Keep it running to
-refresh hot prices every 15 minutes, cold prices hourly, public contracts every 30 minutes, LP
-offers daily at 11:10, market history daily at 11:20, and snapshots daily at 11:45. Transient ESI
-5xx responses are retried with exponential backoff, so one flaky type no longer aborts a whole
-price refresh.
+`npm start` runs the HTTP API, startup warmup, and the built-in scheduler. Scheduler times are
+UTC. Hot prices refresh every 15 minutes and cold prices hourly at :53. The daily jobs start after
+EVE downtime (11:00): snapshot 11:51, SDE check 12:03, LP offers 12:09, adjusted prices 12:13,
+market history 12:17 (ESI publishes the previous day at 11:05), killmails 12:37 and public
+contracts 13:07. The monthly VACUUM runs at 03:13 on the 1st.
+
+An hourly catch-up at :25 (not 11:25) reruns a daily fetcher whose last run failed, or whose
+slot passed without a successful run, and reruns killmails while days in their window are due.
+A job that starts more than a second after its slot logs `late` in `scheduler.log`; a slot
+node-cron drops (more than 10 minutes late) logs `missed`. Hot and cold prices run again at their
+next slot; a missed snapshot, SDE check or VACUUM waits for its next day (or month).
+
+Hot prices cover the market types behind the first 100 rows of each of the eight materialized
+default sorts, the rows the leaderboard page loads (426 types on a production copy in December
+2026, capped at 500). The cold run reads the whole Forge order book in bulk pages; if a page
+fails or comes back empty before the last page, the run fails and every type keeps its previous
+prices until the next hourly run. An ESI 5xx is retried once after 2 seconds, or after the
+error-limit window resets when fewer than 10 errors are left in it; a dropped connection or
+timeout is retried once.
 
 `npm run fetch-contracts` scans The Forge's public contracts (configurable via
 `CONTRACT_PRICE_REGIONS`) and rolls scam-filtered ask aggregates into `contract_prices`, which
 value contract-only LP products (faction blueprint copies) on the patient basis with a
 `CONTRACT_PRICED` flag. The first run sweeps items for every active `item_exchange` contract
 (~34k requests, roughly 40 minutes) and is **not** part of startup warmup — run it manually once
-after deploying; the 30-minute cycle afterwards only touches new contracts.
+after deploying; the daily run afterwards only touches new contracts.
 
 ## API
 

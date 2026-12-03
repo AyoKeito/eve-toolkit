@@ -288,8 +288,11 @@ function uniqueStoreOptions(options: StoreOptionRow[]): StoreOptionRow[] {
   return uniqueStoreOptionsByCorpId(options);
 }
 
-const hotSorts100: SortBy[] = ["iskPerLp", "instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume"];
-const hotSortsDeep: SortBy[] = ["iskPerLp", "instant", "patient", "volume"];
+/** Sorts whose default-view first page (n=100) is materialized on every recompute. The hot price
+ * tier is ranked from these lists (calc/hot-tier.ts). */
+export const materializedSorts100: readonly SortBy[] = ["iskPerLp", "instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume"];
+/** Sorts also materialized at n=200 and n=500. */
+export const materializedSortsDeep: readonly SortBy[] = ["iskPerLp", "instant", "patient", "volume"];
 
 /** Every calc row the canonical default view shows, in list order, without the summary JSON. */
 function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): SummaryCacheRow[] {
@@ -442,7 +445,17 @@ function materializeManufacturerPreset(
   }
 }
 
-export function materializeCanonicalResponses(db: Db, generation = currentComputeGeneration(db)): string[] {
+/**
+ * Called with each canonical default list materialized: the sort, the list size n, and the
+ * offer_id of every row (economics group head) in list order.
+ */
+export type CanonicalListObserver = (sortBy: SortBy, n: number, offerIds: number[]) => void;
+
+export function materializeCanonicalResponses(
+  db: Db,
+  generation = currentComputeGeneration(db),
+  onCanonicalList?: CanonicalListObserver
+): string[] {
   const startedAt = Date.now();
   let compressMs = 0;
   const records: BuiltResponseCacheRecord[] = [];
@@ -458,10 +471,11 @@ export function materializeCanonicalResponses(db: Db, generation = currentComput
   }
 
   for (const n of [100, 200, 500]) {
-    const sorts = n === 100 ? hotSorts100 : hotSortsDeep;
+    const sorts = n === 100 ? materializedSorts100 : materializedSortsDeep;
     let iskPerLpRows: OfferSummary[] | null = null;
     for (const sortBy of sorts) {
       const rows = canonicalOfferRows(db, n, sortBy);
+      onCanonicalList?.(sortBy, n, rows.map((row) => row.offer_id));
       const key = responseCacheKey("/api/offers/top", offerQueryFor(n, sortBy));
       addResponse(key, "application/json; charset=utf-8", JSON.stringify({ rows }));
       if (n === 100 && sortBy === "iskPerLp") {

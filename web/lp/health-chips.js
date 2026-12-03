@@ -176,7 +176,7 @@ function renderStalenessChips(health, statuses = {}) {
     "staleLp",
     `LP daily ${refreshedLabel(statuses.lp?.last_success)}`,
     lpTone,
-    fetcherTitle("LP offers", statuses.lp, "daily at 11:10 UTC")
+    fetcherTitle("LP offers", statuses.lp, "daily at 12:09 UTC")
   );
   setStalenessChip(
     "staleHealth",

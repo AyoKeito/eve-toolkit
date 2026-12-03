@@ -6,6 +6,7 @@ import { clearResponseCaches } from "../lib/response-cache.js";
 import { materializeCanonicalResponses } from "../lib/response-materialize.js";
 import { assertSdeImportCurrent } from "../lib/sde-import-record.js";
 import { countFlags, suspicious } from "./flags.js";
+import { writeHotTierRanks, type MaterializedList } from "./hot-tier.js";
 import { lineSignature, targetSignature } from "./offer-types.js";
 import { offerProductNames } from "./offer-search.js";
 import { summarizeOfferCalc } from "./offer-calc.js";
@@ -145,18 +146,6 @@ export function recomputeAndPersist(db: Db): number {
       insertSearch.run(row.offer_id, row.offer_name, row.corp_name, offerProductNames(row));
     }
 
-    db.prepare("UPDATE prices SET rank_hot=NULL").run();
-    const updateHot = db.prepare("UPDATE prices SET rank_hot=? WHERE type_id=? AND (rank_hot IS NULL OR rank_hot>?)");
-    rows.slice(0, 500).forEach((row, index) => {
-      const rank = index + 1;
-      const hotTypeIds = new Set<number>();
-      for (const line of [...row.sales_targets, ...row.input_lines, ...row.build_lines]) {
-        hotTypeIds.add(line.type_id);
-      }
-      for (const typeId of hotTypeIds) {
-        updateHot.run(rank, typeId, rank);
-      }
-    });
   });
 
   const persistStart = Date.now();
@@ -165,8 +154,11 @@ export function recomputeAndPersist(db: Db): number {
   const generation = bumpComputeGeneration(db);
   clearResponseCaches();
   const materializeStart = Date.now();
-  materializeCanonicalResponses(db, generation);
+  // The hot price tier follows the default leaderboard: rank it from the lists just materialized.
+  const materializedLists: MaterializedList[] = [];
+  materializeCanonicalResponses(db, generation, (sortBy, n, offerIds) => materializedLists.push({ sortBy, n, offerIds }));
   const materializeMs = Date.now() - materializeStart;
+  const hotTypes = writeHotTierRanks(db, rows, materializedLists);
   // No explicit snapshot pre-warm needed: the full-catalog listOfferCalcs pass at the
   // top built and cached the snapshot at the current data version, and recompute does
   // not bump that version, so it stays warm for the post-recompute serving path.
@@ -177,6 +169,7 @@ export function recomputeAndPersist(db: Db): number {
       calc_ms: calcMs,
       persist_ms: persistMs,
       materialize_ms: materializeMs,
+      hot_tier_types: hotTypes,
       duration_ms: Date.now() - startedAt
     })
   );

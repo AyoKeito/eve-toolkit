@@ -82,7 +82,7 @@ export async function fetchLpOffers(db: Db): Promise<number> {
     }
   });
 
-  return runFetcher(db, "esi-lp", async (run) => {
+  return runFetcher(db, "esi-lp", { feedsCalc: true }, async (run) => {
     const emptyBodyCorpIds: number[] = [];
     for (const corp of corps) {
       let offers: EsiLpOffer[] | null;
@@ -99,6 +99,7 @@ export async function fetchLpOffers(db: Db): Promise<number> {
         continue;
       }
       persist(corp.corp_id, offers);
+      if (offers.length > 0) run.committed();
     }
     settleEmptyBodySkips(run, "LP stores", corps.length, emptyBodyCorpIds);
     return count;

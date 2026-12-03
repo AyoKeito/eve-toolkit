@@ -138,7 +138,7 @@ export function computeContractFit(
 
 export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
   const esi = createEsiClient(db);
-  return runFetcher(db, "esi-contracts", async () => {
+  return runFetcher(db, "esi-contracts", { feedsCalc: true }, async (run) => {
     const summary: ContractsFetchSummary = {
       contracts_listed: 0,
       new_contracts: 0,
@@ -240,6 +240,7 @@ export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
         }
       });
       upsertTx();
+      run.committed();
 
       const pending = db
         .prepare(
@@ -308,6 +309,7 @@ export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
           }
         });
         itemsTx();
+        run.committed();
       }
     }
 
@@ -316,6 +318,7 @@ export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
     }
 
     pruneGoneContracts(db);
+    run.committed();
     summary.priced_types = rebuildContractPrices(db);
     return summary;
   });

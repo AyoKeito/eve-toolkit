@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
+import { hotTierTypeBudget } from "../src/calc/hot-tier.js";
 import { fetchPrices, referencedTypeIds } from "../src/fetchers/esi-prices.js";
+import { readComputeDirty } from "../src/lib/compute-generation.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -499,55 +501,6 @@ test("fetchPrices per-type terminates after exactly-1000-row page with no x-page
   }
 });
 
-test("fetchPrices cold falls back to per-type when region bulk lacks X-Pages", async () => {
-  const db = new Database(":memory:");
-  migrate(db);
-  db.pragma("foreign_keys = OFF");
-  db.prepare("INSERT INTO types(type_id, name) VALUES (100, 'Fallback item')").run();
-  db.prepare("INSERT INTO offer_market_types(offer_id, type_id, role) VALUES (1, 100, 'PRODUCT')").run();
-
-  const originalFetch = globalThis.fetch;
-  const originalContactEmail = process.env.CONTACT_EMAIL;
-  const originalAppUrl = process.env.APP_URL;
-  let bulkAttempted = false;
-  const perTypeIds: number[] = [];
-
-  process.env.CONTACT_EMAIL = "tests@example.com";
-  process.env.APP_URL = testAppUrl;
-  globalThis.fetch = async (input) => {
-    const url = new URL(String(input));
-    const typeId = url.searchParams.get("type_id");
-    if (!typeId) {
-      bulkAttempted = true;
-      return new Response(JSON.stringify([]), {
-        status: 200,
-        headers: {
-          expires: new Date(Date.now() + 60_000).toUTCString()
-        }
-      });
-    }
-    perTypeIds.push(Number.parseInt(typeId, 10));
-    return new Response(JSON.stringify([]), {
-      status: 200,
-      headers: {
-        expires: new Date(Date.now() + 60_000).toUTCString(),
-        "x-pages": "1"
-      }
-    });
-  };
-
-  try {
-    assert.equal(await fetchPrices(db, "cold"), 1);
-    assert.equal(bulkAttempted, true);
-    assert.deepEqual(perTypeIds, [100]);
-  } finally {
-    globalThis.fetch = originalFetch;
-    restoreEnv("CONTACT_EMAIL", originalContactEmail);
-    restoreEnv("APP_URL", originalAppUrl);
-    db.close();
-  }
-});
-
 // ---------------------------------------------------------------------------
 // Empty ESI bodies (204 / empty 200, surfaced by the client as data=null)
 // ---------------------------------------------------------------------------
@@ -651,6 +604,7 @@ test("fetchPrices per-type keeps a type's prices when one of its pages has an em
 
 test("fetchPrices per-type fails the run when more than 5% of types get an empty body, still keeping their prices", async () => {
   const db = stalePricesDb([100, 200, 300]);
+  db.prepare("UPDATE prices SET rank_hot=type_id/100").run();
   try {
     await assert.rejects(
       withEsiFetch(
@@ -672,52 +626,302 @@ test("fetchPrices per-type fails the run when more than 5% of types get an empty
       last_error_msg: string | null;
     };
     assert.match(status.last_error_msg ?? "", /market order types got an empty ESI body/);
+    // The failed run committed types 100 and 300, so calc must pick them up.
+    assert.ok(readComputeDirty(db), "a failed run that committed prices must mark compute dirty");
   } finally {
     db.close();
   }
 });
 
-test("fetchPrices cold bulk falls back to per-type when a region page has an empty body", async () => {
+test("fetchPrices cold fails the run without per-type requests when region bulk lacks X-Pages", async () => {
+  const db = stalePricesDb([100]);
+  const originalError = console.error;
+  const errors: string[] = [];
+  console.error = (message?: unknown) => {
+    errors.push(String(message));
+  };
+  let bulkRequests = 0;
+  const perTypeIds: number[] = [];
+
+  try {
+    await assert.rejects(
+      withEsiFetch(
+        async (input) => {
+          const url = new URL(String(input));
+          const typeId = url.searchParams.get("type_id");
+          if (typeId !== null) {
+            perTypeIds.push(Number(typeId));
+            return ordersResponse([], 1);
+          }
+          bulkRequests += 1;
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { expires: new Date(Date.now() + 60_000).toUTCString() }
+          });
+        },
+        () => fetchPrices(db, "cold")
+      ),
+      /region bulk market orders response missing x-pages/
+    );
+
+    assert.equal(bulkRequests, 1);
+    assert.deepEqual(perTypeIds, []);
+    assert.deepEqual(priceRow(db, 100), { sell_min: 999, buy_max: 888, updated_at: "stale" });
+    const bulkFailed = errors.find((line) => line.includes('"event":"bulk_failed"'));
+    assert.ok(bulkFailed, `no bulk_failed log in ${JSON.stringify(errors)}`);
+    assert.equal((JSON.parse(bulkFailed) as { kept_previous_prices_for: number }).kept_previous_prices_for, 1);
+  } finally {
+    console.error = originalError;
+    db.close();
+  }
+});
+
+test("fetchPrices cold bulk fails without per-type requests when a region page has an empty body, keeping every price", async () => {
   const db = stalePricesDb([100, 200, 300]);
-  const originalWarn = console.warn;
+  const originalError = console.error;
+  const errors: string[] = [];
+  console.error = (message?: unknown) => {
+    errors.push(String(message));
+  };
+  const perTypeIds: number[] = [];
+
+  try {
+    await assert.rejects(
+      withEsiFetch(
+        async (input) => {
+          const url = new URL(String(input));
+          const typeId = url.searchParams.get("type_id");
+          const page = Number(url.searchParams.get("page") ?? "1");
+          if (typeId !== null) {
+            perTypeIds.push(Number(typeId));
+            return ordersResponse([], 1);
+          }
+          // Region bulk: page 2 (which would carry type 200) answers 204.
+          if (page === 2) return new Response(null, { status: 204, headers: { "x-pages": "3" } });
+          const id = page === 1 ? 100 : 300;
+          return ordersResponse([jitaOrder(id, id, id * 10, false)], 3);
+        },
+        () => fetchPrices(db, "cold")
+      ),
+      /ESI returned an empty body for .*page=2/
+    );
+
+    // Nothing is written until every bulk page is read, so all three keep their prices.
+    assert.deepEqual(
+      [100, 200, 300].map((typeId) => priceRow(db, typeId)),
+      [100, 200, 300].map(() => ({ sell_min: 999, buy_max: 888, updated_at: "stale" }))
+    );
+    assert.deepEqual(perTypeIds, [], "a bulk failure must not fan out into per-type requests");
+    assert.equal(readComputeDirty(db), null, "nothing was committed, so nothing to recompute");
+    const status = db.prepare("SELECT last_error_msg FROM fetcher_status WHERE name='esi-prices-cold'").get() as {
+      last_error_msg: string | null;
+    };
+    assert.match(status.last_error_msg ?? "", /empty body/);
+    assert.ok(errors.some((line) => line.includes('"event":"bulk_failed"')));
+  } finally {
+    console.error = originalError;
+    db.close();
+  }
+});
+
+test("fetchPrices cold bulk fails when a region page before the last comes back empty, keeping every price", async () => {
+  const db = stalePricesDb([100, 200, 300]);
+  const originalError = console.error;
+  const errors: string[] = [];
+  console.error = (message?: unknown) => {
+    errors.push(String(message));
+  };
+
+  try {
+    await assert.rejects(
+      withEsiFetch(
+        async (input) => {
+          const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+          // X-Pages 3, but page 2 (which carried type 200) is now [] because the book was
+          // re-paged during the read. Before: type 200 was written with no orders, nulling its prices.
+          if (page === 2) return ordersResponse([], 3);
+          const id = page === 1 ? 100 : 300;
+          return ordersResponse([jitaOrder(id, id, id * 10, false)], 3);
+        },
+        () => fetchPrices(db, "cold")
+      ),
+      /region bulk market orders page 2 of 3 came back empty/
+    );
+
+    assert.deepEqual(
+      [100, 200, 300].map((typeId) => priceRow(db, typeId)),
+      [100, 200, 300].map(() => ({ sell_min: 999, buy_max: 888, updated_at: "stale" }))
+    );
+    assert.equal(readComputeDirty(db), null, "nothing was committed, so nothing to recompute");
+    assert.ok(errors.some((line) => line.includes('"event":"bulk_failed"') && line.includes("page 2 of 3")));
+  } finally {
+    console.error = originalError;
+    db.close();
+  }
+});
+
+test("fetchPrices cold bulk accepts an empty last page", async () => {
+  const db = stalePricesDb([100, 200]);
+  try {
+    const count = await withEsiFetch(
+      async (input) => {
+        const page = Number(new URL(String(input)).searchParams.get("page") ?? "1");
+        return page === 1 ? ordersResponse([jitaOrder(100, 100, 1000, false)], 2) : ordersResponse([], 2);
+      },
+      () => fetchPrices(db, "cold")
+    );
+    assert.equal(count, 2);
+    assert.equal(priceRow(db, 100).sell_min, 1000);
+    // Type 200 has no orders anywhere in the book.
+    assert.equal(priceRow(db, 200).sell_min, null);
+  } finally {
+    db.close();
+  }
+});
+
+/** Prices for `typeIds` via per-type reads; `pages(typeId)` answers each page. */
+async function perTypeRun(
+  db: Database.Database,
+  typeIds: number[],
+  pages: (typeId: number, page: number) => Response
+): Promise<{ count: number; requested: string[]; warnings: string[] }> {
+  const requested: string[] = [];
   const warnings: string[] = [];
+  const originalWarn = console.warn;
   console.warn = (message?: unknown) => {
     warnings.push(String(message));
   };
-
   try {
     const count = await withEsiFetch(
       async (input) => {
         const url = new URL(String(input));
-        const typeId = url.searchParams.get("type_id");
+        const typeId = Number(url.searchParams.get("type_id"));
         const page = Number(url.searchParams.get("page") ?? "1");
-        if (typeId !== null) {
-          const id = Number(typeId);
-          return ordersResponse([jitaOrder(id, id, id * 10, false), jitaOrder(id, id + 1, id * 5, true)], 1);
-        }
-        // Region bulk: page 2 (which would carry type 200) answers 204.
-        if (page === 2) return new Response(null, { status: 204, headers: { "x-pages": "3" } });
-        const id = page === 1 ? 100 : 300;
-        return ordersResponse([jitaOrder(id, id, id * 10, false)], 3);
+        requested.push(`${typeId}:${page}`);
+        return pages(typeId, page);
       },
-      () => fetchPrices(db, "cold")
+      () => fetchPrices(db, "cold", typeIds.length)
     );
-
-    assert.equal(count, 3);
-    // Per-type fallback priced every type, including the one whose bulk page was empty.
-    assert.deepEqual(
-      [100, 200, 300].map((typeId) => [priceRow(db, typeId).sell_min, priceRow(db, typeId).buy_max]),
-      [
-        [1000, 500],
-        [2000, 1000],
-        [3000, 1500]
-      ]
-    );
-    const fallbackLine = warnings.find((line) => line.includes('"event":"fallback"'));
-    assert.ok(fallbackLine, `no fallback log in ${JSON.stringify(warnings)}`);
-    assert.match((JSON.parse(fallbackLine) as { error: string }).error, /^ESI returned an empty body for .*page=2/);
+    return { count, requested, warnings };
   } finally {
     console.warn = originalWarn;
+  }
+}
+
+const fullPageOf = (typeId: number, firstOrderId: number) =>
+  Array.from({ length: 1000 }, (_, index) => jitaOrder(typeId, firstOrderId + index, 50 + index, index % 2 === 0));
+
+test("fetchPrices per-type drops a type whose book has an empty page before the last X-Pages page", async () => {
+  const typeIds = Array.from({ length: 20 }, (_, index) => 101 + index);
+  const db = stalePricesDb(typeIds);
+  try {
+    const { count, requested, warnings } = await perTypeRun(db, typeIds, (typeId, page) => {
+      // Type 107: X-Pages 3, page 2 comes back [] (the book shrank while it was read).
+      if (typeId === 107) return ordersResponse(page === 1 ? fullPageOf(107, 50_000) : [], 3);
+      return ordersResponse([jitaOrder(typeId, typeId, typeId * 10, false), jitaOrder(typeId, typeId + 1, typeId * 5, true)], 1);
+    });
+
+    assert.equal(count, 19);
+    assert.deepEqual(requested.filter((entry) => entry.startsWith("107:")), ["107:1", "107:2"]);
+    assert.deepEqual(priceRow(db, 107), { sell_min: 999, buy_max: 888, updated_at: "stale" });
+    assert.equal(db.prepare("SELECT COUNT(*) FROM prices_book WHERE type_id=107").pluck().get(), 0);
+    assert.ok(warnings.some((line) => line.includes('"reason":"empty_page_before_last"') && line.includes('"type_id":107')));
+    const status = db.prepare("SELECT last_warning_msg FROM fetcher_status WHERE name='esi-prices-cold'").get() as {
+      last_warning_msg: string | null;
+    };
+    assert.match(status.last_warning_msg ?? "", /1 of 20 market order types got an empty ESI body .*\(ids 107\)/);
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices per-type drops a type whose later X-Pages page is gone (404) instead of failing the run", async () => {
+  const typeIds = Array.from({ length: 20 }, (_, index) => 101 + index);
+  const db = stalePricesDb(typeIds);
+  try {
+    const { count, warnings } = await perTypeRun(db, typeIds, (typeId, page) => {
+      if (typeId === 110) {
+        if (page === 1) return ordersResponse(fullPageOf(110, 60_000), 3);
+        return new Response(JSON.stringify({ error: "Requested page does not exist!" }), { status: 404, statusText: "Not Found" });
+      }
+      return ordersResponse([jitaOrder(typeId, typeId, typeId * 10, false)], 1);
+    });
+
+    assert.equal(count, 19);
+    assert.deepEqual(priceRow(db, 110), { sell_min: 999, buy_max: 888, updated_at: "stale" });
+    assert.equal(priceRow(db, 111).sell_min, 1110);
+    assert.ok(warnings.some((line) => line.includes('"reason":"page_404"') && line.includes('"type_id":110')));
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices per-type reads every X-Pages page even when an earlier page is short", async () => {
+  const db = stalePricesDb([100]);
+  try {
+    const { count, requested } = await perTypeRun(db, [100], (_typeId, page) =>
+      page === 1
+        ? ordersResponse([jitaOrder(100, 1, 120, false), jitaOrder(100, 2, 80, true)], 2)
+        : ordersResponse([jitaOrder(100, 3, 110, false)], 2)
+    );
+
+    assert.equal(count, 1);
+    assert.deepEqual(requested, ["100:1", "100:2"]);
+    // The cheaper sell order on page 2 is part of the book.
+    assert.equal(priceRow(db, 100).sell_min, 110);
+    assert.equal(priceRow(db, 100).buy_max, 80);
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices hot refuses to run before compute has ranked any type", async () => {
+  const db = stalePricesDb([100, 200]);
+  let requests = 0;
+  try {
+    await assert.rejects(
+      withEsiFetch(
+        async () => {
+          requests += 1;
+          return ordersResponse([], 1);
+        },
+        () => fetchPrices(db, "hot")
+      ),
+      /no hot-tier types are ranked yet/
+    );
+    assert.equal(requests, 0);
+    const status = db.prepare("SELECT last_error_msg FROM fetcher_status WHERE name='esi-prices-hot'").get() as {
+      last_error_msg: string | null;
+    };
+    assert.match(status.last_error_msg ?? "", /no hot-tier types are ranked yet/);
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices hot reads the ranked types in rank order, at most hotTierTypeBudget of them", async () => {
+  const typeIds = Array.from({ length: hotTierTypeBudget + 5 }, (_, index) => 1_000 + index);
+  const db = stalePricesDb(typeIds);
+  // Rank in reverse type order, so rank order differs from type order.
+  const rank = db.prepare("UPDATE prices SET rank_hot=? WHERE type_id=?");
+  typeIds.forEach((typeId, index) => rank.run(typeIds.length - index, typeId));
+  const requested: number[] = [];
+  const originalConcurrency = process.env.ESI_FETCH_CONCURRENCY;
+  process.env.ESI_FETCH_CONCURRENCY = "1";
+  try {
+    const count = await withEsiFetch(
+      async (input) => {
+        const typeId = Number(new URL(String(input)).searchParams.get("type_id"));
+        requested.push(typeId);
+        return ordersResponse([jitaOrder(typeId, typeId, 10, false)], 1);
+      },
+      () => fetchPrices(db, "hot")
+    );
+    assert.equal(count, hotTierTypeBudget);
+    assert.deepEqual(requested.slice(0, 3), [typeIds.at(-1), typeIds.at(-2), typeIds.at(-3)]);
+    assert.ok(!requested.includes(typeIds[0]!), "the lowest-ranked types beyond the budget are not fetched");
+  } finally {
+    restoreEnv("ESI_FETCH_CONCURRENCY", originalConcurrency);
     db.close();
   }
 });

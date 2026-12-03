@@ -206,3 +206,37 @@ test("pruneCachedArchives keeps the newest builds and never touches non-archive 
   assert.equal(fs.existsSync(path.join(dir, "eve-online-static-data-300-jsonl.zip")), true);
   assert.equal(fs.existsSync(path.join(dir, "sqlite-latest.sqlite")), true);
 });
+
+test("refreshSde never replaces the imported build with an older archive on the new-build path", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-refresh-older-"));
+  const cacheDir = path.join(tempDir, "cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const db = new Database(":memory:");
+  migrate(db);
+
+  try {
+    const current = buildArchive(tempDir, 3_271_455, 6001);
+    await refreshSde(db, { archivePath: current, archiveUrl: "file://current", fetchImpl: headFetch(3_271_455), cacheDir });
+    assert.equal(readImportedSdeBuild(db), 3_271_455);
+
+    // HEAD names a newer build, but the archive that arrives is an older one (a stale mirror or
+    // cache). importSde must refuse it before writing anything.
+    const stale = buildArchive(tempDir, 3_198_772, 6002);
+    await assert.rejects(
+      refreshSde(db, { archivePath: stale, archiveUrl: "file://stale", fetchImpl: headFetch(3_300_000), cacheDir }),
+      /is build 3198772, older than the imported build 3271455/
+    );
+    assert.equal(readImportedSdeBuild(db), 3_271_455);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM types WHERE type_id=6002").pluck().get(), 0);
+
+    // HEAD itself names an older build: fail before downloading.
+    await assert.rejects(
+      refreshSde(db, { archivePath: stale, archiveUrl: "file://stale", fetchImpl: headFetch(3_198_772), cacheDir }),
+      /latest SDE is build 3198772, older than the imported build 3271455/
+    );
+    assert.equal(readImportedSdeBuild(db), 3_271_455);
+  } finally {
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});

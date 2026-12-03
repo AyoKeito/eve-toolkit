@@ -48,12 +48,14 @@ export function persistAdjustedPrices(db: Db, rows: AdjustedPriceRow[], updatedA
  */
 export async function fetchAdjustedPrices(db: Db): Promise<number> {
   const esi = createEsiClient(db);
-  return runFetcher(db, "esi-adjusted-prices", async () => {
+  return runFetcher(db, "esi-adjusted-prices", { feedsCalc: true }, async (run) => {
     const path = "/latest/markets/prices/?datasource=tranquility";
     const rows = await esi.getJson<AdjustedPriceRow[] | null>(path);
     // The whole run is this one request, so a null (204 / empty 200) body means nothing was
     // fetched: fail the run and leave every stored adjusted price as it was.
     if (rows === null) throw new EsiEmptyBodyError(path);
-    return persistAdjustedPrices(db, rows, nowIso());
+    const count = persistAdjustedPrices(db, rows, nowIso());
+    run.committed();
+    return count;
   });
 }

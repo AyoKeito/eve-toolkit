@@ -5,6 +5,9 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import * as scheduler from "../src/jobs/scheduler.js";
+import { runFetcherCatchUp } from "../src/jobs/scheduler.js";
+import { killmailsWindowDays } from "../src/config.js";
+import { killmailWindowDays } from "../src/fetchers/killmails.js";
 import { migrate } from "../src/db.js";
 import { markComputeDirty, readComputeDirty } from "../src/lib/compute-generation.js";
 import { createSchedulerLogger, runLoggedJob } from "../src/jobs/scheduler-log.js";
@@ -20,8 +23,8 @@ type StartupWarmupDeps = {
 
 type RunStartupWarmup = (
   db: Database.Database,
-  options: { nowMs: number; deps: StartupWarmupDeps }
-) => Promise<unknown>;
+  options: { lockRoot: string; nowMs: number; deps: StartupWarmupDeps; logger?: { write(entry: Record<string, unknown>): void } }
+) => Promise<{ ran: string[]; skipped: string[] }>;
 
 type RunDebouncedCompute = (
   db: Database.Database,
@@ -98,40 +101,17 @@ function insertFetcherSuccess(db: Database.Database, name: string, now: string):
   );
 }
 
-function insertFetcherFailure(db: Database.Database, name: string, lastSuccess: string | null, lastErrorAt: string): void {
-  db.prepare("INSERT INTO fetcher_status(name, last_success, last_error_at, last_error_msg) VALUES (?, ?, ?, 'ESI 504')").run(
-    name,
-    lastSuccess,
-    lastErrorAt
-  );
-}
-
-type RunFetcherCatchUp = (
-  db: Database.Database,
-  options: {
-    deps: {
-      fetchLpOffers(db: Database.Database): Promise<number>;
-      fetchHistory(db: Database.Database): Promise<number>;
-      fetchKillmails?(db: Database.Database): Promise<unknown>;
-      fetchContracts?(db: Database.Database): Promise<unknown>;
-    };
-  }
-) => Promise<string[]>;
-
-function runFetcherCatchUpExport(): RunFetcherCatchUp {
-  const maybeRunFetcherCatchUp = (scheduler as { runFetcherCatchUp?: RunFetcherCatchUp }).runFetcherCatchUp;
-  if (typeof maybeRunFetcherCatchUp !== "function") {
-    assert.fail("runFetcherCatchUp export is missing");
-  }
-  return maybeRunFetcherCatchUp;
-}
-
 function runStartupWarmupExport(): RunStartupWarmup {
   const maybeRunStartupWarmup = (scheduler as { runStartupWarmup?: RunStartupWarmup }).runStartupWarmup;
   if (typeof maybeRunStartupWarmup !== "function") {
     assert.fail("runStartupWarmup export is missing");
   }
   return maybeRunStartupWarmup;
+}
+
+/** A scratch directory for the per-job scheduler locks; never the real data directory. */
+function tempLockRoot(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "eve-warmup-lock-"));
 }
 
 function runDebouncedComputeExport(): RunDebouncedCompute {
@@ -278,6 +258,7 @@ test("vacuumDatabase runs SQLite VACUUM through the scheduler helper", () => {
 
 test("startup warmup bootstraps empty leaderboard data in dependency order", async () => {
   const db = memoryDb();
+  const lockRoot = tempLockRoot();
   const calls: string[] = [];
   const now = "2026-05-18T12:00:00.000Z";
   const deps: StartupWarmupDeps = {
@@ -315,7 +296,7 @@ test("startup warmup bootstraps empty leaderboard data in dependency order", asy
   };
 
   try {
-    await runStartupWarmupExport()(db, { nowMs: Date.parse(now), deps });
+    await runStartupWarmupExport()(db, { lockRoot, nowMs: Date.parse(now), deps });
 
     assert.deepEqual(calls, [
       "import-sde",
@@ -329,11 +310,13 @@ test("startup warmup bootstraps empty leaderboard data in dependency order", asy
     ]);
   } finally {
     db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
   }
 });
 
 test("startup warmup skips when leaderboard data and fetchers are current", async () => {
   const db = memoryDb();
+  const lockRoot = tempLockRoot();
   const calls: string[] = [];
   const now = "2026-05-18T12:00:00.000Z";
   insertSdeReadyRows(db, now);
@@ -374,136 +357,301 @@ test("startup warmup skips when leaderboard data and fetchers are current", asyn
   };
 
   try {
-    await runStartupWarmupExport()(db, { nowMs: Date.parse(now), deps });
+    await runStartupWarmupExport()(db, { lockRoot, nowMs: Date.parse(now), deps });
 
     assert.deepEqual(calls, []);
   } finally {
     db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
   }
 });
 
-test("fetcher catch-up retries a failing daily fetcher and marks compute dirty", async () => {
+test("startup warmup leaves a fetch to the scheduled run or catch-up that holds its lock, and logs it", async () => {
   const db = memoryDb();
+  const lockRoot = tempLockRoot();
   const calls: string[] = [];
-  insertFetcherFailure(db, "esi-lp", "2026-06-09T11:10:00.000Z", "2026-06-10T11:10:00.000Z");
-  insertFetcherSuccess(db, "esi-history", "2026-06-10T11:35:00.000Z");
+  const events: Array<Record<string, unknown>> = [];
+  // Back after more than 48 h down: history and LP are stale, and the :25 catch-up (missed slot)
+  // is already rerunning history under scheduler-esi-history.lock when the warmup reaches it.
+  const now = "2026-12-03T14:25:30.000Z";
+  insertSdeReadyRows(db, now);
+  insertOfferReadyRows(db, now);
+  insertPriceReadyRows(db, now);
+  insertHistoryReadyRows(db, now);
+  insertAdjustedPriceReadyRows(db, now);
+  insertCalcReadyRows(db, now);
+  for (const name of ["esi-prices-cold", "esi-prices-hot", "esi-adjusted-prices"]) insertFetcherSuccess(db, name, now);
+  for (const name of ["esi-lp", "esi-history"]) insertFetcherSuccess(db, name, "2026-11-30T12:17:40.000Z");
+  const deps: StartupWarmupDeps = {
+    async importSde() {
+      calls.push("import-sde");
+      return {};
+    },
+    async fetchLpOffers() {
+      calls.push("esi-lp");
+      return 1;
+    },
+    async fetchPrices(_target, tier) {
+      calls.push(`esi-prices-${tier}`);
+      return 1;
+    },
+    async fetchAdjustedPrices() {
+      calls.push("esi-adjusted-prices");
+      return 1;
+    },
+    async fetchHistory() {
+      calls.push("esi-history");
+      return 1;
+    },
+    recomputeAndPersist() {
+      calls.push("compute");
+      return 1;
+    }
+  };
+  const refreshLock = await import("../src/lib/refresh-lock.js");
+  const held = await refreshLock.acquireRefreshLock({
+    job: "scheduler:fetcher-catch-up:esi-history",
+    lockDir: path.join(lockRoot, "scheduler-esi-history.lock")
+  });
 
   try {
-    const ran = await runFetcherCatchUpExport()(db, {
-      deps: {
-        async fetchLpOffers() {
-          calls.push("esi-lp");
-          return 1;
-        },
-        async fetchHistory() {
-          calls.push("esi-history");
-          return 1;
-        }
-      }
+    const result = await runStartupWarmupExport()(db, {
+      lockRoot,
+      nowMs: Date.parse(now),
+      deps,
+      logger: { write: (entry) => events.push(entry) }
     });
 
-    assert.deepEqual(ran, ["esi-lp"]);
-    assert.deepEqual(calls, ["esi-lp"]);
-    assert.ok(readComputeDirty(db), "compute should be marked dirty after a catch-up fetch");
+    // Before: the warmup ran history a second time alongside the catch-up.
+    assert.deepEqual(calls, ["esi-lp", "compute"]);
+    assert.deepEqual(result.ran, ["esi-lp", "compute"]);
+    assert.deepEqual(result.skipped, ["esi-history"]);
+    assert.deepEqual(
+      events.map((event) => [event.job, event.event, event.fetcher, event.reason]),
+      [["startup-warmup", "warmup_skip", "esi-history", "refresh_lock_busy"]]
+    );
+    assert.equal((events[0]?.lock_owner as { job?: string } | undefined)?.job, "scheduler:fetcher-catch-up:esi-history");
+    // The warmup released the LP lock it took, so the next scheduled LP run is not blocked.
+    assert.deepEqual(fs.readdirSync(lockRoot), ["scheduler-esi-history.lock"]);
+  } finally {
+    held.release();
+    db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
+  }
+});
+
+const catchUpNow = Date.parse("2026-12-03T14:25:00.000Z");
+
+/** Every daily fetcher succeeded today after its slot, and the killmail window is fully ingested. */
+function insertHealthyDailyFetchers(db: Database.Database): void {
+  for (const name of ["esi-lp", "esi-adjusted-prices", "esi-history", "killmails", "esi-contracts"]) {
+    insertFetcherSuccess(db, name, "2026-12-03T13:10:00.000Z");
+  }
+  const insertDay = db.prepare(
+    "INSERT INTO killmail_days(day, status, attempts, killmails_kept, last_attempt_at, last_error, updated_at) VALUES (?, 'ingested', 1, 3120, ?, NULL, ?)"
+  );
+  for (const day of killmailWindowDays(catchUpNow, killmailsWindowDays())) {
+    insertDay.run(day, "2026-12-03T12:37:40.000Z", "2026-12-03T12:37:40.000Z");
+  }
+}
+
+function setFetcherStatus(db: Database.Database, name: string, lastSuccess: string | null, lastErrorAt: string | null): void {
+  db.prepare(`
+    INSERT INTO fetcher_status(name, last_success, last_error_at, last_error_msg) VALUES (?, ?, ?, ?)
+    ON CONFLICT(name) DO UPDATE SET
+      last_success=excluded.last_success, last_error_at=excluded.last_error_at, last_error_msg=excluded.last_error_msg
+  `).run(name, lastSuccess, lastErrorAt, lastErrorAt ? "ESI 504" : null);
+}
+
+/** Stand-ins for every fetcher, so no catch-up test reaches a real one. */
+function recordingRunners(calls: string[], failing: Record<string, Error> = {}) {
+  const runner = (name: string) => async () => {
+    calls.push(name);
+    if (failing[name]) throw failing[name];
+    return 1;
+  };
+  return {
+    "esi-prices-hot": runner("esi-prices-hot"),
+    "esi-prices-cold": runner("esi-prices-cold"),
+    "esi-lp": runner("esi-lp"),
+    "esi-adjusted-prices": runner("esi-adjusted-prices"),
+    "esi-history": runner("esi-history"),
+    killmails: runner("killmails"),
+    "esi-contracts": runner("esi-contracts")
+  };
+}
+
+async function withCatchUpFixture(
+  body: (fixture: { db: Database.Database; lockRoot: string; events: Array<Record<string, unknown>> }) => Promise<void>
+): Promise<void> {
+  const db = memoryDb();
+  const lockRoot = fs.mkdtempSync(path.join(os.tmpdir(), "eve-catch-up-lock-"));
+  const events: Array<Record<string, unknown>> = [];
+  try {
+    await body({ db, lockRoot, events });
   } finally {
     db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
   }
+}
+
+function catchUpLogger(events: Array<Record<string, unknown>>) {
+  return {
+    write(entry: Record<string, unknown>) {
+      events.push(entry);
+    }
+  };
+}
+
+test("fetcher catch-up retries a failing daily fetcher and marks compute dirty", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-lp", "2026-12-02T12:10:00.000Z", "2026-12-03T12:09:40.000Z");
+
+    const runs = await runFetcherCatchUp(db, {
+      lockRoot,
+      nowMs: catchUpNow,
+      runners: recordingRunners(calls),
+      logger: catchUpLogger(events)
+    });
+
+    assert.deepEqual(calls, ["esi-lp"]);
+    assert.deepEqual(runs.map((run) => [run.fetcher, run.decision.reason, run.outcome]), [["esi-lp", "last-run-failed", "ran"]]);
+    assert.ok(readComputeDirty(db), "compute should be marked dirty after a catch-up fetch");
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher, event.due]),
+      [["catch_up_run", "esi-lp", "last-run-failed"]]
+    );
+  });
+});
+
+test("fetcher catch-up reruns adjusted prices when today's slot passed without a run", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    // No error recorded: the 12:13 slot never fired (app restarting, or node-cron dropped it).
+    setFetcherStatus(db, "esi-adjusted-prices", "2026-12-02T12:13:20.000Z", null);
+
+    const runs = await runFetcherCatchUp(db, {
+      lockRoot,
+      nowMs: catchUpNow,
+      runners: recordingRunners(calls),
+      logger: catchUpLogger(events)
+    });
+
+    assert.deepEqual(calls, ["esi-adjusted-prices"]);
+    assert.deepEqual(runs[0]?.decision, { due: true, reason: "missed-slot", slot: "2026-12-03T12:13:00.000Z" });
+    assert.ok(readComputeDirty(db), "adjusted prices feed job costs, so compute must be marked dirty");
+    assert.equal(events[0]?.slot, "2026-12-03T12:13:00.000Z");
+  });
 });
 
 test("fetcher catch-up retries a failing contract scan and marks compute dirty", async () => {
-  const db = memoryDb();
-  const calls: string[] = [];
-  insertFetcherSuccess(db, "esi-lp", "2026-06-10T11:10:00.000Z");
-  insertFetcherSuccess(db, "esi-history", "2026-06-10T11:35:00.000Z");
-  // Contracts now run once daily, so a failed run must be retried by catch-up, not left for 24h.
-  insertFetcherFailure(db, "esi-contracts", "2026-06-09T13:00:00.000Z", "2026-06-10T13:00:00.000Z");
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-contracts", "2026-12-02T13:08:00.000Z", "2026-12-03T13:07:50.000Z");
 
-  try {
-    const ran = await runFetcherCatchUpExport()(db, {
-      deps: {
-        async fetchLpOffers() {
-          calls.push("esi-lp");
-          return 1;
-        },
-        async fetchHistory() {
-          calls.push("esi-history");
-          return 1;
-        },
-        async fetchContracts() {
-          calls.push("esi-contracts");
-          return 1;
-        }
-      }
-    });
+    await runFetcherCatchUp(db, { lockRoot, nowMs: catchUpNow, runners: recordingRunners(calls) });
 
-    assert.deepEqual(ran, ["esi-contracts"]);
     assert.deepEqual(calls, ["esi-contracts"]);
     assert.ok(readComputeDirty(db), "compute should be marked dirty after a contract catch-up");
-  } finally {
-    db.close();
-  }
+  });
+});
+
+test("fetcher catch-up runs killmails while archive days are outstanding, without marking compute dirty", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    // Yesterday's archive was not published at 12:37, so the day is still pending.
+    db.prepare("UPDATE killmail_days SET status='pending', killmails_kept=NULL WHERE day='2026-12-02'").run();
+
+    const runs = await runFetcherCatchUp(db, { lockRoot, nowMs: catchUpNow, runners: recordingRunners(calls) });
+
+    assert.deepEqual(calls, ["killmails"]);
+    assert.equal(runs[0]?.decision.reason, "outstanding-work");
+    assert.equal(readComputeDirty(db), null);
+  });
 });
 
 test("fetcher catch-up does nothing when the daily fetchers are healthy", async () => {
-  const db = memoryDb();
-  const calls: string[] = [];
-  insertFetcherSuccess(db, "esi-lp", "2026-06-10T11:10:00.000Z");
-  insertFetcherSuccess(db, "esi-history", "2026-06-10T11:35:00.000Z");
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    // Hot and cold failing is left to their own 15- and 60-minute slots.
+    setFetcherStatus(db, "esi-prices-hot", "2026-12-03T14:00:04.000Z", "2026-12-03T14:15:30.000Z");
+    setFetcherStatus(db, "esi-prices-cold", null, "2026-12-03T13:53:30.000Z");
 
-  try {
-    const ran = await runFetcherCatchUpExport()(db, {
-      deps: {
-        async fetchLpOffers() {
-          calls.push("esi-lp");
-          return 1;
-        },
-        async fetchHistory() {
-          calls.push("esi-history");
-          return 1;
-        }
-      }
+    const runs = await runFetcherCatchUp(db, {
+      lockRoot,
+      nowMs: catchUpNow,
+      runners: recordingRunners(calls),
+      logger: catchUpLogger(events)
     });
 
-    assert.deepEqual(ran, []);
+    assert.deepEqual(runs, []);
     assert.deepEqual(calls, []);
+    assert.deepEqual(events, []);
     assert.equal(readComputeDirty(db), null);
-  } finally {
-    db.close();
-  }
+  });
 });
 
 test("fetcher catch-up still retries history when the lp retry throws", async () => {
-  const db = memoryDb();
-  const calls: string[] = [];
-  insertFetcherFailure(db, "esi-lp", null, "2026-06-10T11:10:00.000Z");
-  insertFetcherFailure(db, "esi-history", "2026-06-08T11:20:00.000Z", "2026-06-10T11:20:00.000Z");
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-lp", null, "2026-12-03T12:09:30.000Z");
+    setFetcherStatus(db, "esi-history", "2026-12-01T12:30:00.000Z", "2026-12-03T12:17:30.000Z");
 
-  try {
     await assert.rejects(
-      runFetcherCatchUpExport()(db, {
-        deps: {
-          async fetchLpOffers() {
-            calls.push("esi-lp");
-            throw new Error("ESI 504");
-          },
-          async fetchHistory() {
-            calls.push("esi-history");
-            return 1;
-          }
-        }
+      runFetcherCatchUp(db, {
+        lockRoot,
+        nowMs: catchUpNow,
+        runners: recordingRunners(calls, { "esi-lp": new Error("ESI 504") })
       }),
       /ESI 504/
     );
 
     assert.deepEqual(calls, ["esi-lp", "esi-history"]);
     assert.ok(readComputeDirty(db), "history catch-up should still mark compute dirty");
-  } finally {
-    db.close();
-  }
+  });
+});
+
+test("fetcher catch-up skips a due fetcher whose scheduled run holds its lock, and logs it", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-history", "2026-12-02T12:31:00.000Z", null);
+    // A history run takes ~15 minutes (median 925 s in scheduler.log); while one is still going it
+    // holds scheduler-esi-history.lock, and the catch-up must not start a second one.
+    const refreshLock = await import("../src/lib/refresh-lock.js");
+    const held = await refreshLock.acquireRefreshLock({
+      job: "scheduler:esi-history",
+      lockDir: path.join(lockRoot, "scheduler-esi-history.lock")
+    });
+    try {
+      const runs = await runFetcherCatchUp(db, {
+        lockRoot,
+        nowMs: catchUpNow,
+        runners: recordingRunners(calls),
+        logger: catchUpLogger(events)
+      });
+
+      assert.deepEqual(calls, []);
+      assert.deepEqual(runs.map((run) => [run.fetcher, run.outcome]), [["esi-history", "skipped-lock-busy"]]);
+      assert.equal(events[0]?.event, "catch_up_skip");
+      assert.equal(events[0]?.fetcher, "esi-history");
+      assert.equal((events[0]?.lock_owner as { job?: string } | undefined)?.job, "scheduler:esi-history");
+    } finally {
+      held.release();
+    }
+  });
 });
 
 test("startup warmup imports SDE when only non-SDE import metadata exists", async () => {
   const db = memoryDb();
+  const lockRoot = tempLockRoot();
   const calls: string[] = [];
   const now = "2026-05-18T12:00:00.000Z";
   db.prepare(`
@@ -549,11 +697,12 @@ test("startup warmup imports SDE when only non-SDE import metadata exists", asyn
   };
 
   try {
-    await runStartupWarmupExport()(db, { nowMs: Date.parse(now), deps });
+    await runStartupWarmupExport()(db, { lockRoot, nowMs: Date.parse(now), deps });
 
     assert.deepEqual(calls, ["import-sde", "compute"]);
   } finally {
     db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
   }
 });
 

@@ -342,6 +342,25 @@ export function migrate(db: Db): void {
       FOREIGN KEY(killmail_id) REFERENCES killmails(killmail_id) ON DELETE CASCADE
     );
 
+    -- One row per UTC day of the EVE-Ref killmail archive the fetcher has dealt with
+    -- (fetchers/killmails.ts). ingested: the day's kills are stored. pending: the archive
+    -- was not published yet or the download failed; later runs retry it. missing: EVE-Ref
+    -- kept answering 404 a week after the day ended; reported every run and re-checked once a
+    -- day while the day is inside the 90-day window. next_attempt_at: the earliest time a
+    -- pending or missing day is read again (NULL: the next run).
+    CREATE TABLE IF NOT EXISTS killmail_days(
+      day TEXT PRIMARY KEY,
+      status TEXT NOT NULL CHECK(status IN ('ingested', 'pending', 'missing')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      not_found_attempts INTEGER NOT NULL DEFAULT 0,
+      error_attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT,
+      killmails_kept INTEGER,
+      last_attempt_at TEXT,
+      last_error TEXT,
+      updated_at TEXT NOT NULL
+    );
+
     -- Fit dictionary: one row per distinct fingerprint (hull + fitted modules, ammo
     -- excluded). module_list_json is the buildable shopping list; loss_count is the
     -- lifetime popularity tally. Time-windowed "trending" is a GROUP BY over killmails.
