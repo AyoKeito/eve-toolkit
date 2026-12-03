@@ -1,5 +1,7 @@
 import "dotenv/config";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
@@ -49,6 +51,12 @@ const STATIC_PURGE_PATHS = [
   "/lp/app.js",
   "/lp/ui-model.js",
   "/lp/diagnostics.js",
+  "/lp/format.js",
+  "/lp/flags.js",
+  "/lp/detail-drawer.js",
+  "/lp/floating-table.js",
+  "/lp/health-chips.js",
+  "/lp/row-cache.js",
   "/shared/diagnostics.js",
   "/shared/utils.js",
   "/shared/base.css",
@@ -293,6 +301,22 @@ test("canonical static purge URLs cover query-less lp, shared, missions, and age
     assert.ok(!urls.includes(`${origin}/lp/index.html`), "/lp/index.html is not the navigated key");
     assert.ok(!urls.includes(`${origin}/missions/index.html`), "/missions/index.html is not the navigated key");
     assert.ok(!urls.includes(`${origin}/agents/index.html`), "/agents/index.html is not the navigated key");
+  });
+});
+
+test("static purge URLs cover every module the LP page preloads", () => {
+  // The LP shell modulepreloads its whole import graph (modulepreload.test.ts). A module left
+  // out of the purge stays edge-stale for up to an hour after a deploy, and a stale module
+  // missing a newly imported export stops app.js from loading at all.
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  const preloaded = [...html.matchAll(/<link rel="modulepreload" href="([^"]+)" \/>/g)].map((match) => match[1]);
+  assert.ok(preloaded.includes("/lp/detail-drawer.js"), "LP shell modulepreload list not found");
+  const origin = siteOriginForTest(appUrlUnderTest);
+  withAppUrl(appUrlUnderTest, () => {
+    const urls = new Set(canonicalPurgeStaticUrls());
+    for (const modulePath of preloaded) {
+      assert.ok(urls.has(`${origin}${modulePath}`), `${modulePath} is preloaded by /lp/ but not in the static purge list`);
+    }
   });
 });
 

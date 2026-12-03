@@ -1,11 +1,17 @@
 import {
   cargoFlag,
+  corpSearchStatus,
+  DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
+  effectiveLpPerHour,
   formatDailyVolume,
+  initiallyExpandedKey,
   isNoValue,
+  matchCorpSearch,
   offerIskPerLp,
   offerRoi,
-  resolveCorpOption
+  offerRowKey,
+  resolveLinkedCorp
 } from "./ui-model.js";
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { debounce } from "/shared/utils.js";
@@ -13,7 +19,8 @@ import { compact, isk, pctFormat, ratio } from "./format.js";
 import { renderFlags, riskFlag, vanityFlag } from "./flags.js";
 import { detailBlock } from "./detail-drawer.js";
 import { initializeFloatingScrollbar, initializeFloatingTableHeader, scheduleTableChrome } from "./floating-table.js";
-import { loadHealth } from "./health-chips.js";
+import { startHealthRefresh } from "./health-chips.js";
+import { createRowCache, loadCachedThenNetwork } from "./row-cache.js";
 
 const controls = [
   "search",
@@ -59,13 +66,47 @@ const mfgRibbonCollapsedKey = "lp:mfgRibbonCollapsed";
 
 const $ = (id) => document.getElementById(id);
 const defaultMaxRiskTier = "NULLSEC";
-const rowsCachePrefix = "eve-lp-offers:v4-basis:";
+// Every key under "eve-lp-offers:" that the current cache index does not list is deleted
+// at start-up, including the unbounded v4 entries older pages wrote.
+const rowsCacheOwnedPrefix = "eve-lp-offers:";
+const rowsCachePrefix = "eve-lp-offers:v5:";
+// Measured n=100 bodies are 0.36M (default) to 0.81M (sortBy=isk) UTF-16 units, so this
+// keeps the last 2 to 5 filter states in well under half of Chrome's 5.24M-unit quota.
+const rowsCacheMaxEntries = 6;
+const rowsCacheMaxSize = 2_000_000;
 const filtersCollapsedKey = "filtersCollapsed";
 let corpOptions = [];
 let corpById = new Map();
+// "loading" until /api/corps answers, then "loaded" or "failed".
+let corpListState = "loading";
 let rowsRequestSeq = 0;
+// The row the user expanded or collapsed by hand during the current load (offer id
+// string, or null for "none open"); undefined until they click. Survives the second
+// render of a load that first drew cached rows.
+let userExpandedRowKey;
 
 initializeDiagnostics();
+
+const rowCache = openRowCache();
+
+function openRowCache() {
+  // Session storage can be blocked (some private modes, sandboxed frames): rows then load
+  // from the network only, which the warning makes visible in the console.
+  try {
+    const storage = window.sessionStorage;
+    if (!storage) throw new Error("sessionStorage is not available");
+    return createRowCache(storage, {
+      prefix: rowsCachePrefix,
+      ownedPrefix: rowsCacheOwnedPrefix,
+      maxEntries: rowsCacheMaxEntries,
+      maxSize: rowsCacheMaxSize,
+      warn: (message, error) => console.warn(`LP ${message}`, error)
+    });
+  } catch (error) {
+    console.warn("LP row cache disabled: session storage is not usable", error);
+    return null;
+  }
+}
 
 function runWhenIdle(callback) {
   if (window.requestIdleCallback) {
@@ -116,6 +157,7 @@ function readParams() {
     }
   }
   if (!$("sortBy").value) $("sortBy").value = "iskPerLp";
+  normalizeLpPerHourInput();
   syncRiskTierFilter();
   syncLevel5MissionFilter();
   syncBasisFilter();
@@ -123,6 +165,16 @@ function readParams() {
   syncQualityToggleButtons();
   syncMfgMode();
   syncCorpSearchFromId();
+}
+
+// Show the LP/hour the table and the metric strip actually use: a committed value of 0,
+// a negative number or a blank box becomes the 30000 default (effectiveLpPerHour, the
+// same rule the server applies). Runs on load and on "change", not while typing.
+function normalizeLpPerHourInput() {
+  const input = $("lpPerHour");
+  if (!input) return;
+  const effective = String(effectiveLpPerHour(input.value));
+  if (input.value !== effective) input.value = effective;
 }
 
 function resetFilters() {
@@ -140,6 +192,7 @@ function resetFilters() {
   $("basis").value = "best";
   $("bpc").value = "none";
   $("corpSearch").value = "";
+  resolveCorpSelection();
   $("sortBy").value = "iskPerLp";
   syncRiskTierFilter();
   syncLevel5MissionFilter();
@@ -163,7 +216,7 @@ function setCorpOptions(rows) {
     list.textContent = "";
     for (const corp of corpOptions) {
       const option = document.createElement("option");
-      // value is the picker text (what resolveCorpOption matches on). Do NOT set a
+      // value is the picker text (what matchCorpSearch matches on). Do NOT set a
       // separate `label`: Chrome renders the value but Firefox renders the label, so
       // a corp_id label showed raw ids in the Firefox dropdown. textContent mirrors
       // the value as the cross-browser display fallback.
@@ -173,46 +226,81 @@ function setCorpOptions(rows) {
     }
   }
 
-  if ($("corpSearch")?.value.trim()) {
-    const changed = resolveCorpSelection();
-    if (changed) debouncedLoad();
-  } else {
-    syncCorpSearchFromId();
-  }
+  if (syncCorpSelection()) debouncedLoad();
 }
 
 async function loadCorpOptions() {
-  const response = await apiFetch("/lp/api/corps");
-  if (!response.ok) return;
-  const data = await response.json();
-  setCorpOptions(data.rows);
+  let rows;
+  try {
+    const response = await apiFetch("/lp/api/corps");
+    if (!response.ok) throw responseError(response, "Corporations");
+    const data = await response.json();
+    if (!Array.isArray(data?.rows)) throw new Error("Corporations response has no rows array");
+    rows = data.rows;
+  } catch (error) {
+    // Typed corp text can then never resolve, and a corp id from the link cannot be named;
+    // the note under the box says so.
+    corpListState = "failed";
+    console.warn("LP corporation list failed to load", error);
+    if (syncCorpSelection()) debouncedLoad();
+    return;
+  }
+  // Outside the try: an error while rendering the list is a bug in this page, not a failed
+  // load, and must surface as itself.
+  corpListState = "loaded";
+  setCorpOptions(rows);
 }
 
+// Re-check the corporation filter once the list state changes: typed text is matched
+// again, an empty box shows the name of the corp id from the link. Returns true when the
+// corp id changed, so the caller reloads the rows.
+function syncCorpSelection() {
+  return $("corpSearch")?.value.trim() ? resolveCorpSelection() : syncCorpSearchFromId();
+}
+
+// The box is empty: show the corp id from the link by name, or say in the note why it
+// cannot be named (resolveLinkedCorp). Returns true when the id was dropped.
 function syncCorpSearchFromId() {
   const corpInput = $("corp");
   const corpSearch = $("corpSearch");
-  if (!corpInput || !corpSearch) return;
-  if (!corpInput.value) {
-    if (document.activeElement !== corpSearch) corpSearch.value = "";
-    return;
-  }
-  const corp = corpById.get(corpInput.value);
-  if (corp) corpSearch.value = corpDisplayName(corp);
+  if (!corpInput || !corpSearch) return false;
+  const linked = resolveLinkedCorp(corpOptions, corpInput.value, corpListState);
+  const changed = linked.corpId !== corpInput.value;
+  corpInput.value = linked.corpId;
+  if (linked.text || document.activeElement !== corpSearch) corpSearch.value = linked.text;
+  renderCorpSearchStatus(linked.status);
+  return changed;
 }
 
+// Map the corporation box text to the hidden corp id. Only text naming exactly one
+// corporation filters, and when it is not that corporation's full name the note says which
+// one is shown. For anything else the corp id is cleared (so the URL and the rows are the
+// all-corporations view) and the box is marked with a note that says what was typed and
+// that it matched nothing or several corporations.
 function resolveCorpSelection() {
   const corpInput = $("corp");
   const corpSearch = $("corpSearch");
   if (!corpInput || !corpSearch) return false;
   const previousCorpId = corpInput.value;
-  const value = corpSearch.value.trim();
-  if (!value) {
-    corpInput.value = "";
-    return corpInput.value !== previousCorpId;
-  }
-  const corp = resolveCorpOption(corpOptions, value);
-  corpInput.value = corp ? String(corp.corp_id) : "";
+  const match = matchCorpSearch(corpOptions, corpSearch.value);
+  corpInput.value = match.corp ? String(match.corp.corp_id) : "";
+  renderCorpSearchStatus(corpSearchStatus(match, corpListState));
   return corpInput.value !== previousCorpId;
+}
+
+// status: { tone: "warn" | "info", text } or null (corpSearchStatus, resolveLinkedCorp).
+// Only a warning marks the box invalid.
+function renderCorpSearchStatus(status) {
+  const corpSearch = $("corpSearch");
+  const note = $("corpSearchStatus");
+  if (corpSearch) {
+    if (status?.tone === "warn") corpSearch.setAttribute("aria-invalid", "true");
+    else corpSearch.removeAttribute("aria-invalid");
+  }
+  if (!note) return;
+  note.textContent = status?.text ?? "";
+  note.dataset.tone = status?.tone ?? "";
+  note.hidden = !status;
 }
 
 function syncToggleGroup(selector, dataKey, activeValue) {
@@ -351,6 +439,13 @@ function buildParams() {
       if (input.checked !== input.defaultChecked) params.set(id, String(input.checked));
       continue;
     }
+    if (id === "lpPerHour") {
+      // Send the rate the server will use, so the URL never carries a 0 or negative rate
+      // the server would silently replace.
+      const rate = effectiveLpPerHour(input.value);
+      if (rate !== DEFAULT_LP_PER_HOUR) params.set(id, String(rate));
+      continue;
+    }
     if (input.value !== "" && input.value !== controlDefaultValue(input)) params.set(id, input.value);
   }
   params.set("n", "100");
@@ -407,10 +502,6 @@ function activateSortHeader(header) {
   header.querySelector(".sort-header")?.addEventListener("click", () => {
     handleSortHeaderClick(header);
   });
-}
-
-function autoSelectFirstRow(index) {
-  return index === 0;
 }
 
 function setText(id, value) {
@@ -480,7 +571,8 @@ function renderRows(rows) {
     return;
   }
 
-  rows.forEach((row, index) => {
+  const expandedKey = initiallyExpandedKey(rows, userExpandedRowKey);
+  rows.forEach((row) => {
     const fragment = template.content.cloneNode(true);
     const dataRow = fragment.querySelector(".data-row");
     const detailRow = fragment.querySelector(".detail-row");
@@ -508,8 +600,17 @@ function renderRows(rows) {
     cells.flags.append(renderFlags(row.flags, cargoFlag(row), vanityFlag(row), riskFlag(row.access_risk_tier)));
     dataRow.title = "Click to expand offer details.";
 
-    detailRow.querySelector(".detail").append(detailBlock(row));
-    const expanded = autoSelectFirstRow(index);
+    // The drawer (about 75 elements) is built the first time its row opens, not for every
+    // row up front: a render builds one drawer instead of 100.
+    const detailCell = detailRow.querySelector(".detail");
+    let detailBuilt = false;
+    const ensureDetail = () => {
+      if (detailBuilt) return;
+      detailCell.append(detailBlock(row));
+      detailBuilt = true;
+    };
+    const expanded = offerRowKey(row) === expandedKey;
+    if (expanded) ensureDetail();
     detailRow.hidden = !expanded;
     dataRow.classList.toggle("expanded", expanded);
     dataRow.setAttribute("aria-selected", String(expanded));
@@ -520,7 +621,9 @@ function renderRows(rows) {
         openData.classList.remove("expanded");
         openData.setAttribute("aria-selected", "false");
       }
+      userExpandedRowKey = isExpanding ? offerRowKey(row) : null;
       if (isExpanding) {
+        ensureDetail();
         detailRow.hidden = false;
         dataRow.classList.add("expanded");
         dataRow.setAttribute("aria-selected", "true");
@@ -555,58 +658,48 @@ function isCurrentRowsRequest(requestSeq) {
   return requestSeq === rowsRequestSeq;
 }
 
-function cacheKey(params) {
-  return `${rowsCachePrefix}${params.toString()}`;
+function rowsFromBody(body) {
+  const data = JSON.parse(body);
+  return Array.isArray(data.rows) ? data.rows : [];
 }
 
-function readCachedRows(key) {
-  try {
-    const cached = sessionStorage.getItem(key);
-    if (!cached) return null;
-    const parsed = JSON.parse(cached);
-    return Array.isArray(parsed?.rows) ? parsed.rows : null;
-  } catch {
-    return null;
-  }
+async function fetchRowsBody(queryString) {
+  const response = await apiFetch(`/lp/api/offers/top?${queryString}`);
+  if (!response.ok) throw responseError(response, "Offers");
+  return response.text();
 }
 
-function writeCachedRows(key, rows) {
-  try {
-    sessionStorage.setItem(key, JSON.stringify({ rows, cachedAt: Date.now() }));
-  } catch {
-    // Storage can be unavailable in private contexts; the network response still renders normally.
-  }
+function showRows(rows) {
+  renderRows(rows);
+  renderMetricStrip(rows);
 }
 
+// Cached rows first, then the network rows; an identical network body is not rendered a
+// second time (loadCachedThenNetwork). The session cache stores the response text as
+// received, so no JSON.stringify of 100 rows on every load.
 async function loadRows() {
   const requestSeq = ++rowsRequestSeq;
+  const isCurrent = () => isCurrentRowsRequest(requestSeq);
+  userExpandedRowKey = undefined;
   updateUrl();
-  const params = buildParams();
-  const key = cacheKey(params);
-  const cachedRows = readCachedRows(key);
-  setRowsLoading(true, { cached: Boolean(cachedRows) });
-  if (cachedRows) {
-    renderRows(cachedRows);
-    renderMetricStrip(cachedRows);
-  } else {
-    renderLoadingRows();
-  }
-
+  const queryString = buildParams().toString();
   try {
-    const response = await apiFetch(`/lp/api/offers/top?${params.toString()}`);
-    if (!isCurrentRowsRequest(requestSeq)) return;
-    if (!response.ok) throw responseError(response, "Offers");
-    const data = await response.json();
-    if (!isCurrentRowsRequest(requestSeq)) return;
-    const rows = Array.isArray(data.rows) ? data.rows : [];
-    renderRows(rows);
-    renderMetricStrip(rows);
-    writeCachedRows(key, rows);
-  } catch (error) {
-    if (!isCurrentRowsRequest(requestSeq)) return;
-    throw error;
+    await loadCachedThenNetwork({
+      cache: rowCache,
+      queryString,
+      fetchBody: fetchRowsBody,
+      parse: rowsFromBody,
+      showCached: (cachedRows) => {
+        setRowsLoading(true, { cached: Boolean(cachedRows) });
+        if (cachedRows) showRows(cachedRows);
+        else renderLoadingRows();
+      },
+      showNetwork: showRows,
+      isCurrent,
+      warn: (message, error) => console.warn(`LP ${message}`, error)
+    });
   } finally {
-    if (isCurrentRowsRequest(requestSeq)) setRowsLoading(false);
+    if (isCurrent()) setRowsLoading(false);
   }
 }
 
@@ -638,6 +731,8 @@ for (const id of controls) {
   input.addEventListener("input", debouncedLoad);
   input.addEventListener("change", debouncedLoad);
 }
+
+$("lpPerHour")?.addEventListener("change", normalizeLpPerHourInput);
 
 $("corpSearch")?.addEventListener("input", () => {
   resolveCorpSelection();
@@ -734,7 +829,12 @@ for (const button of document.querySelectorAll("[data-quality-toggle]")) {
 
 function scheduleNonCriticalStartup() {
   runWhenIdle(() => {
-    void Promise.allSettled([loadCorpOptions(), loadHealth()]);
+    void Promise.allSettled([loadCorpOptions(), startHealthRefresh()]).then((results) => {
+      // Both tasks handle their own network failures; a rejection here is a bug in this page.
+      for (const result of results) {
+        if (result.status === "rejected") console.error("LP startup task failed", result.reason);
+      }
+    });
   });
 }
 

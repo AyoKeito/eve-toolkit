@@ -174,9 +174,55 @@ export interface CorpOption {
 
 export type ValuationBasis = "instantSell" | "patientSell" | "best";
 
+export interface CorpSearchMatch {
+  state: "empty" | "resolved" | "none" | "several";
+  text: string;
+  corp: CorpOption | null;
+  matches: CorpOption[];
+}
+
+export type CorpListState = "loaded" | "loading" | "failed";
+
+/** "warn": the corporation text or link applies no filter, or one that cannot be checked.
+ * "info": a filter is applied and the note names it. */
+export interface CorpSearchStatus {
+  tone: "warn" | "info";
+  text: string;
+}
+
+export interface LinkedCorp {
+  /** The corp id to apply ("" for none). */
+  corpId: string;
+  /** The corporation box text ("" leaves the box empty). */
+  text: string;
+  status: CorpSearchStatus | null;
+}
+
+export interface HealthRefreshInput {
+  hidden: boolean;
+  inFlight: boolean;
+  nowMs: number;
+  lastAttemptMs: number;
+  intervalMs: number;
+}
+
+export const DEFAULT_LP_PER_HOUR: number;
+export function effectiveLpPerHour(value: string | number | null | undefined): number;
+export function accessTierLabel(tier: string | null | undefined): "Highsec" | "Lowsec" | "Nullsec" | "Unknown";
+export function matchCorpSearch(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpSearchMatch;
+export function corpSearchStatus(match: CorpSearchMatch | null | undefined, listState?: CorpListState): CorpSearchStatus | null;
+export function resolveLinkedCorp(
+  options: CorpOption[] | null | undefined,
+  corpId: string | number | null | undefined,
+  listState?: CorpListState
+): LinkedCorp;
+export function offerRowKey(row: { offer_id?: number | string }): string;
+export function initiallyExpandedKey(rows: OfferRow[] | null | undefined, userKey: string | null | undefined): string | null;
+export function healthRefreshAction(input: HealthRefreshInput): "skip" | "fetch" | "rerender";
+
 export function deriveOfferMetrics(
   rows: OfferRow[] | null | undefined,
-  lpPerHourValue: string,
+  lpPerHourValue: string | null | undefined,
   basisValue?: ValuationBasis
 ): OfferMetrics;
 export function isNoValue(value: unknown): boolean;

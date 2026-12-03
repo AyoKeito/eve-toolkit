@@ -1,5 +1,11 @@
-import { apiFetch, setChip } from "./diagnostics.js";
-import { classifyCloudflarePurge, classifyFetcherFreshness, classifyHealth, selectLatestFetcherStatus } from "./ui-model.js";
+import { apiFetch, responseError, setChip } from "./diagnostics.js";
+import {
+  classifyCloudflarePurge,
+  classifyFetcherFreshness,
+  classifyHealth,
+  healthRefreshAction,
+  selectLatestFetcherStatus
+} from "./ui-model.js";
 import { ageLabel, refreshedLabel } from "./format.js";
 
 // The topbar staleness/health chips: price + LP fetcher freshness, overall health,
@@ -13,19 +19,98 @@ const fetcherFreshnessMs = {
   pricesCold: 2 * 60 * 60 * 1000
 };
 
-export async function loadHealth() {
-  const response = await apiFetch("/lp/api/health");
-  if (!response.ok) {
+// /api/health bypasses the Cloudflare cache and costs the origin 50-100 ms of synchronous
+// SQLite work (measured 2026-12-03; most of it is the full scan of calc for MAX(computed_at)),
+// and hot prices move every 15 minutes: one request per visible tab every 5 minutes shows a
+// new price run within 5 minutes at 12 requests per tab per hour. In between, a 1-minute tick
+// re-renders the last payload so the ages ("hot 7m") and their tones follow the clock.
+export const healthRefreshMs = 5 * 60 * 1000;
+export const healthTickMs = 60 * 1000;
+// A request with no answer by then counts as failed (the chips show unavailable), so a
+// hung origin cannot leave the last good state on screen; the handler answers in under 1 s.
+export const healthTimeoutMs = 15 * 1000;
+
+let lastHealth = null;
+let lastAttemptMs = Number.NEGATIVE_INFINITY;
+let inFlight = null;
+
+/** Fetch /api/health and render the chips. A failed request, or one with no answer within
+ * healthTimeoutMs, shows every chip as unavailable (never the last good state) and logs
+ * the error. */
+export function loadHealth() {
+  if (inFlight) return inFlight;
+  lastAttemptMs = Date.now();
+  inFlight = fetchHealth()
+    .then(
+      (health) => {
+        lastHealth = health;
+      },
+      (error) => {
+        lastHealth = null;
+        console.warn("LP health refresh failed; chips show unavailable until the next refresh", error);
+      }
+    )
+    .finally(() => {
+      inFlight = null;
+      renderHealth(lastHealth);
+    });
+  return inFlight;
+}
+
+async function fetchHealth() {
+  // A timer-driven abort (not AbortSignal.timeout) so the timeout follows the page's
+  // timers, which the tests mock. It covers the body read too.
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Health request got no answer within ${healthTimeoutMs / 1000} s`));
+  }, healthTimeoutMs);
+  try {
+    const response = await apiFetch("/lp/api/health", { signal: controller.signal });
+    if (!response.ok) throw responseError(response, "Health");
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function refreshHealthIfDue() {
+  const action = healthRefreshAction({
+    hidden: document.hidden === true,
+    inFlight: inFlight !== null,
+    nowMs: Date.now(),
+    lastAttemptMs,
+    intervalMs: healthRefreshMs
+  });
+  if (action === "fetch") return loadHealth();
+  if (action === "rerender") renderHealth(lastHealth);
+  return Promise.resolve();
+}
+
+/** Load the chips now, then keep them current while the page stays open: a timer while the
+ * tab is visible, and a check as soon as a hidden tab becomes visible again. */
+export function startHealthRefresh() {
+  setInterval(() => {
+    void refreshHealthIfDue();
+  }, healthTickMs);
+  document.addEventListener("visibilitychange", () => {
+    void refreshHealthIfDue();
+  });
+  return loadHealth();
+}
+
+function renderHealth(health) {
+  const statusLine = $("statusLine");
+  if (!health) {
+    if (statusLine) statusLine.className = "unknown";
     renderStalenessChips(null);
     return;
   }
-  const health = await response.json();
   const fetchers = health.fetcher_status || [];
   const hot = fetchers.find((item) => item.name === "esi-prices-hot") ?? null;
   const cold = fetchers.find((item) => item.name === "esi-prices-cold") ?? null;
   const price = selectLatestFetcherStatus(fetchers, ["esi-prices-hot", "esi-prices-cold"]);
   const lp = fetchers.find((item) => item.name === "esi-lp") ?? null;
-  $("statusLine").className = health.status === "ok" ? "ok" : "bad";
+  if (statusLine) statusLine.className = health.status === "ok" ? "ok" : "bad";
   renderStalenessChips(health, { hot, cold, price, lp });
 }
 
@@ -68,7 +153,7 @@ function renderStalenessChips(health, statuses = {}) {
   if (!health) {
     setStalenessChip("stalePrices", "Prices unavailable", "muted", "Market price freshness could not be loaded.");
     setStalenessChip("staleLp", "LP unavailable", "muted", "LP offer freshness could not be loaded.");
-    setStalenessChip("staleHealth", classified.label, classified.tone, "Overall fetcher health from /api/health.");
+    setStalenessChip("staleHealth", classified.label, classified.tone, "Overall fetcher health from /api/health could not be loaded.");
     setStalenessChip("stalePurge", "Edge purge -", "muted", "Cloudflare edge purge status could not be loaded.");
     return;
   }

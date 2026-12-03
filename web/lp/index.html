@@ -27,6 +27,7 @@
     <link rel="modulepreload" href="/lp/detail-drawer.js" />
     <link rel="modulepreload" href="/lp/floating-table.js" />
     <link rel="modulepreload" href="/lp/health-chips.js" />
+    <link rel="modulepreload" href="/lp/row-cache.js" />
     <link rel="modulepreload" href="/shared/utils.js" />
     <link rel="modulepreload" href="/shared/diagnostics.js" />
   </head>
@@ -41,7 +42,7 @@
         </a>
         <div>
           <h1>Top LP offers</h1>
-          <p id="statusLine">Jita prices · global LP leaderboard</p>
+          <p id="statusLine" class="unknown">Jita prices · global LP leaderboard</p>
         </div>
       </div>
       <div class="staleness-chips" aria-label="Data staleness">
@@ -119,9 +120,10 @@
           <label>
             Corporation / Faction
             <input id="corp" name="corp" type="hidden" value="" data-default-value="" />
-            <input id="corpSearch" type="search" list="corpOptions" placeholder="All corporations" title="Type a corporation or faction name, then pick a matching LP store owner." autocomplete="off" />
+            <input id="corpSearch" type="search" list="corpOptions" placeholder="All corporations" title="Type a corporation name, then pick a matching LP store owner." autocomplete="off" aria-describedby="corpSearchStatus" />
             <datalist id="corpOptions"></datalist>
           </label>
+          <p id="corpSearchStatus" class="field-status" role="status" aria-live="polite" hidden></p>
           <div class="field-group">
             <span class="field-label" title="LP-store access risk scope.">Space</span>
             <input id="maxRiskTier" name="maxRiskTier" type="hidden" value="NULLSEC" data-default-value="NULLSEC" />
@@ -212,7 +214,7 @@
           <div class="grid-two ranking-limits">
             <label>
               LP/hour
-              <input id="lpPerHour" name="lpPerHour" type="number" min="0" step="1000" value="30000" title="Calculate ISK/hr from the active valuation basis and your LP earning rate." />
+              <input id="lpPerHour" name="lpPerHour" type="number" min="1000" step="1000" value="30000" placeholder="30000" title="Calculate ISK/hr from the active valuation basis and your LP earning rate. A blank, zero or negative rate uses the 30000 default." />
             </label>
             <label>
               Min sold 28d
@@ -372,7 +374,7 @@
                 <th data-sort="iskPerLp"><button class="sort-header" type="button" title="Displayed ISK per LP for the active ranking basis.">ISK/LP<span class="sort-indicator"></span></button></th>
                 <th data-sort="instant"><button class="sort-header" type="button" title="ISK per LP after selling to buy orders, net of tax.">Buy<span class="sort-indicator"></span></button></th>
                 <th data-sort="patient"><button class="sort-header" type="button" title="ISK per LP from sell-order listings, net of tax and broker fees.">Sell<span class="sort-indicator"></span></button></th>
-                <th data-sort="roi"><button class="sort-header" type="button" title="Buy-order profit divided by required capital.">ROI<span class="sort-indicator"></span></button></th>
+                <th data-sort="roi"><button class="sort-header" type="button" title="Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI.">ROI<span class="sort-indicator"></span></button></th>
                 <th data-sort="iskPerHour" class="isk-hour"><button class="sort-header" type="button" title="ISK per hour using the active valuation basis and LP/hour input.">ISK/hr<span class="sort-indicator"></span></button></th>
                 <th class="volume-header" title="Packaged cargo volume for the products.">m3</th>
                 <th data-sort="volume"><button class="sort-header" type="button" title="28-day average daily Jita market volume for the primary output item.">Sold/day<span class="sort-indicator"></span></button></th>

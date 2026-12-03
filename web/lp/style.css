@@ -119,6 +119,12 @@ h1 {
   box-shadow: 0 0 12px color-mix(in srgb, var(--danger) 72%, transparent);
 }
 
+/* Health not loaded yet, or the last /api/health request failed: no green dot. */
+#statusLine.unknown::before {
+  background: var(--subtle);
+  box-shadow: none;
+}
+
 .staleness-chips {
   display: flex;
   flex: 1 1 auto;
@@ -252,6 +258,24 @@ h1 {
 .filters input,
 .filters select {
   min-height: 28px;
+}
+
+/* Corporation text that names no single corporation: the box is marked and the note
+   under it says what was typed and that no corp filter is applied. */
+.filters input[aria-invalid="true"] {
+  border-color: var(--warning);
+}
+
+.field-status {
+  margin: 0;
+  color: var(--warning);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+/* A filter is applied and the note only names it ("Showing only Thukker Mix."). */
+.field-status[data-tone="info"] {
+  color: var(--muted);
 }
 
 .filter-edge-toggle {

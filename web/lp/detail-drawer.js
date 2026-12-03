@@ -1,5 +1,5 @@
 import { escapeHtml } from "./diagnostics.js";
-import { isNoValue, summarizeDetailDrawer } from "./ui-model.js";
+import { accessTierLabel, isNoValue, summarizeDetailDrawer } from "./ui-model.js";
 import { compact, isk, numericFormat, ratio, ratioFormat } from "./format.js";
 import { iconChip } from "./flags.js";
 
@@ -52,19 +52,19 @@ function fillEstimateText(row) {
   return `Est. patient fill: ~${dayLabel} days${queuePart}${ratePart}`;
 }
 
-function detailSummaryBlock(summary, row) {
-  const detail = document.createElement("div");
-  detail.className = "detail-grid";
+// The store block. Station and system are the corporation's headquarters, which can sit
+// in nullsec while the store opens at a highsec station the corporation also owns, so they
+// are labelled HQ and the row's practical access tier (access_risk_tier) sits beside them.
+export function storeSectionHtml(summary, row) {
   const storeCountValue = summary.store.storeCount ?? 1;
   const capitalUnpriced = Boolean(summary.requiredItems.unpriced || summary.buildMaterials.unpriced);
-
-  const store = document.createElement("section");
-  store.innerHTML = `
+  return `
     <h3>LP store</h3>
     <p class="detail-primary">${escapeHtml(summary.store.corpName)}</p>
     <dl class="mini-dl">
-      <div><dt>Station</dt><dd>${escapeHtml(summary.store.station)}</dd></div>
-      <div><dt>System</dt><dd>${escapeHtml(summary.store.system)} ${summary.store.security === null ? "" : ratio(summary.store.security)}</dd></div>
+      <div><dt title="Station of the corporation headquarters. The LP store also opens at other stations this corporation owns.">HQ station</dt><dd>${escapeHtml(summary.store.station)}</dd></div>
+      <div><dt title="Solar system and security status of the corporation headquarters.">HQ system</dt><dd>${escapeHtml(summary.store.system)} ${summary.store.security === null ? "" : ratio(summary.store.security)}</dd></div>
+      <div><dt title="Least-risk known station where this LP store can be reached; the Space filter and risk chips use this tier.">Access</dt><dd>${accessTierLabel(row?.access_risk_tier)}</dd></div>
       <div><dt>Stores</dt><dd>${numericFormat.format(storeCountValue)}</dd></div>
       <div><dt>Runs</dt><dd>${summary.store.runs ?? "-"}</dd></div>
       <div><dt>Capital</dt><dd>${costTotal(summary.store.capitalRequired, capitalUnpriced)}</dd></div>
@@ -73,6 +73,14 @@ function detailSummaryBlock(summary, row) {
       <div><dt>Agents</dt><dd><a href="/agents/?corp=${Number(row?.corp_id) || ""}" title="Systems ranked by this corporation's mission agent density.">Find mission hubs</a></dd></div>
     </dl>
   `;
+}
+
+function detailSummaryBlock(summary, row) {
+  const detail = document.createElement("div");
+  detail.className = "detail-grid";
+
+  const store = document.createElement("section");
+  store.innerHTML = storeSectionHtml(summary, row);
   detail.append(store);
 
   const products = document.createElement("section");

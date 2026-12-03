@@ -37,11 +37,10 @@ export function deriveOfferMetrics(rows, lpPerHourValue, basisValue = "best") {
   const iskPerLpValues = list
     .map((row) => offerIskPerLp(row, basis))
     .filter((value) => typeof value === "number" && Number.isFinite(value));
-  const lpPerHour = Number.parseFloat(lpPerHourValue || "0");
-  const bestIskPerHour =
-    lpPerHour > 0 && bestBasis?.value != null
-      ? round2(bestBasis.value * lpPerHour)
-      : null;
+  // Same rate the server multiplies the table's isk_per_hour by, so the card and the
+  // ISK/hr column always agree (a 0, blank or negative input means the default).
+  const lpPerHour = effectiveLpPerHour(lpPerHourValue);
+  const bestIskPerHour = bestBasis?.value != null ? round2(bestBasis.value * lpPerHour) : null;
   // row.lp_cost is already the all-runs total (per-run cost * runs server-side),
   // so no runs multiplier here; mirrors totalIskVolume below.
   const totalLpVolume = sumBy(list, (row) => row.lp_cost);
@@ -76,18 +75,44 @@ export function offerIskPerLp(row, basisValue = "best") {
   return values.length ? Math.max(...values) : null;
 }
 
-// ROI follows the valuation basis like isk/LP does. On "best", show the ROI of
-// the route that produced the displayed ratio — contract-priced rows have no
-// instant channel, and their roi_instant (-100%) would misrepresent the offer.
+// ROI follows the valuation basis like isk/LP does. On "best" it is the higher of the
+// buy-order and sell-order ROI, the value the server ranks sortBy=roi by (sortValue /
+// roiSortExpr in server/src/calc/offer-sort.ts), just as best ISK/LP is the higher of the
+// two ratios. Both ROI and ISK/LP divide the same net profit by one shared denominator, so
+// when the offer costs LP this is the route that wins ISK/LP; an offer that costs no LP
+// has no ISK/LP at all, and its ROI is still the higher one.
 export function offerRoi(row, basisValue = "best") {
   if (!row) return null;
   const basis = normalizeBasis(basisValue);
   if (basis === "instantSell") return finiteNumber(row.roi_instant);
   if (basis === "patientSell") return finiteNumber(row.roi_patient);
-  const instant = finiteNumber(row.isk_per_lp_instant);
-  const patient = finiteNumber(row.isk_per_lp_patient);
-  if (patient !== null && (instant === null || patient >= instant)) return finiteNumber(row.roi_patient);
-  return finiteNumber(row.roi_instant);
+  const values = [finiteNumber(row.roi_instant), finiteNumber(row.roi_patient)].filter((value) => value !== null);
+  return values.length ? Math.max(...values) : null;
+}
+
+// Must equal DEFAULT_LP_PER_HOUR in server/src/calc/offer-types.ts and the lpPerHour
+// input's value in index.html.
+export const DEFAULT_LP_PER_HOUR = 30000;
+
+// The one LP/hour rule, shared with the server's parseOfferQuery (num + positiveRate in
+// server/src/api/query.ts): a value that does not parse to a finite number above zero
+// (blank, 0, negative, text) means the 30000 default.
+export function effectiveLpPerHour(value) {
+  const parsed = Number.parseFloat(String(value ?? ""));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LP_PER_HOUR;
+}
+
+const accessTierLabels = {
+  HIGHSEC: "Highsec",
+  LOWSEC: "Lowsec",
+  NULLSEC: "Nullsec",
+  WORMHOLE: "Nullsec"
+};
+
+// Practical LP-store access tier (least-risk known station), as the Space filter and the
+// risk chips use it. Wormhole access counts as nullsec, as in riskFlag.
+export function accessTierLabel(tier) {
+  return accessTierLabels[tier] ?? "Unknown";
 }
 
 function normalizeBasis(value) {
@@ -153,20 +178,108 @@ export function summarizeDetailDrawer(row) {
   };
 }
 
-export function resolveCorpOption(options, value) {
+// Resolve the corporation box text. The text applies a filter only when it names exactly
+// one corporation: an exact name, else the only name it starts, else the only name with a
+// word it starts ("Tribunal", "Mix"). A fragment from inside a word ("ke" in Thukker) does
+// not resolve. Anything else is "none" or "several", and the caller must show that state
+// instead of quietly dropping the filter.
+export function matchCorpSearch(options, value) {
   const list = Array.isArray(options) ? options : [];
-  const needle = String(value ?? "").trim().toLowerCase();
-  if (!needle) return null;
+  const text = String(value ?? "").trim();
+  const needle = text.toLowerCase();
+  if (!needle) return { state: "empty", text, corp: null, matches: [] };
 
   const exact = list.find((corp) => corpName(corp).toLowerCase() === needle);
-  if (exact) return exact;
+  if (exact) return { state: "resolved", text, corp: exact, matches: [exact] };
 
   const prefixMatches = list.filter((corp) => corpName(corp).toLowerCase().startsWith(needle));
-  return prefixMatches.length === 1 ? prefixMatches[0] : null;
+  const matches =
+    prefixMatches.length > 0 ? prefixMatches : list.filter((corp) => startsAWord(corpName(corp).toLowerCase(), needle));
+  if (matches.length === 1) return { state: "resolved", text, corp: matches[0], matches };
+  return { state: matches.length === 0 ? "none" : "several", text, corp: null, matches };
+}
+
+// True when `needle` occurs in `name` at the start of a word (after a space, hyphen,
+// apostrophe or other non-alphanumeric character).
+function startsAWord(name, needle) {
+  for (let index = name.indexOf(needle); index !== -1; index = name.indexOf(needle, index + 1)) {
+    if (index === 0 || !/[\p{L}\p{N}]/u.test(name[index - 1])) return true;
+  }
+  return false;
+}
+
+export function resolveCorpOption(options, value) {
+  return matchCorpSearch(options, value).corp;
+}
+
+// The note shown under the corporation box, as { tone, text }, or null when there is
+// nothing to say (an empty box, or the full name of one corporation). `listState` is
+// "loaded", "loading" or "failed" (the /api/corps request).
+// tone "warn": the text applies no filter, because it matched no corporation or several,
+// or the list is not there to match against. tone "info": the text names one corporation
+// without being its full name ("Thuk"), so the note says which one the rows are showing.
+export function corpSearchStatus(match, listState = "loaded") {
+  if (!match || match.state === "empty") return null;
+  if (match.state === "resolved") {
+    const name = corpName(match.corp);
+    return name.toLowerCase() === match.text.toLowerCase() ? null : { tone: "info", text: `Showing only ${name}.` };
+  }
+  if (listState === "loading") return { tone: "warn", text: "Corporation list is still loading. Showing all corporations." };
+  if (listState === "failed") return { tone: "warn", text: "Corporation list failed to load. Showing all corporations." };
+  const quoted = `"${match.text}"`;
+  if (match.state === "none") return { tone: "warn", text: `No corporation matches ${quoted}. Showing all corporations.` };
+  return {
+    tone: "warn",
+    text: `${quoted} matches ${match.matches.length} corporations. Pick one from the list. Showing all corporations.`
+  };
+}
+
+// The corporation filter carried by a link: the corp id is set and the box is empty.
+// Returns the corp id to apply, the box text and the note. A listed id shows its name and
+// no note. While the list is loading, or after it failed to load, the id stays applied and
+// the note names it, so the empty "All corporations" box never sits above rows filtered by
+// one corporation. Once the list has loaded, an id it does not contain is dropped (the
+// server has no offers for such an id) and the note says so.
+export function resolveLinkedCorp(options, corpId, listState = "loaded") {
+  const id = String(corpId ?? "").trim();
+  if (!id) return { corpId: "", text: "", status: null };
+  const corp = (Array.isArray(options) ? options : []).find((option) => String(option?.corp_id) === id);
+  if (corp) return { corpId: id, text: corpName(corp), status: null };
+  if (listState === "loading") {
+    return { corpId: id, text: "", status: { tone: "info", text: `Showing corporation ID ${id} from the link. Loading its name.` } };
+  }
+  if (listState === "failed") {
+    return {
+      corpId: id,
+      text: "",
+      status: { tone: "warn", text: `Corporation list failed to load. Showing corporation ID ${id} from the link.` }
+    };
+  }
+  return {
+    corpId: "",
+    text: "",
+    status: { tone: "warn", text: `Corporation ID ${id} from the link is not in the corporation list. Showing all corporations.` }
+  };
 }
 
 function corpName(corp) {
   return corp?.name ?? corp?.corp_name ?? "";
+}
+
+// The key a rendered row is remembered by while a load is in progress.
+export function offerRowKey(row) {
+  return String(row.offer_id);
+}
+
+// Which row is expanded when a list is rendered. `userKey` records what the user did since
+// the current load started: undefined (no click), null (they closed the open row) or the
+// offer key of the row they opened. Their row stays open if it is still listed, a closed
+// row stays closed, and otherwise the first row opens.
+export function initiallyExpandedKey(rows, userKey) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (userKey === null) return null;
+  if (userKey !== undefined && list.some((row) => offerRowKey(row) === userKey)) return userKey;
+  return list.length > 0 ? offerRowKey(list[0]) : null;
 }
 
 export function classifyHealth(health) {
@@ -239,6 +352,17 @@ export function classifyFetcherFreshness(fetcher, maxAgeMs, nowMs = Date.now()) 
   if (nowMs - lastSuccessMs > maxAgeMs) return { tone: "bad", issue: "stale" };
 
   return { tone: "good", issue: null };
+}
+
+// What the health-chip timer does on each tick: nothing while the tab is hidden, a new
+// /api/health request once `intervalMs` has passed since the last attempt (unless one is
+// still in flight), and otherwise a re-render of the last payload so ages and tones
+// follow the clock, also while a slow request is outstanding.
+export function healthRefreshAction({ hidden, inFlight, nowMs, lastAttemptMs, intervalMs }) {
+  if (hidden) return "skip";
+  if (inFlight) return "rerender";
+  if (!Number.isFinite(lastAttemptMs) || nowMs - lastAttemptMs >= intervalMs) return "fetch";
+  return "rerender";
 }
 
 function classifyPriceHealth(rowCount, flaggedCount, strongCount) {

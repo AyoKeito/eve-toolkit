@@ -13,6 +13,7 @@ const sharedUtilsJs = fs.readFileSync(path.resolve("web/shared/utils.js"), "utf8
 const flagsJs = fs.readFileSync(path.resolve("web/lp/flags.js"), "utf8");
 const detailDrawerJs = fs.readFileSync(path.resolve("web/lp/detail-drawer.js"), "utf8");
 const floatingTableJs = fs.readFileSync(path.resolve("web/lp/floating-table.js"), "utf8");
+const rowCacheJs = fs.readFileSync(path.resolve("web/lp/row-cache.js"), "utf8");
 const mobileCss = fs.readFileSync(path.resolve("web/lp/mobile.css"), "utf8");
 
 function htmlBlock(pattern: RegExp): string {
@@ -174,7 +175,7 @@ test("index page exposes concept-faithful above-fold table without movers", () =
   assert.doesNotMatch(html, /id="moversPanel"/);
   assert.doesNotMatch(html, /class="[^"]*\bmover-tabs\b/);
   assert.doesNotMatch(html, />Movers</);
-  assert.match(appJs, /autoSelectFirstRow/);
+  assert.match(appJs, /initiallyExpandedKey\(rows, userExpandedRowKey\)/);
   assert.match(detailDrawerJs, /summarizeDetailDrawer/);
   assert.doesNotMatch(appJs, /summarizeMovers/);
   assert.doesNotMatch(appJs, /loadMovers/);
@@ -305,7 +306,7 @@ test("leaderboard table columns expose explanatory hover tooltips", () => {
     ["iskPerLp", "Displayed ISK per LP for the active ranking basis."],
     ["instant", "ISK per LP after selling to buy orders, net of tax."],
     ["patient", "ISK per LP from sell-order listings, net of tax and broker fees."],
-    ["roi", "Buy-order profit divided by required capital."],
+    ["roi", "Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI."],
     ["iskPerHour", "ISK per hour using the active valuation basis and LP/hour input."],
     [
       "volume",
@@ -352,11 +353,11 @@ test("phone leaderboard cards keep four key metrics and collapse filters by defa
 test("dense filters and status chips expose explanatory hover tooltips", () => {
   for (const tooltip of [
     "Search item and offer names in the loaded leaderboard.",
-    "Type a corporation or faction name, then pick a matching LP store owner.",
+    "Type a corporation name, then pick a matching LP store owner.",
     "Hide rows below this 28-day average daily market volume.",
     "Hide rows above this packaged cargo volume.",
     "Runs scales LP, ISK, input, build, and market-depth calculations.",
-    "Calculate ISK/hr from the active valuation basis and your LP earning rate.",
+    "Calculate ISK/hr from the active valuation basis and your LP earning rate. A blank, zero or negative rate uses the 30000 default.",
     "Require every output, required input, and build material sell price to have its cheapest order in Jita 4-4.",
     "Hide rows with strong warnings or multiple warning flags.",
     "Exclude skins and other vanity offers from the leaderboard.",
@@ -678,18 +679,19 @@ test("quality filters no longer expose a level 5 agent checkbox", () => {
 
 test("leaderboard shows skeleton rows and reuses session-cached responses while fetching", () => {
   assert.match(appJs, /function renderLoadingRows/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v4-basis:"/);
-  assert.match(appJs, /sessionStorage\.getItem/);
-  assert.match(appJs, /sessionStorage\.setItem/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v5:"/);
+  assert.match(appJs, /const storage = window\.sessionStorage;/);
+  assert.match(appJs, /await loadCachedThenNetwork\(\{\s*cache: rowCache,/);
+  assert.match(appJs, /if \(cachedRows\) showRows\(cachedRows\);\s*else renderLoadingRows\(\);/);
 });
 
 test("leaderboard guards offer rows from API with Array.isArray", () => {
   assert.doesNotMatch(appJs, /function normalizeOfferRow/);
   assert.doesNotMatch(appJs, /avg_daily_volume_30d/);
   assert.match(appJs, /avg_daily_volume_28d/);
-  assert.match(appJs, /const rows = Array\.isArray\(data\.rows\)\s*\?\s*data\.rows\s*:\s*\[\]/);
+  assert.match(appJs, /return Array\.isArray\(data\.rows\)\s*\?\s*data\.rows\s*:\s*\[\]/);
   assert.match(appJs, /renderRows\(rows\)/);
-  assert.match(appJs, /writeCachedRows\(key,\s*rows\)/);
+  assert.match(appJs, /parse: rowsFromBody,/);
 });
 
 test("leaderboard exposes a refresh state for cached filter changes", () => {
@@ -706,7 +708,9 @@ test("leaderboard ignores stale filter responses", () => {
   assert.match(appJs, /let rowsRequestSeq\s*=\s*0/);
   assert.match(appJs, /const requestSeq\s*=\s*\+\+rowsRequestSeq/);
   assert.match(appJs, /function isCurrentRowsRequest/);
-  assert.match(appJs, /if \(!isCurrentRowsRequest\(requestSeq\)\) return/);
+  // loadCachedThenNetwork drops a superseded load's rows and errors (frontend-ui.test.ts).
+  assert.match(appJs, /const isCurrent = \(\) => isCurrentRowsRequest\(requestSeq\);/);
+  assert.match(rowCacheJs, /if \(!isCurrent\(\)\) return "superseded";/);
 });
 
 test("initial leaderboard loads do not block the browser page load event", () => {
@@ -875,4 +879,12 @@ test("flag codes stay in sync across calc, frontend labels, and methodology", ()
     assert.match(iconsBlock, new RegExp(`\\b${code}:`), `${code} has no icon in flags.js flagIcons`);
     assert.ok(aboutHtml.includes(`<code>${code}</code>`), `${code} is not documented on the methodology page`);
   }
+});
+
+test("health status starts unknown and the page keeps the health chips refreshing", () => {
+  const styleCss = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
+  assert.match(html, /<p id="statusLine" class="unknown">/);
+  assert.match(styleCss, /#statusLine\.unknown::before\s*\{\s*background: var\(--subtle\);\s*box-shadow: none;\s*\}/);
+  assert.match(appJs, /import \{ startHealthRefresh \} from "\.\/health-chips\.js";/);
+  assert.match(appJs, /Promise\.allSettled\(\[loadCorpOptions\(\), startHealthRefresh\(\)\]\)/);
 });

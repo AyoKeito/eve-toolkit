@@ -54,8 +54,16 @@ const staticPurgePaths = [
   "/lp/lp.css",
   "/lp/theme.css",
   "/lp/app.js",
+  // Every module app.js imports: a deploy that changes their exports breaks the page while
+  // any of them is still edge-stale (server/test/cloudflare-purge.test.ts checks the graph).
   "/lp/ui-model.js",
   "/lp/diagnostics.js",
+  "/lp/format.js",
+  "/lp/flags.js",
+  "/lp/detail-drawer.js",
+  "/lp/floating-table.js",
+  "/lp/health-chips.js",
+  "/lp/row-cache.js",
   // Shared ES modules + base stylesheet imported by both apps.
   "/shared/diagnostics.js",
   "/shared/utils.js",

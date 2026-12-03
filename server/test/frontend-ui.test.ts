@@ -1,19 +1,53 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { register } from "node:module";
+import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import Database from "better-sqlite3";
+import { load as loadHtml } from "cheerio";
 import * as uiModel from "../../web/lp/ui-model.js";
 import {
+  accessTierLabel,
   classifyCloudflarePurge,
   classifyFetcherFreshness,
   classifyHealth,
   cargoFlag,
+  corpSearchStatus,
+  DEFAULT_LP_PER_HOUR as CLIENT_DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
+  effectiveLpPerHour,
   formatDailyVolume,
+  healthRefreshAction,
+  initiallyExpandedKey,
+  matchCorpSearch,
   offerIskPerLp,
   offerRoi,
+  offerRowKey,
   resolveCorpOption,
+  resolveLinkedCorp,
   selectLatestFetcherStatus,
   summarizeDetailDrawer
 } from "../../web/lp/ui-model.js";
+import { createRowCache, loadCachedThenNetwork, type RowCacheStorage } from "../../web/lp/row-cache.js";
+import { offerOrderBySql, sortExpr, sortValue } from "../src/calc/offer-sort.js";
+import { DEFAULT_LP_PER_HOUR as SERVER_DEFAULT_LP_PER_HOUR, type Basis, type OfferCalc } from "../src/calc/offer-types.js";
+import { parseOfferQuery } from "../src/api/query.js";
+
+// The LP modules import the shared ones by their served path (/shared/...). Map that prefix
+// to web/shared so detail-drawer.js and health-chips.js load under node as they do in the page.
+const sharedRootUrl = pathToFileURL(path.resolve("web/shared") + path.sep).href;
+register(
+  `data:text/javascript,${encodeURIComponent(`
+export async function resolve(specifier, context, next) {
+  if (specifier.startsWith("/shared/")) return next(${JSON.stringify(sharedRootUrl)} + specifier.slice("/shared/".length), context);
+  return next(specifier, context);
+}`)}`
+);
+
+function importWebModule(relativePath: string): Promise<Record<string, unknown>> {
+  return import(pathToFileURL(path.resolve(relativePath)).href) as Promise<Record<string, unknown>>;
+}
 
 const rows = [
   {
@@ -372,4 +406,808 @@ test("deriveOfferMetrics leaves rows with unknown capital out of the ISK total",
   );
   // Before: the unpriced row fell back to its 1M LP-store fee, a total of 4M.
   assert.equal(metrics.totalIskVolume, 3000000);
+});
+
+// ---------------------------------------------------------------------------
+// Real rows from the recomputed reference database (sortBy=roi and default bodies).
+// ---------------------------------------------------------------------------
+
+// Rank 1 of sortBy=roi: an offer that costs no LP, so it has no ISK/LP at all.
+const antipharmakonToxot = {
+  offer_id: 1000130016217,
+  corp_id: 1000130,
+  corp_name: "Sisters of EVE",
+  risk_tier: "NULLSEC",
+  access_risk_tier: "HIGHSEC",
+  corp_system: "X-7OMU",
+  corp_station: "X-7OMU IV - Moon 3 - Sisters of EVE Academy",
+  corp_security: -0.141435,
+  offer_name: "Antipharmakon Toxot",
+  lp_cost: 0,
+  isk_cost: 2000000,
+  runs: 1,
+  net_profit_instant: 41697000,
+  net_profit_patient: 44853250,
+  isk_per_lp: null,
+  isk_per_lp_instant: null,
+  isk_per_lp_patient: null,
+  capital_required: 2000000,
+  roi_instant: 20.8485,
+  roi_patient: 22.426625,
+  contract_priced: false,
+  isk_per_hour: null,
+  flags: [],
+  rank: 1,
+  detail_summary: {
+    store: {
+      corpName: "Sisters of EVE",
+      station: "X-7OMU IV - Moon 3 - Sisters of EVE Academy",
+      system: "X-7OMU",
+      security: -0.141435,
+      runs: 1,
+      capitalRequired: 2000000,
+      buildCost: 0,
+      jobCost: 0,
+      storeCount: 1,
+      storeNames: "Sisters of EVE"
+    },
+    products: {
+      items: [{ name: "Antipharmakon Toxot", quantity: 3, totalValue: 52350000, avgPrice: 17450000, insufficientDepth: false }],
+      remaining: 0,
+      total: 1,
+      names: "Antipharmakon Toxot",
+      totalCost: 52350000
+    },
+    requiredItems: { items: [], remaining: 0, total: 0, names: "", totalCost: 0 },
+    buildMaterials: { items: [], remaining: 0, total: 0, names: "", totalCost: 0 },
+    sourceOrders: {
+      items: [{ name: "Antipharmakon Toxot", quantity: 3, totalValue: 52350000, avgPrice: 17450000, locationId: 60003760, insufficientDepth: false }],
+      remaining: 0,
+      total: 1,
+      names: "Antipharmakon Toxot",
+      totalCost: 52350000
+    }
+  },
+  store_count: 1
+};
+
+// Rank 11 of sortBy=roi, also 0 LP.
+const antipharmakonThureo = {
+  offer_id: 1000130016186,
+  corp_name: "Sisters of EVE",
+  offer_name: "Antipharmakon Thureo",
+  lp_cost: 0,
+  isk_per_lp_instant: null,
+  isk_per_lp_patient: null,
+  capital_required: 1500000,
+  roi_instant: 4.1763,
+  roi_patient: 4.964876666666667,
+  contract_priced: false
+};
+
+// Rank 1 of the default body: an ordinary offer whose sell-order route wins.
+const surgicalWarpDisruptProbe = {
+  offer_id: 1000144016106,
+  corp_name: "Syndicate Bank",
+  offer_name: "Surgical Warp Disrupt Probe",
+  access_risk_tier: "NULLSEC",
+  lp_cost: 150,
+  isk_cost: 50000,
+  isk_per_lp: 22026,
+  isk_per_lp_instant: -6430,
+  isk_per_lp_patient: 22026,
+  capital_required: 11750000,
+  roi_instant: -0.08208510638297872,
+  roi_patient: 0.28118297872340425,
+  contract_priced: false,
+  // As served for lpPerHour=0, -5000, blank or absent: the server uses 30000 LP/hour.
+  isk_per_hour: 660780000
+};
+
+const bases: Basis[] = ["instantSell", "patientSell", "best"];
+
+test("the ROI cell shows the value the server sorts sortBy=roi by, for zero-LP and normal offers on every basis", () => {
+  const rows = [antipharmakonToxot, antipharmakonThureo, surgicalWarpDisruptProbe];
+  const db = new Database(":memory:");
+  db.exec(
+    "CREATE TABLE calc (offer_id INTEGER PRIMARY KEY, roi_instant REAL, roi_patient REAL, isk_per_lp_instant REAL, isk_per_lp_patient REAL)"
+  );
+  const insert = db.prepare("INSERT INTO calc VALUES (?, ?, ?, ?, ?)");
+  for (const row of rows) {
+    insert.run(row.offer_id, row.roi_instant, row.roi_patient, row.isk_per_lp_instant, row.isk_per_lp_patient);
+  }
+  try {
+    for (const basis of bases) {
+      const sqlValues = new Map(
+        (db.prepare(`SELECT offer_id, ${sortExpr("roi", basis)} AS value FROM calc`).all() as Array<{ offer_id: number; value: number | null }>)
+          .map((entry) => [entry.offer_id, entry.value])
+      );
+      for (const row of rows) {
+        const cell = offerRoi(row, basis);
+        assert.equal(cell, sortValue(row as unknown as OfferCalc, "roi", basis), `${row.offer_name} ${basis}: cell vs live sort`);
+        assert.equal(cell, sqlValues.get(row.offer_id), `${row.offer_name} ${basis}: cell vs SQL sort`);
+      }
+      // Rows in the server's ORDER BY show non-increasing ROI cells: no visible inversions.
+      const ordered = db.prepare(`SELECT offer_id FROM calc ORDER BY ${offerOrderBySql("roi", basis)}`).all() as Array<{ offer_id: number }>;
+      const cells = ordered.map(({ offer_id }) => offerRoi(rows.find((row) => row.offer_id === offer_id), basis));
+      for (let index = 1; index < cells.length; index += 1) {
+        const previous = cells[index - 1];
+        const current = cells[index];
+        if (previous !== null && current !== null) assert.ok(current <= previous, `${basis}: ${current} shown below ${previous}`);
+      }
+    }
+  } finally {
+    db.close();
+  }
+  // Before: the zero-LP row showed roi_instant (20.85) while ranked on roi_patient (22.43).
+  assert.equal(offerRoi(antipharmakonToxot, "best"), 22.426625);
+  assert.equal(offerRoi(surgicalWarpDisruptProbe, "best"), 0.28118297872340425);
+});
+
+test("ROI header tooltip describes the active valuation basis, not buy orders only", () => {
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  const header = html.match(/<th data-sort="roi">[\s\S]*?<\/th>/)?.[0] ?? "";
+  assert.match(header, /title="Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI\."/);
+  assert.doesNotMatch(header, /Buy-order profit/);
+});
+
+test("LP/hour follows one rule on the client and the server: blank, zero, negative or text means 30000", () => {
+  assert.equal(CLIENT_DEFAULT_LP_PER_HOUR, SERVER_DEFAULT_LP_PER_HOUR);
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  assert.match(html, new RegExp(`<input id="lpPerHour"[^>]*value="${SERVER_DEFAULT_LP_PER_HOUR}"`));
+
+  for (const raw of ["", "0", "-5000", "abc", "Infinity", "45000", "0.5", "1e3", " 45000", "45000abc"]) {
+    const server = parseOfferQuery({ query: { lpPerHour: raw } } as never).lpPerHour;
+    assert.equal(effectiveLpPerHour(raw), server, JSON.stringify(raw));
+  }
+  assert.equal(effectiveLpPerHour(undefined), parseOfferQuery({ query: {} } as never).lpPerHour);
+
+  // The metric strip's Best ISK/hr equals the table's ISK/hr (served at 30000 LP/hour) for
+  // every input the server replaces with the default. Before: '-' for all of these.
+  for (const raw of ["0", "", "-5000", "abc"]) {
+    assert.equal(deriveOfferMetrics([surgicalWarpDisruptProbe], raw).bestIskPerHour, surgicalWarpDisruptProbe.isk_per_hour, JSON.stringify(raw));
+  }
+  assert.equal(deriveOfferMetrics([surgicalWarpDisruptProbe], "45000").bestIskPerHour, 22026 * 45000);
+});
+
+test("LP/hour input and URL use the effective rate", () => {
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  assert.match(html, /<input id="lpPerHour" name="lpPerHour" type="number" min="1000" step="1000" value="30000" placeholder="30000"/);
+  const input = loadHtml(html)("#lpPerHour");
+  const min = Number(input.attr("min"));
+  const step = Number(input.attr("step"));
+  const value = Number(input.attr("value"));
+  assert.equal(value, CLIENT_DEFAULT_LP_PER_HOUR);
+  // The spinner and arrow keys step from min, so the default must sit on a step: ArrowUp
+  // from 30000 then gives 31000. Before: min="1" made it 30001 (a step mismatch).
+  assert.equal((value - min) % step, 0, `lpPerHour ${value} is not min ${min} plus a multiple of step ${step}`);
+  // The lowest value the spinner reaches is a rate the page keeps, not one it resets to 30000.
+  assert.equal(effectiveLpPerHour(String(min)), min);
+  // buildParams sends the rate the server will use and leaves the default out of the URL.
+  assert.match(appJs, /if \(id === "lpPerHour"\) \{\s*[\s\S]*?const rate = effectiveLpPerHour\(input\.value\);\s*if \(rate !== DEFAULT_LP_PER_HOUR\) params\.set\(id, String\(rate\)\);/);
+  // A committed 0, negative or blank value is shown as the rate in use, on load and on change.
+  assert.match(appJs, /function readParams\(\)[\s\S]*?normalizeLpPerHourInput\(\);[\s\S]*?\n\}/);
+  assert.match(appJs, /\$\("lpPerHour"\)\?\.addEventListener\("change", normalizeLpPerHourInput\)/);
+});
+
+const realCorpOptions = [
+  { corp_id: 1000084, name: "Amarr Navy", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000033, name: "Caldari Business Tribunal", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000026, name: "Caldari Constructions", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000028, name: "Caldari Funds Unlimited", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000035, name: "Caldari Navy", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000009, name: "Caldari Provisions", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000015, name: "Caldari Steel", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000120, name: "Federation Navy", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000051, name: "Republic Fleet", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000130, name: "Sisters of EVE", risk_tier: "NULLSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" },
+  { corp_id: 1000160, name: "Thukker Mix", risk_tier: "NULLSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" }
+];
+
+test("corp text resolves only when it names one corporation, and reports none or several otherwise", () => {
+  assert.equal(matchCorpSearch(realCorpOptions, "caldari navy").corp?.corp_id, 1000035);
+  assert.equal(matchCorpSearch(realCorpOptions, "Thuk").corp?.corp_id, 1000160);
+  // The start of a word in only one name.
+  assert.equal(matchCorpSearch(realCorpOptions, "Tribunal").corp?.corp_id, 1000033);
+  assert.equal(matchCorpSearch(realCorpOptions, "mix").corp?.corp_id, 1000160);
+  assert.equal(matchCorpSearch(realCorpOptions, "Funds Unl").corp?.corp_id, 1000028);
+  // Letters from inside a word resolve nothing. Before: "ke" (thuKKEr) and "nl" (UNLimited)
+  // each silently loaded one corporation's full catalog.
+  for (const fragment of ["ke", "nl", "ukk"]) {
+    const match = matchCorpSearch(realCorpOptions, fragment);
+    assert.equal(match.state, "none", fragment);
+    assert.equal(match.corp, null, fragment);
+  }
+  assert.equal(matchCorpSearch(realCorpOptions, "  ").state, "empty");
+
+  const caldari = matchCorpSearch(realCorpOptions, "Caldari");
+  assert.equal(caldari.state, "several");
+  assert.equal(caldari.corp, null);
+  assert.deepEqual(caldari.matches.map((corp) => corp.name), [
+    "Caldari Business Tribunal",
+    "Caldari Constructions",
+    "Caldari Funds Unlimited",
+    "Caldari Navy",
+    "Caldari Provisions",
+    "Caldari Steel"
+  ]);
+  assert.deepEqual(corpSearchStatus(caldari), {
+    tone: "warn",
+    text: '"Caldari" matches 6 corporations. Pick one from the list. Showing all corporations.'
+  });
+
+  const navy = matchCorpSearch(realCorpOptions, "Navy");
+  assert.equal(navy.state, "several");
+  assert.equal(navy.matches.length, 3);
+
+  for (const typed of ["Caldari Navi", "Amarr Empire", "ke"]) {
+    const match = matchCorpSearch(realCorpOptions, typed);
+    assert.equal(match.state, "none", typed);
+    assert.deepEqual(corpSearchStatus(match), { tone: "warn", text: `No corporation matches "${typed}". Showing all corporations.` });
+  }
+
+  // Text that resolves without being the full name says which corporation is shown.
+  assert.deepEqual(corpSearchStatus(matchCorpSearch(realCorpOptions, "Thuk")), { tone: "info", text: "Showing only Thukker Mix." });
+  assert.deepEqual(corpSearchStatus(matchCorpSearch(realCorpOptions, "Tribunal")), {
+    tone: "info",
+    text: "Showing only Caldari Business Tribunal."
+  });
+  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "Caldari Navy")), null);
+  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "caldari navy")), null);
+  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "")), null);
+  assert.deepEqual(corpSearchStatus(matchCorpSearch([], "Caldari"), "loading"), {
+    tone: "warn",
+    text: "Corporation list is still loading. Showing all corporations."
+  });
+  assert.deepEqual(corpSearchStatus(matchCorpSearch([], "Caldari"), "failed"), {
+    tone: "warn",
+    text: "Corporation list failed to load. Showing all corporations."
+  });
+  assert.equal(resolveCorpOption(realCorpOptions, "Caldari"), null);
+});
+
+test("a corp id from the link is named in the box, or the note says why it cannot be", () => {
+  // Listed: the box shows the name, no note.
+  assert.deepEqual(resolveLinkedCorp(realCorpOptions, "1000035", "loaded"), { corpId: "1000035", text: "Caldari Navy", status: null });
+  assert.deepEqual(resolveLinkedCorp(realCorpOptions, "", "loaded"), { corpId: "", text: "", status: null });
+  // The list has not answered yet, or failed: the id stays applied (the rows are filtered
+  // by it) and the note names it, so the empty "All corporations" box does not mislead.
+  // Before: no note in either case.
+  assert.deepEqual(resolveLinkedCorp([], "1000035", "loading"), {
+    corpId: "1000035",
+    text: "",
+    status: { tone: "info", text: "Showing corporation ID 1000035 from the link. Loading its name." }
+  });
+  assert.deepEqual(resolveLinkedCorp([], "1000035", "failed"), {
+    corpId: "1000035",
+    text: "",
+    status: { tone: "warn", text: "Corporation list failed to load. Showing corporation ID 1000035 from the link." }
+  });
+  // Frostline Laboratories (1000277) has an LP store but no earnable LP source, so it is not
+  // in /api/corps and has no calc rows: the id is dropped and the rows, URL and box agree on
+  // all corporations, with a note saying so.
+  assert.deepEqual(resolveLinkedCorp(realCorpOptions, "1000277", "loaded"), {
+    corpId: "",
+    text: "",
+    status: { tone: "warn", text: "Corporation ID 1000277 from the link is not in the corporation list. Showing all corporations." }
+  });
+
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  const sync = appJs.match(/function syncCorpSearchFromId\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.match(sync, /const linked = resolveLinkedCorp\(corpOptions, corpInput\.value, corpListState\);/);
+  assert.match(sync, /corpInput\.value = linked\.corpId;/);
+  assert.match(sync, /renderCorpSearchStatus\(linked\.status\);/);
+  // Both outcomes of the corporation list re-check the filter and reload when the id changed.
+  assert.equal(appJs.match(/if \(syncCorpSelection\(\)\) debouncedLoad\(\);/g)?.length, 2);
+  assert.match(appJs, /corpListState = "failed";\s*console\.warn\("LP corporation list failed to load", error\);\s*if \(syncCorpSelection\(\)\) debouncedLoad\(\);/);
+});
+
+test("unresolved corp text is marked next to the box and leaves the corp id, URL and rows unfiltered", () => {
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  assert.match(html, /<input id="corpSearch"[^>]*aria-describedby="corpSearchStatus"/);
+  assert.match(html, /<\/label>\s*<p id="corpSearchStatus" class="field-status" role="status" aria-live="polite" hidden><\/p>/);
+  const resolve = appJs.match(/function resolveCorpSelection\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.match(resolve, /const match = matchCorpSearch\(corpOptions, corpSearch\.value\);/);
+  assert.match(resolve, /corpInput\.value = match\.corp \? String\(match\.corp\.corp_id\) : "";/);
+  assert.match(resolve, /renderCorpSearchStatus\(corpSearchStatus\(match, corpListState\)\);/);
+  // Only a warning marks the box invalid; an info note ("Showing only ...") does not.
+  assert.match(appJs, /if \(status\?\.tone === "warn"\) corpSearch\.setAttribute\("aria-invalid", "true"\);/);
+  assert.match(appJs, /note\.dataset\.tone = status\?\.tone \?\? "";/);
+  assert.match(appJs, /note\.hidden = !status;/);
+  const styleCss = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
+  assert.match(styleCss, /\.field-status\[data-tone="info"\] \{\s*color: var\(--muted\);\s*\}/);
+  // A failed corporation list is not silent either.
+  assert.match(appJs, /corpListState = "failed";/);
+});
+
+test("the drawer labels the corporation HQ as HQ station and HQ system and shows the access tier beside it", async () => {
+  assert.equal(accessTierLabel("HIGHSEC"), "Highsec");
+  assert.equal(accessTierLabel("LOWSEC"), "Lowsec");
+  assert.equal(accessTierLabel("NULLSEC"), "Nullsec");
+  assert.equal(accessTierLabel("WORMHOLE"), "Nullsec");
+  assert.equal(accessTierLabel(undefined), "Unknown");
+
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const storeSectionHtml = drawer.storeSectionHtml as (summary: unknown, row: unknown) => string;
+  const $ = loadHtml(storeSectionHtml(summarizeDetailDrawer(antipharmakonToxot), antipharmakonToxot));
+  const pairs = new Map(
+    $(".mini-dl > div")
+      .toArray()
+      .map((element) => [$(element).find("dt").text(), $(element).find("dd").text().trim()])
+  );
+  assert.equal($("h3").text(), "LP store");
+  assert.equal(pairs.get("HQ station"), "X-7OMU IV - Moon 3 - Sisters of EVE Academy");
+  assert.match(pairs.get("HQ system") ?? "", /^X-7OMU -0[.,]14$/);
+  // Sisters of EVE's HQ is in nullsec, but its store is reachable in highsec.
+  assert.equal(pairs.get("Access"), "Highsec");
+  assert.equal(pairs.has("Station"), false);
+  assert.equal(pairs.has("System"), false);
+  const keys = [...pairs.keys()];
+  assert.equal(keys.indexOf("Access"), keys.indexOf("HQ system") + 1);
+});
+
+test("rendering rows builds only the open row's drawer; the rest are built when first opened", () => {
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  const renderRows = appJs.match(/function renderRows\(rows\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(renderRows, "renderRows not found");
+  // detailBlock runs only inside ensureDetail, which runs for the expanded row and on click.
+  assert.equal(renderRows.match(/detailBlock\(/g)?.length, 1);
+  assert.match(renderRows, /const ensureDetail = \(\) => \{\s*if \(detailBuilt\) return;\s*detailCell\.append\(detailBlock\(row\)\);/);
+  assert.match(renderRows, /if \(expanded\) ensureDetail\(\);/);
+  assert.match(renderRows, /if \(isExpanding\) \{\s*ensureDetail\(\);/);
+  // The expanded row comes from initiallyExpandedKey (tested below) and the user's clicks.
+  assert.match(renderRows, /const expandedKey = initiallyExpandedKey\(rows, userExpandedRowKey\);/);
+  assert.match(renderRows, /const expanded = offerRowKey\(row\) === expandedKey;/);
+  assert.match(renderRows, /userExpandedRowKey = isExpanding \? offerRowKey\(row\) : null;/);
+  // Every load starts with no recorded click.
+  assert.match(appJs, /async function loadRows\(\) \{[\s\S]*?userExpandedRowKey = undefined;[\s\S]*?await loadCachedThenNetwork\(/);
+});
+
+test("the row the user opened during a load stays open when the network rows replace the cached ones", () => {
+  // Real rows; the network answer dropped Antipharmakon Toxot and reordered the rest.
+  const cachedRows = [antipharmakonToxot, antipharmakonThureo, surgicalWarpDisruptProbe];
+  const networkRows = [surgicalWarpDisruptProbe, antipharmakonThureo];
+  assert.equal(offerRowKey(antipharmakonThureo), "1000130016186");
+
+  // No click during the load: the first row opens.
+  assert.equal(initiallyExpandedKey(cachedRows, undefined), "1000130016217");
+  assert.equal(initiallyExpandedKey(networkRows, undefined), "1000144016106");
+  // The user opened Thureo on the cached rows: it is still open after the network render.
+  assert.equal(initiallyExpandedKey(networkRows, offerRowKey(antipharmakonThureo)), "1000130016186");
+  // The user closed the open row: nothing reopens.
+  assert.equal(initiallyExpandedKey(networkRows, null), null);
+  // The user's row is not in the network rows: back to the first row.
+  assert.equal(initiallyExpandedKey(networkRows, offerRowKey(antipharmakonToxot)), "1000144016106");
+  assert.equal(initiallyExpandedKey([], undefined), null);
+  assert.equal(initiallyExpandedKey([], offerRowKey(antipharmakonThureo)), null);
+});
+
+test("health refresh timer: skip while hidden or busy, fetch when due, otherwise re-render", () => {
+  const base = { hidden: false, inFlight: false, nowMs: 1_000_000, intervalMs: 300_000 };
+  assert.equal(healthRefreshAction({ ...base, lastAttemptMs: Number.NEGATIVE_INFINITY }), "fetch");
+  assert.equal(healthRefreshAction({ ...base, lastAttemptMs: 700_000 }), "fetch");
+  assert.equal(healthRefreshAction({ ...base, lastAttemptMs: 700_001 }), "rerender");
+  assert.equal(healthRefreshAction({ ...base, hidden: true, lastAttemptMs: 0 }), "skip");
+  assert.equal(healthRefreshAction({ ...base, hidden: true, inFlight: true, lastAttemptMs: 0 }), "skip");
+  // A slow request does not freeze the ages: the last payload is re-rendered meanwhile, and
+  // no second request starts. Before: "skip", so a hung request stopped every re-render.
+  assert.equal(healthRefreshAction({ ...base, inFlight: true, lastAttemptMs: 0 }), "rerender");
+});
+
+interface FakeElement {
+  textContent: string;
+  title: string;
+  className: string;
+  dataset: Record<string, string>;
+}
+
+test("health chips refresh while the page stays open and show unavailable after a failed refresh", async (t) => {
+  // The real /api/health payload from the reference database.
+  const healthBody = {
+    status: "degraded",
+    issues: ["stale_fetcher:esi-prices-hot", "stale_fetcher:esi-prices-cold"],
+    fetcher_status: [
+      { name: "esi-history", last_success: "2026-12-03T11:37:11.076Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-lp", last_success: "2026-12-03T11:10:25.559Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-prices-cold", last_success: "2026-12-03T12:07:14.105Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-prices-hot", last_success: "2026-12-03T12:15:03.208Z", last_error_at: null, last_error_msg: null, last_warning_msg: null }
+    ],
+    db_size_mb: 1114.71,
+    last_full_compute: "2026-12-03T12:47:52.256Z",
+    cloudflare_purge: { status: "skipped", status_code: null, error: null, reason: "missing_zone_id", at: "2026-12-03T12:47:57.922Z" },
+    sde: null
+  };
+  const elements = new Map<string, FakeElement>();
+  const listeners = new Map<string, () => void>();
+  const fakeDocument = {
+    hidden: false,
+    getElementById(id: string): FakeElement {
+      if (!elements.has(id)) elements.set(id, { textContent: "", title: "", className: "", dataset: {} });
+      return elements.get(id) as FakeElement;
+    },
+    addEventListener(type: string, listener: () => void) {
+      listeners.set(type, listener);
+    }
+  };
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = { document: globals.document, localStorage: globals.localStorage, fetch: globals.fetch };
+  globals.document = fakeDocument;
+  globals.localStorage = { getItem: () => null, setItem: () => undefined };
+  const answers: Array<(signal: AbortSignal | undefined) => Promise<Response>> = [];
+  const requested: string[] = [];
+  const signals: Array<AbortSignal | undefined> = [];
+  globals.fetch = (input: unknown, init?: RequestInit) => {
+    requested.push(String(input));
+    signals.push(init?.signal ?? undefined);
+    const answer = answers.shift();
+    assert.ok(answer, "unexpected /api/health request");
+    return answer(init?.signal ?? undefined);
+  };
+  const ok = () => Promise.resolve(new Response(JSON.stringify(healthBody), { status: 200 }));
+  // An origin that never answers: the request settles only when its signal aborts.
+  const hang = (signal: AbortSignal | undefined) =>
+    new Promise<Response>((_resolve, reject) => {
+      assert.ok(signal, "the health request carries no abort signal");
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+  const warn = t.mock.method(console, "warn", () => undefined);
+  t.after(() => {
+    globals.document = saved.document;
+    globals.localStorage = saved.localStorage;
+    globals.fetch = saved.fetch;
+  });
+
+  // Five minutes after the hot price run.
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
+  const flush = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const chip = (id: string) => fakeDocument.getElementById(id);
+
+  const healthChips = await importWebModule("web/lp/health-chips.js");
+  const startHealthRefresh = healthChips.startHealthRefresh as () => Promise<void>;
+  answers.push(ok);
+  await startHealthRefresh();
+  assert.deepEqual(requested, ["/lp/api/health"]);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 5m / cold 13m");
+  assert.equal(chip("staleHealth").textContent, "Needs attention");
+  assert.equal(chip("statusLine").className, "bad");
+
+  // One minute later the ages move without a request.
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(requested.length, 1);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 6m / cold 14m");
+
+  // A hidden tab neither polls nor re-renders.
+  fakeDocument.hidden = true;
+  t.mock.timers.tick(4 * 60_000);
+  await flush();
+  assert.equal(requested.length, 1);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 6m / cold 14m");
+
+  // Back to visible 5 minutes after the first request: refresh at once.
+  fakeDocument.hidden = false;
+  answers.push(ok);
+  listeners.get("visibilitychange")?.();
+  await flush();
+  assert.equal(requested.length, 2);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 10m / cold 18m");
+  assert.equal(chip("stalePrices").dataset.tone, "good");
+
+  // The next due refresh fails: the chips stop claiming the last good state.
+  answers.push(() => Promise.resolve(new Response("busy", { status: 503 })));
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 3);
+  assert.equal(chip("stalePrices").textContent, "Prices unavailable");
+  assert.equal(chip("stalePrices").dataset.tone, "muted");
+  assert.equal(chip("staleHealth").textContent, "Unavailable");
+  assert.equal(chip("statusLine").className, "unknown");
+
+  // A network error does the same after a recovery.
+  answers.push(ok);
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(chip("stalePrices").textContent, "Prices hot 20m / cold 28m");
+  answers.push(() => Promise.reject(new TypeError("fetch failed")));
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 5);
+  assert.equal(chip("stalePrices").textContent, "Prices unavailable");
+  assert.equal(warn.mock.callCount(), 2);
+
+  // A request the origin never answers is aborted after 15 s and counts as failed. Before:
+  // no timeout, so the chips kept the last good state until the browser gave up.
+  answers.push(ok);
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 6);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 30m / cold 38m");
+  answers.push(hang);
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 7);
+  t.mock.timers.tick(14_999);
+  await flush();
+  assert.equal(signals[6]?.aborted, false);
+  assert.equal(chip("staleHealth").textContent, "Needs attention");
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(signals[6]?.aborted, true);
+  assert.equal(chip("stalePrices").textContent, "Prices unavailable");
+  assert.equal(chip("staleHealth").textContent, "Unavailable");
+  assert.equal(chip("statusLine").className, "unknown");
+  assert.equal(warn.mock.callCount(), 3);
+  assert.match(String((warn.mock.calls[2]?.arguments[1] as Error | undefined)?.message), /no answer within 15 s/);
+  // The answered requests cleared their timers: none of them was aborted.
+  assert.deepEqual(signals.slice(0, 6).map((signal) => signal?.aborted), [false, false, false, false, false, false]);
+});
+
+// A Web Storage stand-in with a quota in UTF-16 code units of key + value, the way
+// browsers count it. Throws the browser's QuotaExceededError when a write does not fit.
+class QuotaStorage implements RowCacheStorage {
+  private readonly items = new Map<string, string>();
+  constructor(private readonly quota: number) {}
+  get length(): number {
+    return this.items.size;
+  }
+  key(index: number): string | null {
+    return [...this.items.keys()][index] ?? null;
+  }
+  getItem(key: string): string | null {
+    return this.items.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    let used = 0;
+    for (const [itemKey, itemValue] of this.items) if (itemKey !== key) used += itemKey.length + itemValue.length;
+    if (used + key.length + value.length > this.quota) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
+    this.items.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.items.delete(key);
+  }
+  keys(): string[] {
+    return [...this.items.keys()];
+  }
+}
+
+// Response bodies shaped like /api/offers/top: n copies of a real row.
+function offersBody(rowCount: number): string {
+  return JSON.stringify({ rows: Array.from({ length: rowCount }, (_, index) => ({ ...antipharmakonToxot, rank: index + 1 })) });
+}
+
+const cachePrefix = "eve-lp-offers:v5:";
+
+test("row cache keeps at most maxEntries bodies and evicts the least recently used first", () => {
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 3, maxSize: 10_000_000 });
+  const body = offersBody(2);
+  for (const query of ["sortBy=lp&n=100", "sortBy=isk&n=100", "n=100"]) assert.equal(cache.write(query, body), true);
+  // Reading the oldest makes it the newest.
+  assert.equal(cache.read("sortBy=lp&n=100"), body);
+  assert.equal(cache.write("sortBy=roi&n=100", body), true);
+  assert.deepEqual(
+    cache.entries().map((entry) => entry.key),
+    [`${cachePrefix}n=100`, `${cachePrefix}sortBy=lp&n=100`, `${cachePrefix}sortBy=roi&n=100`]
+  );
+  assert.equal(cache.read("sortBy=isk&n=100"), null);
+  assert.equal(storage.getItem(`${cachePrefix}sortBy=isk&n=100`), null);
+});
+
+test("row cache keeps the total size under maxSize and skips a body larger than the whole budget", () => {
+  const body = offersBody(3);
+  const entrySize = `${cachePrefix}a=1`.length + body.length;
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, maxEntries: 10, maxSize: entrySize * 2 + 10 });
+  for (const query of ["a=1", "b=1", "c=1"]) assert.equal(cache.write(query, body), true);
+  assert.deepEqual(cache.entries().map((entry) => entry.key), [`${cachePrefix}b=1`, `${cachePrefix}c=1`]);
+  assert.ok(cache.entries().reduce((sum, entry) => sum + entry.size, 0) <= entrySize * 2 + 10);
+
+  assert.equal(cache.write("d=1", offersBody(20)), false);
+  assert.deepEqual(cache.entries().map((entry) => entry.key), [`${cachePrefix}b=1`, `${cachePrefix}c=1`]);
+});
+
+test("row cache answers a full storage quota by evicting and retrying once, then gives up without throwing", () => {
+  const body = offersBody(3);
+  const entrySize = `${cachePrefix}a=1`.length + body.length;
+  // Room for two bodies plus the index, but a third key (from another part of the page)
+  // takes most of one slot, which the cache's own size budget does not know about.
+  const storage = new QuotaStorage(entrySize * 2 + 400);
+  const warnings: string[] = [];
+  const cache = createRowCache(storage, { prefix: cachePrefix, maxEntries: 10, maxSize: 10_000_000, warn: (message) => warnings.push(message) });
+  assert.equal(cache.write("a=1", body), true);
+  storage.setItem("filtersCollapsed", "x".repeat(entrySize - 300));
+  // b=1 does not fit next to a=1: a=1 is evicted and the retry succeeds.
+  assert.equal(cache.write("b=1", body), true);
+  assert.deepEqual(cache.entries().map((entry) => entry.key), [`${cachePrefix}b=1`]);
+  assert.equal(cache.read("b=1"), body);
+
+  // A body that cannot fit even in empty storage: one retry, then a logged give-up.
+  assert.equal(cache.write("c=1", offersBody(6)), false);
+  assert.equal(storage.getItem(`${cachePrefix}c=1`), null);
+  assert.deepEqual(cache.entries(), []);
+  assert.equal(warnings.length, 1);
+  assert.equal(storage.getItem("filtersCollapsed")?.length, entrySize - 300);
+});
+
+test("row cache deletes bodies written by older page versions and never serves unindexed keys", () => {
+  const storage = new QuotaStorage(10_000_000);
+  storage.setItem("eve-lp-offers:v4-basis:n=100", JSON.stringify({ rows: [antipharmakonToxot], cachedAt: 1 }));
+  storage.setItem(`${cachePrefix}n=100`, offersBody(1));
+  storage.setItem("filtersCollapsed", "true");
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
+  assert.deepEqual(storage.keys().sort(), [`${cachePrefix}index`, "filtersCollapsed"]);
+  assert.equal(cache.read("n=100"), null);
+});
+
+test("the page uses the bounded row cache with the measured budget and caches response text", () => {
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  assert.match(appJs, /import \{ createRowCache, loadCachedThenNetwork \} from "\.\/row-cache\.js";/);
+  assert.match(appJs, /const rowsCacheOwnedPrefix = "eve-lp-offers:";/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v5:";/);
+  assert.match(appJs, /const rowsCacheMaxEntries = 6;/);
+  assert.match(appJs, /const rowsCacheMaxSize = 2_000_000;/);
+  assert.doesNotMatch(appJs, /sessionStorage\.setItem/);
+  assert.doesNotMatch(appJs, /JSON\.stringify\(\{ rows/);
+  assert.match(appJs, /return response\.text\(\);/);
+  // loadRows goes through loadCachedThenNetwork (tested below) with the page's cache.
+  const loadRows = appJs.match(/async function loadRows\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.match(loadRows, /cache: rowCache,/);
+  assert.match(loadRows, /fetchBody: fetchRowsBody,/);
+  assert.match(loadRows, /showNetwork: showRows,/);
+  assert.match(loadRows, /isCurrent,/);
+  assert.match(loadRows, /if \(isCurrent\(\)\) setRowsLoading\(false\);/);
+});
+
+interface RenderRecord {
+  source: "cache" | "network";
+  offers: number[];
+  expanded: string | null;
+}
+
+// A stand-in for the page around loadCachedThenNetwork: renders record which rows were drawn
+// and which one was expanded (initiallyExpandedKey with the user's clicks, as renderRows does).
+function rowsPage(cache: ReturnType<typeof createRowCache> | null) {
+  const renders: RenderRecord[] = [];
+  const warnings: string[] = [];
+  let userKey: string | null | undefined;
+  let seq = 0;
+  const render = (source: RenderRecord["source"], rows: Array<{ offer_id: number }>) => {
+    renders.push({ source, offers: rows.map((row) => row.offer_id), expanded: initiallyExpandedKey(rows as never, userKey) });
+  };
+  return {
+    renders,
+    warnings,
+    /** The user clicks a row open (offer key) or closes the open row (null). */
+    click(key: string | null) {
+      userKey = key;
+    },
+    load(queryString: string, fetchBody: () => Promise<string>, { supersede = false } = {}) {
+      const mySeq = ++seq;
+      userKey = undefined;
+      return loadCachedThenNetwork({
+        cache,
+        queryString,
+        fetchBody: async () => {
+          // A newer filter state starts while this request runs.
+          if (supersede) seq += 1;
+          return fetchBody();
+        },
+        parse: (body) => (JSON.parse(body) as { rows: Array<{ offer_id: number }> }).rows,
+        showCached: (rows) => {
+          if (rows) render("cache", rows);
+        },
+        showNetwork: (rows) => render("network", rows),
+        isCurrent: () => mySeq === seq,
+        warn: (message) => warnings.push(message)
+      });
+    }
+  };
+}
+
+test("a load shows cached rows at once and does not re-render an identical network body", async () => {
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
+  const page = rowsPage(cache);
+  const query = "sortBy=roi&n=100";
+  const body = JSON.stringify({ rows: [antipharmakonToxot, antipharmakonThureo, surgicalWarpDisruptProbe] });
+
+  // First visit: nothing cached, the network rows render once and are cached.
+  assert.equal(await page.load(query, async () => body), "network");
+  assert.deepEqual(page.renders, [
+    { source: "network", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" }
+  ]);
+  assert.equal(cache.read(query), body);
+
+  // Second visit, same answer: the cached rows render at once, the user opens Thureo while
+  // the request runs, and the identical network body is not rendered again, so Thureo's
+  // drawer stays open and nothing is rebuilt. Before: a second full render.
+  page.renders.length = 0;
+  const outcome = await page.load(query, async () => {
+    page.click(offerRowKey(antipharmakonThureo));
+    return body;
+  });
+  assert.equal(outcome, "unchanged");
+  assert.deepEqual(page.renders, [
+    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" }
+  ]);
+  assert.equal(cache.read(query), body);
+});
+
+test("a changed network body replaces the cached rows and keeps the row the user opened", async () => {
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
+  const page = rowsPage(cache);
+  const query = "sortBy=roi&n=100";
+  const oldBody = JSON.stringify({ rows: [antipharmakonToxot, antipharmakonThureo, surgicalWarpDisruptProbe] });
+  const newBody = JSON.stringify({ rows: [surgicalWarpDisruptProbe, antipharmakonThureo] });
+  cache.write(query, oldBody);
+
+  const outcome = await page.load(query, async () => {
+    page.click(offerRowKey(antipharmakonThureo));
+    return newBody;
+  });
+  assert.equal(outcome, "network");
+  assert.deepEqual(page.renders, [
+    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" },
+    { source: "network", offers: [1000144016106, 1000130016186], expanded: "1000130016186" }
+  ]);
+  assert.equal(cache.read(query), newBody);
+
+  // The user closed the open row during the next load: the new rows render with none open.
+  page.renders.length = 0;
+  await page.load(query, async () => {
+    page.click(null);
+    return oldBody;
+  });
+  assert.deepEqual(page.renders.map((render) => render.expanded), ["1000144016106", null]);
+});
+
+test("a superseded load shows and caches nothing, and only the current load's error is thrown", async () => {
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
+  const page = rowsPage(cache);
+  const body = JSON.stringify({ rows: [surgicalWarpDisruptProbe] });
+
+  assert.equal(await page.load("n=100", async () => body, { supersede: true }), "superseded");
+  assert.deepEqual(page.renders, []);
+  assert.equal(cache.read("n=100"), null);
+
+  await assert.rejects(
+    page.load("n=100", async () => {
+      throw new Error("Offers request failed: 503");
+    }),
+    /503/
+  );
+  assert.equal(
+    await page.load(
+      "n=100",
+      async () => {
+        throw new Error("Offers request failed: 503");
+      },
+      { supersede: true }
+    ),
+    "superseded"
+  );
+  assert.deepEqual(page.renders, []);
+});
+
+test("a cached body that is not JSON is skipped with a warning and replaced from the network", async () => {
+  const storage = new QuotaStorage(10_000_000);
+  const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
+  cache.write("n=100", '{"rows":[{"offer_id":1000144016106');
+  const page = rowsPage(cache);
+  const body = JSON.stringify({ rows: [surgicalWarpDisruptProbe] });
+  assert.equal(await page.load("n=100", async () => body), "network");
+  assert.deepEqual(page.warnings, ["row cache entry is not valid JSON; loading from the network"]);
+  assert.deepEqual(page.renders, [{ source: "network", offers: [1000144016106], expanded: "1000144016106" }]);
+  assert.equal(cache.read("n=100"), body);
+
+  // Without usable storage the page still loads from the network.
+  const uncached = rowsPage(null);
+  assert.equal(await uncached.load("n=100", async () => body), "network");
+  assert.equal(uncached.renders.length, 1);
 });
