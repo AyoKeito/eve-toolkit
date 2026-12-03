@@ -72,3 +72,106 @@ test("fetchLpOffers rebuilds indexed market dependencies for persisted offers", 
     db.close();
   }
 });
+
+async function withEsiFetch<T>(fetchImpl: typeof fetch, run: () => Promise<T>): Promise<T> {
+  const originalFetch = globalThis.fetch;
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = testAppUrl;
+  globalThis.fetch = fetchImpl;
+  try {
+    return await run();
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalContactEmail === undefined) delete process.env.CONTACT_EMAIL;
+    else process.env.CONTACT_EMAIL = originalContactEmail;
+    if (originalAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = originalAppUrl;
+  }
+}
+
+/** LP-store corps (NPC corp ids) where `staleCorpId` already holds one offer fetched 'old'. */
+function lpStoreDb(corpIds: number[], staleCorpId: number): Database.Database {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.pragma("foreign_keys = OFF");
+  const insertCorp = db.prepare(
+    "INSERT INTO corporations(corp_id, name, risk_tier, has_lp_store, has_earnable_lp_source) VALUES (?, ?, 'HIGHSEC', 1, 1)"
+  );
+  for (const corpId of corpIds) insertCorp.run(corpId, `Corp ${corpId}`);
+  db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 4167, ?, 1500, 1500000, 'old', '{}')"
+  ).run(staleCorpId * 1_000_000 + 4167, staleCorpId);
+  return db;
+}
+
+function lpOffersResponse(): Response {
+  return new Response(
+    JSON.stringify([{ offer_id: 4167, type_id: 10204, quantity: 1, lp_cost: 1500, isk_cost: 1500000, ak_cost: 0, required_items: [] }]),
+    { status: 200, headers: { expires: new Date(Date.now() + 60_000).toUTCString() } }
+  );
+}
+
+function corpFromUrl(input: unknown): number {
+  const match = /\/loyalty\/stores\/(\d+)\/offers\//.exec(String(input));
+  if (!match) throw new Error(`unexpected url ${String(input)}`);
+  return Number(match[1]);
+}
+
+test("fetchLpOffers keeps a corp's offers on an empty ESI body, fetches the rest, and records the skip", async () => {
+  const corpIds = Array.from({ length: 20 }, (_, index) => 1_000_030 + index);
+  const db = lpStoreDb(corpIds, 1_000_037);
+  const requested: number[] = [];
+
+  try {
+    const count = await withEsiFetch(
+      async (input) => {
+        const corpId = corpFromUrl(input);
+        requested.push(corpId);
+        return corpId === 1_000_037 ? new Response(null, { status: 204 }) : lpOffersResponse();
+      },
+      () => fetchLpOffers(db)
+    );
+
+    assert.equal(count, 19);
+    assert.deepEqual(requested, corpIds);
+    assert.deepEqual(db.prepare("SELECT fetched_at FROM offers WHERE corp_id=1000037").pluck().all(), ["old"]);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM offers WHERE corp_id<>1000037 AND fetched_at<>'old'").pluck().get(), 19);
+    const status = db
+      .prepare("SELECT last_success, last_error_at, last_warning_msg FROM fetcher_status WHERE name='esi-lp'")
+      .get() as { last_success: string | null; last_error_at: string | null; last_warning_msg: string | null };
+    assert.ok(status.last_success);
+    assert.equal(status.last_error_at, null);
+    assert.match(status.last_warning_msg ?? "", /^1 of 20 LP stores got an empty ESI body and kept their previous rows \(ids 1000037\)$/);
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchLpOffers fails the run when more than 5% of LP stores get an empty body, after fetching the rest", async () => {
+  const db = lpStoreDb([1_000_035, 1_000_036, 1_000_037], 1_000_036);
+  try {
+    await assert.rejects(
+      withEsiFetch(
+        async (input) => (corpFromUrl(input) === 1_000_036 ? new Response(null, { status: 204 }) : lpOffersResponse()),
+        () => fetchLpOffers(db)
+      ),
+      /1 of 3 LP stores got an empty ESI body .*\(ids 1000036\); more than 5% skipped, so the run failed/
+    );
+    assert.deepEqual(
+      db.prepare("SELECT corp_id, fetched_at='old' AS old FROM offers ORDER BY corp_id").all(),
+      [
+        { corp_id: 1_000_035, old: 0 },
+        { corp_id: 1_000_036, old: 1 },
+        { corp_id: 1_000_037, old: 0 }
+      ]
+    );
+    assert.match(
+      (db.prepare("SELECT last_error_msg FROM fetcher_status WHERE name='esi-lp'").pluck().get() as string | null) ?? "",
+      /LP stores got an empty ESI body/
+    );
+  } finally {
+    db.close();
+  }
+});

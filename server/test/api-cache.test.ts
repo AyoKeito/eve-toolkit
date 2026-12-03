@@ -18,7 +18,14 @@ import {
   markComputeDirty,
   readComputeDirty
 } from "../src/lib/compute-generation.js";
-import { applyLpPerHour, materializeCanonicalResponses, readMaterializedResponse, responseCacheKey } from "../src/lib/response-materialize.js";
+import {
+  applyLpPerHour,
+  materializeCanonicalResponses,
+  offerRowsToCsv,
+  readMaterializedResponse,
+  responseCacheKey
+} from "../src/lib/response-materialize.js";
+import type { OfferSummary } from "../src/calc/ratio.js";
 import { ResponseCache } from "../src/lib/response-cache.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
@@ -593,6 +600,120 @@ test("materialized response_cache ignores v5 blobs computed from the legacy bp_m
   assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v5"`);
 
   db.close();
+});
+
+test("materialized response_cache ignores v6 blobs with truncated store counts and quoted CSV negatives", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  const insert = db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, ?, ?, NULL, ?, 'now')
+  `);
+  // v6 bodies: the page's last grouped row reports store_count 1 when more stores share it, and
+  // the CSV apostrophe-prefixes negative metrics.
+  insert.run(
+    "/api/offers/top ",
+    generation,
+    "application/json; charset=utf-8",
+    Buffer.from(JSON.stringify({ rows: [{ offer_name: "Zainou 'Deadeye' Sharpshooter ST-903", store_count: 1 }] })),
+    `W/"gen-${generation}-v6"`
+  );
+  insert.run(
+    "/api/offers/top.csv ",
+    generation,
+    "text/csv; charset=utf-8",
+    Buffer.from("rank,isk_per_lp_instant\n1,\"'-883.471264367816\"\n"),
+    `W/"gen-${generation}-v6"`
+  );
+
+  assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
+  assert.equal(readMaterializedResponse(db, "/api/offers/top.csv "), null);
+  assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v6"`);
+
+  db.close();
+});
+
+test("materializeCanonicalResponses counts every store of the page's last grouped row", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  const insertCorp = db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier) VALUES (?, ?, 'HIGHSEC', 'STANDARD')");
+  const insertType = db.prepare("INSERT INTO types(type_id, name) VALUES (?, ?)");
+  const insertOffer = db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 4167, ?, 1500, 1500000, 'now', '{}')"
+  );
+  const insertProduct = db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)");
+  const insertCalc = db.prepare(`
+    INSERT INTO calc(
+      offer_id, corp_id, offer_name, product_signature, required_signature, risk_tier, access_risk_tier,
+      lp_source_tier, isk_per_lp_instant, isk_per_lp_patient,
+      product_value_instant, product_value_patient, input_cost, build_cost,
+      net_profit_instant, net_profit_patient, capital_required, roi_instant,
+      roi_patient, days_of_supply, avg_daily_volume_28d, cargo_m3, computed_at
+    )
+    VALUES (?, ?, ?, ?, '', 'HIGHSEC', 'HIGHSEC', 'STANDARD', ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 500, 1, 'now')
+  `);
+  function addOffer(corpId: number, typeId: number, name: string, instant: number): void {
+    const offerId = corpId * 1_000_000 + 4167;
+    insertCorp.run(corpId, `Corp ${corpId}`);
+    insertOffer.run(offerId, corpId);
+    insertProduct.run(offerId, typeId);
+    insertCalc.run(offerId, corpId, name, `${typeId}:${typeId}:1:0`, instant, instant - 50);
+  }
+  // 99 distinct offers rank above the 100th group, which three stores sell identically.
+  for (let index = 0; index < 99; index += 1) {
+    insertType.run(20_000 + index, `Distinct Module ${index}`);
+    addOffer(1_000_100 + index, 20_000 + index, `Distinct Module ${index}`, 5000 - index);
+  }
+  insertType.run(10204, "Zainou 'Deadeye' Sharpshooter ST-903");
+  for (const corpId of [1_000_035, 1_000_036, 1_000_037]) addOffer(corpId, 10204, "Zainou 'Deadeye' Sharpshooter ST-903", 1000);
+  insertType.run(30_000, "Below The Page");
+  addOffer(1_000_300, 30_000, "Below The Page", 900);
+
+  materializeCanonicalResponses(db, generation);
+  const body = db.prepare("SELECT body FROM response_cache WHERE cache_key=?").pluck().get("/api/offers/top ") as Buffer;
+  const rows = (JSON.parse(body.toString("utf8")) as { rows: Array<{ offer_name: string; store_count: number; store_options: Array<{ corp_id: number }> }> }).rows;
+
+  assert.equal(rows.length, 100);
+  assert.equal(rows[99].offer_name, "Zainou 'Deadeye' Sharpshooter ST-903");
+  assert.equal(rows[99].store_count, 3);
+  assert.deepEqual(
+    rows[99].store_options.map((option) => option.corp_id),
+    [1_000_035, 1_000_036, 1_000_037]
+  );
+
+  db.close();
+});
+
+test("CSV export keeps negative numbers numeric while still guarding formulas", () => {
+  const row = {
+    rank: 1,
+    offer_id: 1000035004167,
+    corp_name: "-1+1",
+    store_count: 1,
+    risk_tier: "HIGHSEC",
+    access_risk_tier: "HIGHSEC",
+    offer_name: "=HYPERLINK(\"http://example.test\")",
+    lp_cost: 1500,
+    isk_cost: 1500000,
+    isk_per_lp: -843.632183908046,
+    isk_per_lp_instant: -883.471264367816,
+    isk_per_lp_patient: -1.5e21,
+    roi_instant: -0.53,
+    avg_daily_volume_28d: 32.3928571428571,
+    days_to_fill: null,
+    cargo_m3: 1,
+    flags: [{ code: "LOW_VOLUME", severity: "warn" }]
+  } as unknown as OfferSummary;
+  const second = { ...row, rank: 2, corp_name: "+Formula Corp", offer_name: "@SUM(A1)", roi_instant: -12 } as OfferSummary;
+
+  const lines = offerRowsToCsv([row, second]).split("\n");
+  assert.equal(
+    lines[1],
+    `1,1000035004167,"'-1+1",1,HIGHSEC,HIGHSEC,"'=HYPERLINK(""http://example.test"")",1500,1500000,-843.632183908046,-883.471264367816,-1.5e+21,-0.53,32.3928571428571,,1,LOW_VOLUME`
+  );
+  assert.match(lines[2], /^2,1000035004167,"'\+Formula Corp",1,HIGHSEC,HIGHSEC,"'@SUM\(A1\)",.*,-12,/);
 });
 
 test("server gates proxy trust and host binding behind environment variables", () => {

@@ -329,8 +329,10 @@ export function migrate(db: Db): void {
       ingested_at TEXT NOT NULL
     );
 
-    -- Full victim item list, kept lossless (flag + qty) so the fit fingerprint can be
-    -- recomputed later if the normalization rules change.
+    -- Normalized fitted-module list as ingested (charges/cargo/drones already stripped,
+    -- slots collapsed, flag stored as 0). NOT the raw victim item list: fingerprints
+    -- cannot be recomputed from here if the normalization rules change; re-ingest the
+    -- source archives instead.
     CREATE TABLE IF NOT EXISTS killmail_items(
       killmail_id INTEGER NOT NULL,
       flag INTEGER NOT NULL,
@@ -415,11 +417,14 @@ export function migrate(db: Db): void {
       computed_at TEXT NOT NULL
     );
 
+    -- last_warning_msg: what the last successful run skipped (kept the previous rows for);
+    -- NULL after a clean run.
     CREATE TABLE IF NOT EXISTS fetcher_status(
       name TEXT PRIMARY KEY,
       last_success TEXT,
       last_error_at TEXT,
-      last_error_msg TEXT
+      last_error_msg TEXT,
+      last_warning_msg TEXT
     );
 
     CREATE TABLE IF NOT EXISTS esi_cache(
@@ -592,6 +597,7 @@ export function migrate(db: Db): void {
   ensureColumn(db, "systems", "region_id", "INTEGER");
   ensureColumn(db, "systems", "constellation_id", "INTEGER");
   ensureColumn(db, "esi_cache", "headers_json", "TEXT");
+  ensureColumn(db, "fetcher_status", "last_warning_msg", "TEXT");
   ensureColumn(db, "missions", "space_risk", "TEXT");
   ensureColumn(db, "missions", "objective_notes", "TEXT");
   ensureColumn(db, "contracts", "fit_hash", "TEXT");
@@ -749,15 +755,21 @@ export function countRows(db: Db, table: string): number {
   return row.count;
 }
 
-export function recordFetcherSuccess(db: Db, name: string): void {
+/**
+ * Record a successful run. `warning` describes anything the run skipped while keeping the
+ * previous rows (e.g. items whose ESI response came back empty); pass null for a clean run,
+ * which clears a warning left by an earlier run.
+ */
+export function recordFetcherSuccess(db: Db, name: string, warning: string | null = null): void {
   db.prepare(`
-    INSERT INTO fetcher_status(name, last_success, last_error_at, last_error_msg)
-    VALUES (?, ?, NULL, NULL)
+    INSERT INTO fetcher_status(name, last_success, last_error_at, last_error_msg, last_warning_msg)
+    VALUES (?, ?, NULL, NULL, ?)
     ON CONFLICT(name) DO UPDATE SET
       last_success=excluded.last_success,
       last_error_at=NULL,
-      last_error_msg=NULL
-  `).run(name, nowIso());
+      last_error_msg=NULL,
+      last_warning_msg=excluded.last_warning_msg
+  `).run(name, nowIso(), warning === null ? null : warning.slice(0, 1000));
 }
 
 export function recordFetcherFailure(db: Db, name: string, error: unknown): void {

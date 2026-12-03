@@ -124,7 +124,7 @@ snapshot         daily at 11:45
 vacuum           monthly at 03:00 UTC on the 1st
 ```
 
-Each job writes `start` and then either `success` or `failure` to `/app/logs/scheduler.log`. Public HTTP `4xx` and `5xx` responses write one JSON line to `/app/logs/http-problems.log` with `request_id`, optional `client_id`, method, URL, status, duration, IP, user agent, and referrer. The LP, price, and history fetchers also update `fetcher_status`.
+Each job writes `start` and then either `success` or `failure` to `/app/logs/scheduler.log`. Public HTTP `4xx` and `5xx` responses write one JSON line to `/app/logs/http-problems.log` with `request_id`, optional `client_id`, method, URL, status, duration, IP, user agent, and referrer. The LP, price, and history fetchers also update `fetcher_status`. When a run succeeds but keeps old rows for some items because ESI sent an empty body, `last_warning_msg` lists them and `/api/health` shows `fetcher_partial:<name>` until the next clean run. More than 5% of a run's items empty fails the run.
 
 The runtime image includes lightweight operator tools: `curl`, `jq`, `ps`, `ss`, and `sqlite3`. For example:
 
@@ -141,7 +141,7 @@ Health and data freshness checks:
 curl http://localhost:3004/api/health
 sqlite3 /app/data/lp.db "SELECT source, build_number, release_date, imported_at FROM source_imports;"
 sqlite3 /app/data/lp.db "SELECT max(updated_at) FROM prices; SELECT max(computed_at) FROM calc;"
-sqlite3 /app/data/lp.db "SELECT name, last_success, last_error_at, last_error_msg FROM fetcher_status ORDER BY name;"
+sqlite3 /app/data/lp.db "SELECT name, last_success, last_error_at, last_error_msg, last_warning_msg FROM fetcher_status ORDER BY name;"
 ```
 
 If `esi-prices-hot` fails with ESI `429`, leave only one stack/container running and let the next scheduled run retry after the upstream error window cools down.

@@ -1,6 +1,6 @@
 import { resolveCorpOption } from "/lp/ui-model.js";
 import { apiErrorMessage, apiFetch, initializeDiagnostics } from "/shared/diagnostics.js";
-import { debounce } from "/shared/utils.js";
+import { debounce, escapeHtml } from "/shared/utils.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -207,12 +207,6 @@ function countChips(group) {
     .join("");
 }
 
-function escapeText(value) {
-  const span = document.createElement("span");
-  span.textContent = value ?? "";
-  return span.innerHTML;
-}
-
 // Per-row badges: LOCATOR, STORYLINE, and a plain EPIC ARC badge for mid-arc epic agents.
 // An epic agent that *starts* an arc gets the inline arc chip instead of the bare badge.
 function agentBadgesHtml(agent) {
@@ -225,14 +219,14 @@ function agentBadgesHtml(agent) {
 
 function arcChipHtml(agent) {
   if (!agent.arc_id) return "";
-  return `<a class="arclink" href="/missions/arc/${agent.arc_id}"><span class="arrow" aria-hidden="true">▸</span> ${escapeText(agent.arc_name ?? "Epic arc")}</a>`;
+  return `<a class="arclink" href="/missions/arc/${agent.arc_id}"><span class="arrow" aria-hidden="true">▸</span> ${escapeHtml(agent.arc_name ?? "Epic arc")}</a>`;
 }
 
 // In the all-corporations view the owning corp is shown as a dimmed line under the agent name,
 // since one system/station can mix agents from several corps.
 function corpLineHtml(agent) {
   if (state.scope !== "all") return "";
-  return `<span class="corpline">${escapeText(agent.corp_name ?? `Corp ${agent.corp_id}`)}</span>`;
+  return `<span class="corpline">${escapeHtml(agent.corp_name ?? `Corp ${agent.corp_id}`)}</span>`;
 }
 
 // When grouping by station the station name is already in the section header, so the per-row
@@ -245,9 +239,9 @@ function agentRowsHtml(agents, { showStation = true } = {}) {
       (agent) => `
         <tr>
           <td class="lvl"><span class="lvlpill" style="--c:${levelColor(agent.level)}">L${agent.level}</span></td>
-          <td class="agent">${escapeText(agent.agent_name)}${agentBadgesHtml(agent)}${arcChipHtml(agent)}${corpLineHtml(agent)}</td>
-          <td class="div">${escapeText(agent.division_name ?? "")}</td>
-          ${showStation ? `<td class="station" title="${escapeText(agent.station_name ?? "")}">${escapeText(agent.station_name ?? "In space")}</td>` : ""}
+          <td class="agent">${escapeHtml(agent.agent_name)}${agentBadgesHtml(agent)}${arcChipHtml(agent)}${corpLineHtml(agent)}</td>
+          <td class="div">${escapeHtml(agent.division_name ?? "")}</td>
+          ${showStation ? `<td class="station" title="${escapeHtml(agent.station_name ?? "")}">${escapeHtml(agent.station_name ?? "In space")}</td>` : ""}
         </tr>`
     )
     .join("");
@@ -265,9 +259,9 @@ function renderDetail(group) {
     const subtitle = state.group === "station" ? [group.system, group.region].filter(Boolean).join(" · ") : group.region;
     detail.innerHTML = `
       <div class="dethead">
-        <span class="sysname">${escapeText(group.label)}</span>
+        <span class="sysname">${escapeHtml(group.label)}</span>
         <span class="secbadge" style="--c:${secColor(group.security)}">${secLabel(group.security)}</span>
-        <span class="region">${escapeText(subtitle)}</span>
+        <span class="region">${escapeHtml(subtitle)}</span>
         <span class="countwrap">${countChips(group)}</span>
       </div>
       <table><tbody>${agentRowsHtml(group.agents, { showStation: state.group !== "station" })}</tbody></table>`;
@@ -279,9 +273,9 @@ function renderDetail(group) {
     .map(
       (sys) => `
         <div class="syshead">
-          <span class="sysname">${escapeText(sys.label)}</span>
+          <span class="sysname">${escapeHtml(sys.label)}</span>
           <span class="secbadge" style="--c:${secColor(sys.security)}">${secLabel(sys.security)}</span>
-          ${state.group === "region" ? "" : `<span class="region">${escapeText(sys.region)}</span>`}
+          ${state.group === "region" ? "" : `<span class="region">${escapeHtml(sys.region)}</span>`}
           <span class="countwrap">${countChips(sys)}</span>
         </div>
         <table><tbody>${agentRowsHtml(sys.agents)}</tbody></table>`
@@ -289,8 +283,8 @@ function renderDetail(group) {
     .join("");
   detail.innerHTML = `
     <div class="dethead">
-      <span class="sysname">${escapeText(group.label)}</span>
-      ${group.region ? `<span class="region">${escapeText(group.region)}</span>` : ""}
+      <span class="sysname">${escapeHtml(group.label)}</span>
+      ${group.region ? `<span class="region">${escapeHtml(group.region)}</span>` : ""}
       <span class="countwrap">
         <span class="countchip"><strong>${group.systemIds.size}</strong> ${group.systemIds.size === 1 ? "system" : "systems"}</span>
         ${countChips(group)}
@@ -302,7 +296,7 @@ function renderDetail(group) {
 function renderEmpty(message) {
   $("rankTitle").textContent = `Hub ${groupNouns[state.group]}`;
   $("rankRows").replaceChildren();
-  $("detail").innerHTML = `<p class="empty-state">${escapeText(message)}</p>`;
+  $("detail").innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
 }
 
 function render() {
@@ -352,7 +346,7 @@ function render() {
       : `<span class="syscount">${group.systemIds.size} sys</span>`;
     button.innerHTML = `
       <span class="num">${index + 1}</span>
-      <span class="name">${escapeText(group.label)}</span>
+      <span class="name">${escapeHtml(group.label)}</span>
       ${extras ? sysMarksHtml(extras.get(group.key)) : ""}
       ${badge}
       ${levelBars(group)}

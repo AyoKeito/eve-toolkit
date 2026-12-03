@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
-import { persistAdjustedPrices } from "../src/fetchers/esi-adjusted-prices.js";
+import { fetchAdjustedPrices, persistAdjustedPrices } from "../src/fetchers/esi-adjusted-prices.js";
 
 function seedTypes(db: Database.Database, ...typeIds: number[]): void {
   const insert = db.prepare("INSERT INTO types(type_id, name) VALUES (?, ?)");
@@ -57,4 +57,37 @@ test("persistAdjustedPrices overwrites a prior row for the same type", () => {
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM adjusted_prices").pluck().get(), 1);
 
   db.close();
+});
+
+test("fetchAdjustedPrices fails the run on an empty ESI body and keeps every stored price", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedTypes(db, 34);
+  persistAdjustedPrices(db, [{ type_id: 34, adjusted_price: 5.1, average_price: 5.3 }], "2026-06-21T00:00:00.000Z");
+  const originalFetch = globalThis.fetch;
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = "https://app.example.test";
+  globalThis.fetch = async () => new Response(null, { status: 204 });
+
+  try {
+    await assert.rejects(fetchAdjustedPrices(db), /^EsiEmptyBodyError: ESI returned an empty body for \/latest\/markets\/prices\//);
+    assert.deepEqual(db.prepare("SELECT adjusted_price, average_price, updated_at FROM adjusted_prices WHERE type_id=34").get(), {
+      adjusted_price: 5.1,
+      average_price: 5.3,
+      updated_at: "2026-06-21T00:00:00.000Z"
+    });
+    assert.match(
+      (db.prepare("SELECT last_error_msg FROM fetcher_status WHERE name='esi-adjusted-prices'").pluck().get() as string | null) ?? "",
+      /ESI returned an empty body for \/latest\/markets\/prices\//
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalContactEmail === undefined) delete process.env.CONTACT_EMAIL;
+    else process.env.CONTACT_EMAIL = originalContactEmail;
+    if (originalAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = originalAppUrl;
+    db.close();
+  }
 });

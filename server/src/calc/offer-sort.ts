@@ -7,7 +7,7 @@ import type { Basis, OfferCalc, SortBy } from "./offer-types.js";
 // served in different orders depending on which path answers it:
 //   1. the live full-compute path (offer-list.listOfferCalcs) sorts OfferCalc rows
 //      in JS via `sortValue` below;
-//   2. the cached candidate scan (offer-list.cachedCandidateIds) orders persisted
+//   2. the cached candidate scan (offer-list.cachedCandidates) orders persisted
 //      `calc` rows in SQL via `sortExpr`;
 //   3. the materialization query (response-materialize.canonicalOfferRows) also
 //      orders persisted `calc` rows in SQL via `sortExpr`.

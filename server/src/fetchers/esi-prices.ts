@@ -1,8 +1,8 @@
 import type { Db } from "../db.js";
 import { nowIso, recordFetcherSuccess } from "../db.js";
 import { esiFetchConcurrency } from "../config.js";
-import { cleanupExpiredEsiCache, createEsiClient, type EsiClient, type EsiClientStats } from "../lib/esi.js";
-import { runFetcher } from "../lib/fetcher.js";
+import { cleanupExpiredEsiCache, createEsiClient, EsiEmptyBodyError, type EsiClient, type EsiClientStats } from "../lib/esi.js";
+import { runFetcher, settleEmptyBodySkips } from "../lib/fetcher.js";
 import { mapWithConcurrency } from "../lib/concurrency.js";
 import { errorMessage } from "../lib/parse.js";
 import { chunk, sqlPlaceholders } from "../lib/sql.js";
@@ -45,16 +45,19 @@ function buyReachesJita44(order: EsiOrder): boolean {
 type Tier = "hot" | "cold";
 type FetchStrategy = "per-type" | "region-bulk" | "per-type-fallback";
 
-interface FetchOrderPagesResult {
-  orders: EsiOrder[];
-  pages: number;
-}
+type FetchOrderPagesResult =
+  | { status: "ok"; orders: EsiOrder[]; pages: number }
+  /** A page came back as a 204 / empty-bodied 200: the type's order book is unknown. */
+  | { status: "empty-body"; pages: number };
 
 interface FetchPricesResult {
+  /** Types whose prices were written this run. */
   count: number;
   dbMs: number;
   pagesTotal: number;
   strategy: FetchStrategy;
+  /** Types that got an empty ESI body and kept their previous prices. */
+  skippedTypeIds: number[];
 }
 
 function filterKnownTypeIds(db: Db, typeIds: number[]): number[] {
@@ -133,15 +136,19 @@ async function fetchAllOrderPages(esi: EsiClient, typeId: number): Promise<Fetch
 
   while (true) {
     const url = `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&type_id=${typeId}&page=${page}`;
-    const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[]>(url);
+    const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url);
     pages += 1;
+    // A type with no orders comes back as `[]`. A null body (204 / empty 200) is a failed
+    // fetch, never "no orders": writing it would null out the type's prices. The whole type
+    // is abandoned, including pages already read, so a partial book is never persisted.
+    if (rows === null) return { status: "empty-body", pages };
     if (xPages !== null) totalPages = xPages;
     orders.push(...rows);
     if (rows.length < 1000) break;
     if (totalPages !== null && page >= totalPages) break;
     page += 1;
   }
-  return { orders, pages };
+  return { status: "ok", orders, pages };
 }
 
 function writeOrdersForType(db: Db, typeId: number, orders: EsiOrder[], updatedAt: string): void {
@@ -225,19 +232,27 @@ async function fetchPricesPerType(
   strategy: FetchStrategy
 ): Promise<FetchPricesResult> {
   let dbMs = 0;
+  const skippedTypeIds: number[] = [];
   const results = await mapWithConcurrency(typeIds, esiFetchConcurrency(), async (typeId) => {
-    const { orders, pages } = await fetchAllOrderPages(esi, typeId);
+    const fetched = await fetchAllOrderPages(esi, typeId);
+    if (fetched.status === "empty-body") {
+      // Keep this type's existing prices and carry on; fetchPrices settles the count.
+      skippedTypeIds.push(typeId);
+      return { pages: fetched.pages };
+    }
     const dbStart = Date.now();
-    persistOrdersBatch(db, [{ typeId, orders }]);
+    persistOrdersBatch(db, [{ typeId, orders: fetched.orders }]);
     dbMs += Date.now() - dbStart;
-    return { pages };
+    return { pages: fetched.pages };
   });
 
+  skippedTypeIds.sort((a, b) => a - b);
   return {
-    count: results.length,
+    count: typeIds.length - skippedTypeIds.length,
     dbMs,
     pagesTotal: results.reduce((sum, result) => sum + result.pages, 0),
-    strategy
+    strategy,
+    skippedTypeIds
   };
 }
 
@@ -255,7 +270,11 @@ function bucketKnownOrders(ordersByType: Map<number, EsiOrder[]>, knownTypeIds: 
 
 async function fetchRegionBulkPage(esi: EsiClient, page: number): Promise<{ rows: EsiOrder[]; xPages: number | null }> {
   const url = `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=${page}`;
-  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[]>(url);
+  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url);
+  // A null page would silently drop every order on it. Throwing sends fetchPrices to its
+  // per-type fallback, which prices each type on its own (and skips only the types that also
+  // come back empty).
+  if (rows === null) throw new EsiEmptyBodyError(url);
   return { rows, xPages };
 }
 
@@ -284,7 +303,7 @@ async function fetchPricesRegionBulk(db: Db, esi: EsiClient, typeIds: number[]):
     dbMs += Date.now() - dbStart;
   }
 
-  return { count: typeIds.length, dbMs, pagesTotal, strategy: "region-bulk" };
+  return { count: typeIds.length, dbMs, pagesTotal, strategy: "region-bulk", skippedTypeIds: [] };
 }
 
 function logFetchPrices(
@@ -300,6 +319,7 @@ function logFetchPrices(
       tier,
       strategy: result.strategy,
       types_total: result.count,
+      types_skipped: result.skippedTypeIds.length,
       pages_total: result.pagesTotal,
       duration_ms: Date.now() - startedAt,
       db_ms: result.dbMs + extraDbMs,
@@ -341,7 +361,13 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
     recordFetcherSuccess(db, name);
     logFetchPrices(
       tier,
-      { count: 0, dbMs: 0, pagesTotal: 0, strategy: tier === "cold" && limit === undefined ? "region-bulk" : "per-type" },
+      {
+        count: 0,
+        dbMs: 0,
+        pagesTotal: 0,
+        strategy: tier === "cold" && limit === undefined ? "region-bulk" : "per-type",
+        skippedTypeIds: []
+      },
       { cache_hits: 0, network_requests: 0, network_ms: 0, backoff_ms: 0, retry_count: 0 },
       startedAt,
       cleanupDbMs
@@ -350,7 +376,7 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
   }
 
   const esi = createEsiClient(db);
-  return runFetcher(db, name, async () => {
+  return runFetcher(db, name, async (run) => {
     let result: FetchPricesResult;
     if (tier === "cold" && limit === undefined) {
       try {
@@ -365,6 +391,7 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
     // Note: runFetcher calls cleanupExpiredEsiCache after this work function returns,
     // so cleanupDbMs is not measured separately here.
     logFetchPrices(tier, result, esi.getStats(), startedAt);
+    settleEmptyBodySkips(run, "market order types", typeIds.length, result.skippedTypeIds);
     return result.count;
   });
 }

@@ -112,6 +112,32 @@ test("job cost stays zero for the (sell) variant and for non-manufacture rows", 
   db.close();
 });
 
+test("an ISK budget caps (sell) rows by the ISK they front, not by build materials they never buy", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedManufactureOffer(db, { adjustedPrice: 6 });
+  // 100 ISK per run on top of the LP; building would also cost 100 Tritanium × 5 = 500 ISK of
+  // materials plus a 40.5 ISK job fee, which only the manufacture row pays.
+  db.prepare("UPDATE offers SET isk_cost=100 WHERE offer_id=1").run();
+  db.prepare(
+    "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (15676, 4, 50000000, 52000000, 1, 1, ?)"
+  ).run(new Date().toISOString());
+  const base = { hideVanity: false, includeSpecial: true };
+
+  // 300 ISK cannot fund one 640.5 ISK manufacture run, but funds three 100 ISK (sell) runs.
+  assert.equal(calculateOffer(db, 1, { ...base, iskBudget: 300 }), null);
+  const tight = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { ...base, iskBudget: 300 });
+  assert.ok(tight, "(sell) row hidden although 300 ISK funds 3 runs of it");
+  assert.equal(tight.runs, 3);
+  assert.equal(tight.capital_required, 300);
+
+  // 1,300 ISK: two manufacture runs, thirteen (sell) runs (not the two that build costs allow).
+  assert.equal(calculateOffer(db, 1, { ...base, iskBudget: 1300 })?.runs, 2);
+  assert.equal(calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { ...base, iskBudget: 1300 })?.runs, 13);
+
+  db.close();
+});
+
 test("resolveFacility maps presets to ME multipliers and percent cost index to a fraction", () => {
   // Default / absent => NPC, ME 0, house-default index (matches persisted default rows).
   const npc = resolveFacility();

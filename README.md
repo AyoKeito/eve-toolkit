@@ -201,7 +201,8 @@ after deploying; the 30-minute cycle afterwards only touches new contracts.
 - `GET /api/missions/health` — mission import status and row counts.
 - `GET /api/arcs` — arc summaries.
 - `GET /api/arcs/:id` — an ordered mission timeline for one arc.
-- `GET /api/health` — fetcher freshness, database size, empty-table issues, and SDE metadata.
+- `GET /api/health` — fetcher freshness, fetcher runs that skipped items (`fetcher_partial:<name>`),
+  database size, empty-table issues, and SDE metadata.
 - `POST /api/refresh` — recomputes `calc`; requires `X-Admin-Token`.
 
 LP surfaces exclude SDE corporations without an earnable LP source. Default leaderboard guardrails

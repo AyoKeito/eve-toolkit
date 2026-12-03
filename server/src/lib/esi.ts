@@ -335,6 +335,22 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
 }
 
 /**
+ * ESI answered a list request with 204 or an empty-bodied 200, which the client surfaces as
+ * `data: null`. ESI list endpoints send an empty result as `[]` (contract items are the known
+ * exception, hence getAllPages' allowEmptyPages), so a null body carries no answer at all: callers
+ * keep the rows they already have instead of reading it as "no orders / no offers / no history".
+ */
+export class EsiEmptyBodyError extends Error {
+  readonly url: string;
+
+  constructor(url: string) {
+    super(`ESI returned an empty body for ${url}`);
+    this.name = "EsiEmptyBodyError";
+    this.url = url;
+  }
+}
+
+/**
  * Page an ESI list endpoint until its `x-pages` header is exhausted, concatenating
  * every page's rows in order. `buildUrl(page)` supplies the 1-based per-page path and
  * `options` is forwarded to each request. A null `x-pages` (header absent) stops after
@@ -361,7 +377,7 @@ export async function getAllPages<T>(
     if (data) {
       rows.push(...data);
     } else if (!allowEmptyPages) {
-      throw new Error(`ESI returned an empty body for ${buildUrl(page)}`);
+      throw new EsiEmptyBodyError(buildUrl(page));
     }
     if (xPages !== null) totalPages = xPages;
     if (totalPages === null || page >= totalPages) break;

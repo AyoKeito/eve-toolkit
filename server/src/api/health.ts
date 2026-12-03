@@ -19,6 +19,7 @@ type FetcherStatus = {
   last_success: string | null;
   last_error_at: string | null;
   last_error_msg: string | null;
+  last_warning_msg: string | null;
 };
 
 type SdeStatus = {
@@ -51,6 +52,9 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
         continue;
       }
       if (status.last_error_at) issues.push(`fetcher_failed:${fetcher.name}`);
+      // The last successful run kept old rows for some items (empty ESI bodies). Reported only
+      // while that run is the latest outcome; a later failed run shows as fetcher_failed instead.
+      else if (status.last_warning_msg) issues.push(`fetcher_partial:${fetcher.name}`);
       if (!status.last_success) {
         issues.push(`missing_fetcher_success:${fetcher.name}`);
         continue;

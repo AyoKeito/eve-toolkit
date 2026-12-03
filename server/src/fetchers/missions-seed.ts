@@ -166,6 +166,49 @@ function arcLinkRows(arc: MissionArcSeed): Array<{ from: number; to: number; lab
   return rows;
 }
 
+interface LoadedSeed {
+  file: string;
+  arc: MissionArcSeed;
+}
+
+/**
+ * Parse every seed file and refuse the import when an arc_id or a mission_id appears more than
+ * once. The arcs and missions tables key on those ids alone, so two files claiming the same id
+ * would silently merge two arcs, or make one mission overwrite the other (and its
+ * pockets/objectives); the author has to pick the owner.
+ */
+function loadSeeds(files: string[]): LoadedSeed[] {
+  const seeds = files.map((file) => ({ file, arc: readSeedFile(file) }));
+  const arcFile = new Map<number, string>();
+  for (const { file, arc } of seeds) {
+    const previous = arcFile.get(arc.arc_id);
+    if (previous !== undefined) {
+      throw new Error(
+        `arc_id ${arc.arc_id} appears in both ${path.basename(previous)} and ${path.basename(file)}; ` +
+          "an arc must have exactly one seed file"
+      );
+    }
+    arcFile.set(arc.arc_id, file);
+  }
+  const ownerFile = new Map<number, string>();
+  for (const { file, arc } of seeds) {
+    for (const mission of arc.missions ?? []) {
+      const previous = ownerFile.get(mission.mission_id);
+      if (previous === file) {
+        throw new Error(`mission_id ${mission.mission_id} appears twice in ${path.basename(file)}`);
+      }
+      if (previous !== undefined) {
+        throw new Error(
+          `mission_id ${mission.mission_id} appears in both ${path.basename(previous)} and ${path.basename(file)}; ` +
+            "a mission must belong to exactly one seed file"
+        );
+      }
+      ownerFile.set(mission.mission_id, file);
+    }
+  }
+  return seeds;
+}
+
 function seedFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   return fs
@@ -209,7 +252,9 @@ export async function importMissionsFromSeed(db: Db, dir = defaultSeedDir): Prom
       imported_at=excluded.imported_at
   `);
   const deleteArcMissions = db.prepare("DELETE FROM missions WHERE arc_id=?");
+  const deleteMission = db.prepare("DELETE FROM missions WHERE mission_id=?");
   const deleteArcLinks = db.prepare("DELETE FROM mission_links WHERE arc_id=?");
+  const deleteLinksFrom = db.prepare("DELETE FROM mission_links WHERE from_mission_id=?");
   const insertLink = db.prepare(
     "INSERT OR IGNORE INTO mission_links(arc_id, from_mission_id, to_mission_id, label) VALUES (?, ?, ?, ?)"
   );
@@ -270,9 +315,15 @@ export async function importMissionsFromSeed(db: Db, dir = defaultSeedDir): Prom
   `);
   const typeGroup = db.prepare("SELECT group_name FROM types WHERE type_id=?");
 
+  // Parse and validate every file before the first write.
+  const seeds = loadSeeds(files);
+
   const tx = db.transaction(() => {
-    for (const file of files) {
-      const arc = readSeedFile(file);
+    // Phase 1: clear everything this seed set owns, then (phase 2) insert. Clearing and inserting
+    // file by file broke when a mission moved between arc files and the destination file sorted
+    // first: the mission's old pockets/objective items were still present (UNIQUE conflict), and
+    // its link stayed owned by the old arc, whose file later deleted it.
+    for (const { arc } of seeds) {
       upsertArc.run(
         arc.arc_id,
         arc.name,
@@ -286,6 +337,16 @@ export async function importMissionsFromSeed(db: Db, dir = defaultSeedDir): Prom
       );
       deleteArcMissions.run(arc.arc_id);
       deleteArcLinks.run(arc.arc_id);
+    }
+    // Also clears a mission (and the links leaving it) whose previous arc has no seed file any more.
+    for (const { arc } of seeds) {
+      for (const mission of arc.missions ?? []) {
+        deleteMission.run(mission.mission_id);
+        deleteLinksFrom.run(mission.mission_id);
+      }
+    }
+
+    for (const { arc } of seeds) {
       for (const link of arcLinkRows(arc)) insertLink.run(arc.arc_id, link.from, link.to, link.label);
       summary.arcs += 1;
 

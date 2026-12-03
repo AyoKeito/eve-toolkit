@@ -287,3 +287,27 @@ test("migration renames 30-day history and calc columns to 28-day columns", () =
 
   db.close();
 });
+
+test("migration adds fetcher_status.last_warning_msg to an existing table and keeps its rows", () => {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE fetcher_status(
+      name TEXT PRIMARY KEY,
+      last_success TEXT,
+      last_error_at TEXT,
+      last_error_msg TEXT
+    );
+    INSERT INTO fetcher_status(name, last_success, last_error_at, last_error_msg)
+    VALUES ('esi-lp', '2026-12-01T11:10:00.000Z', NULL, NULL);
+  `);
+
+  migrate(db);
+  migrate(db);
+
+  assert.ok(columnNames(db, "fetcher_status").has("last_warning_msg"));
+  assert.deepEqual(db.prepare("SELECT name, last_success, last_warning_msg FROM fetcher_status").all(), [
+    { name: "esi-lp", last_success: "2026-12-01T11:10:00.000Z", last_warning_msg: null }
+  ]);
+
+  db.close();
+});

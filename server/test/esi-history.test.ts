@@ -216,3 +216,59 @@ test("fetchHistory summarizes the most recent 28 market-history days", async () 
     db.close();
   }
 });
+
+test("fetchHistory keeps a type's history row on an empty ESI body, fetches the rest, and records the skip", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.pragma("foreign_keys = OFF");
+  const typeIds = Array.from({ length: 20 }, (_, index) => 1001 + index);
+  for (const typeId of typeIds) {
+    db.prepare("INSERT INTO types(type_id, name) VALUES (?, ?)").run(typeId, `Item ${typeId}`);
+    db.prepare("INSERT INTO offer_market_types(offer_id, type_id, role) VALUES (1, ?, 'PRODUCT')").run(typeId);
+  }
+  db.prepare(
+    "INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at) VALUES (1005, 42, 7, 9, 20, 'old')"
+  ).run();
+  const originalFetch = globalThis.fetch;
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = testAppUrl;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("type_id=1005")) return new Response(null, { status: 204 });
+    return okHistory(30);
+  };
+
+  try {
+    assert.equal(await fetchHistory(db), 19);
+    assert.deepEqual(
+      db.prepare("SELECT avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at FROM history WHERE type_id=1005").get(),
+      { avg_daily_volume_28d: 42, median_price_28d: 7, max_price_28d: 9, days: 20, updated_at: "old" }
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) FROM history WHERE type_id<>1005 AND days=2").pluck().get(), 19);
+    const status = db
+      .prepare("SELECT last_success, last_error_at, last_warning_msg FROM fetcher_status WHERE name='esi-history'")
+      .get() as { last_success: string | null; last_error_at: string | null; last_warning_msg: string | null };
+    assert.ok(status.last_success);
+    assert.equal(status.last_error_at, null);
+    assert.match(
+      status.last_warning_msg ?? "",
+      /^1 of 20 market history types got an empty ESI body and kept their previous rows \(ids 1005\)$/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalContactEmail === undefined) {
+      delete process.env.CONTACT_EMAIL;
+    } else {
+      process.env.CONTACT_EMAIL = originalContactEmail;
+    }
+    if (originalAppUrl === undefined) {
+      delete process.env.APP_URL;
+    } else {
+      process.env.APP_URL = originalAppUrl;
+    }
+    db.close();
+  }
+});

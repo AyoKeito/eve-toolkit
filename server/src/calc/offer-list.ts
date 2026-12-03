@@ -177,7 +177,7 @@ function cacheEligible(query: OfferQuery): boolean {
 /**
  * Builds the WHERE clauses and bound params shared between the live path
  * (baseOfferIds, which reads om.required_standing / om.is_fw / c.lp_source_tier)
- * and the cached path (cachedCandidateIds, which reads calc.* equivalents).
+ * and the cached path (cachedCandidates, which reads calc.* equivalents).
  *
  * Per-mode column map:
  *   filter          | live expr                              | cached expr
@@ -187,7 +187,7 @@ function cacheEligible(query: OfferQuery): boolean {
  *   includeSpecial  | c.lp_source_tier!='SPECIAL'           | calc.lp_source_tier!='SPECIAL'
  *
  * Filters that only exist in the cached path (hideSuspicious, maxM3, riskTiers,
- * FTS search) are NOT included here — they remain in cachedCandidateIds.
+ * FTS search) are NOT included here — they remain in cachedCandidates.
  */
 export function buildCoreFilterClauses(
   query: OfferQuery,
@@ -291,7 +291,14 @@ function sellVariantCandidateIds(db: Db): Set<number> {
   return new Set(rows.map((row) => row.offer_id));
 }
 
-function cachedCandidateIds(
+/** A cached-path candidate with the two persisted values it is ordered by (before offer_id). */
+interface CachedCandidate {
+  offer_id: number;
+  sort_value: number | string | null;
+  tie_value: number | null;
+}
+
+function cachedCandidates(
   db: Db,
   query: OfferQuery,
   maxRiskTier: RiskTier,
@@ -299,7 +306,7 @@ function cachedCandidateIds(
   sortDir: SortDir,
   limit: number,
   offset: number
-): number[] {
+): CachedCandidate[] {
   const corpNeedle = query.corpSearch?.trim();
   const { clauses, params } = buildCoreFilterClauses(query, "cached", corpNeedle);
 
@@ -331,16 +338,19 @@ function cachedCandidateIds(
   const orderExpr = sortExpr(sortBy, valuationBasis(query));
   const direction = sortDir === "asc" ? "ASC" : "DESC";
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-  const rows = prepareCached(db, `
-    SELECT calc.offer_id
+  return prepareCached(db, `
+    SELECT calc.offer_id, (${orderExpr}) AS sort_value, calc.isk_per_lp_instant AS tie_value
     FROM calc
     JOIN offers o ON o.offer_id=(CASE WHEN calc.offer_id >= ${SELL_VARIANT_OFFSET} THEN calc.offer_id - ${SELL_VARIANT_OFFSET} ELSE calc.offer_id END)
     JOIN corporations c ON c.corp_id=o.corp_id
     ${where}
     ORDER BY (${orderExpr}) IS NULL ASC, ${orderExpr} ${direction}, calc.isk_per_lp_instant DESC, calc.offer_id ASC
     LIMIT ? OFFSET ?
-  `).all(...params, limit, offset) as { offer_id: number }[];
-  return rows.map((row) => row.offer_id);
+  `).all(...params, limit, offset) as CachedCandidate[];
+}
+
+function sameSortPosition(a: CachedCandidate, b: CachedCandidate): boolean {
+  return a.sort_value === b.sort_value && a.tie_value === b.tie_value;
 }
 
 function rowMatchesQuery(
@@ -432,22 +442,44 @@ function listCachedOfferCalcs(
   let offset = 0;
   const chunkSize = Math.max(250, wanted * 10);
 
-  while ((shouldGroup ? groups.size : rows.length) < wanted) {
-    const ids = cachedCandidateIds(db, query, maxRiskTier, sortBy, sortDir, chunkSize, offset);
-    if (ids.length === 0) break;
-    offset += ids.length;
+  // Duplicate-store rows share every persisted sort column, so all stores of a group tie in the
+  // candidate order. Once `wanted` groups exist, no new group may start, but later candidates can
+  // still be extra stores of a kept group: keep merging them for as long as candidates tie with
+  // the one that filled the page. A later store of any kept group must sort at that same position,
+  // so the first candidate past it ends the scan. Stopping the moment the page filled (the old
+  // loop) left the last group's remaining stores out of store_count/store_options.
+  let pageFilledAt: CachedCandidate | null = null;
+  let done = false;
+  while (!done) {
+    const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, sortDir, chunkSize, offset);
+    if (candidates.length === 0) break;
+    offset += candidates.length;
 
-    for (const offerId of ids) {
+    for (const candidate of candidates) {
+      if (pageFilledAt && !sameSortPosition(candidate, pageFilledAt)) {
+        done = true;
+        break;
+      }
       // `seen` deduplicates offer IDs across chunk boundaries, so a signature group
       // whose constituent offers span two pages is never double-counted.
-      if (seen.has(offerId)) continue;
-      seen.add(offerId);
-      const row = calculateOffer(db, offerId, query, memo);
-      if (row && rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo)) {
-        if (shouldGroup) addGroupedRow(groups, row);
-        else rows.push(row);
+      if (seen.has(candidate.offer_id)) continue;
+      seen.add(candidate.offer_id);
+      const row = calculateOffer(db, candidate.offer_id, query, memo);
+      if (!row || !rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo)) continue;
+      if (!shouldGroup) {
+        rows.push(row);
+        if (rows.length >= wanted) {
+          done = true;
+          break;
+        }
+        continue;
       }
-      if ((shouldGroup ? groups.size : rows.length) >= wanted) break;
+      if (pageFilledAt) {
+        if (groups.has(offerEconomicsSignature(row))) addGroupedRow(groups, row);
+        continue;
+      }
+      addGroupedRow(groups, row);
+      if (groups.size >= wanted) pageFilledAt = candidate;
     }
   }
 

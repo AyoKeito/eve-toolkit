@@ -1,7 +1,7 @@
 import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { isEsiClientError, createEsiClient } from "../lib/esi.js";
-import { runFetcher } from "../lib/fetcher.js";
+import { runFetcher, settleEmptyBodySkips } from "../lib/fetcher.js";
 import { median } from "../lib/stats.js";
 import { referencedTypeIds } from "./esi-prices.js";
 
@@ -37,16 +37,23 @@ export async function fetchHistory(db: Db, limit?: number): Promise<number> {
 
   const nowTs = nowIso();
   let count = 0;
-  return runFetcher(db, "esi-history", async () => {
+  return runFetcher(db, "esi-history", async (run) => {
+    const emptyBodyTypeIds: number[] = [];
     for (const typeId of typeIds) {
-      let history: HistoryDay[];
+      let history: HistoryDay[] | null;
       try {
-        history = await esi.getJson<HistoryDay[]>(
+        history = await esi.getJson<HistoryDay[] | null>(
           `/latest/markets/10000002/history/?datasource=tranquility&type_id=${typeId}`
         );
       } catch (error) {
         if (isEsiClientError(error, 400, 404)) continue;
         throw error;
+      }
+      // A type with no trades comes back as `[]`; a null (204 / empty 200) body carries no answer.
+      // Keep the type's existing history row instead of overwriting it with "no volume".
+      if (history === null) {
+        emptyBodyTypeIds.push(typeId);
+        continue;
       }
       // ESI market history omits zero-volume days, so the 28 most recent *records* can span many
       // months for a thin item. Window by the last 28 CALENDAR days (ending at the newest record)
@@ -66,6 +73,7 @@ export async function fetchHistory(db: Db, limit?: number): Promise<number> {
       upsert.run(typeId, avgVolume, medianPrice, maxPrice, windowed.length, nowTs);
       count += 1;
     }
+    settleEmptyBodySkips(run, "market history types", typeIds.length, emptyBodyTypeIds);
     return count;
   });
 }

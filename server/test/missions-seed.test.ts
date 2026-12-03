@@ -146,3 +146,189 @@ test("mission seed importer upserts nested mission reference data", async () => 
 
   db.close();
 });
+
+// Mission entries shaped like data/missions/seed/*.json (explicit links, one pocket, a RETRIEVE
+// objective item), small enough to move between arcs in a test.
+function arcMission(missionId: number, arcPosition: number, next: number | null) {
+  return {
+    mission_id: missionId,
+    arc_position: arcPosition,
+    prev_mission_id: null,
+    next_mission_id: next,
+    name: `Mission ${missionId}`,
+    level: 3,
+    mission_type: "ENCOUNTER",
+    faction: "Guristas Pirates",
+    is_epic_arc: true,
+    source_url: missionSource(missionId),
+    links: next === null ? [] : [{ to: next, label: null }],
+    objective_items: [{ type_id: 32372, type_name: "Minedrill - E518 Crew", quantity: 1, volume_m3: 3, role: "RETRIEVE" }],
+    pockets: [
+      {
+        pocket_index: 0,
+        name: "Pocket 1",
+        notes: null,
+        groups: [
+          {
+            group_index: 0,
+            label: "Group 1 - 180 km",
+            distance_text: "180 km",
+            trigger_text: null,
+            optional: false,
+            npcs: [{ quantity: 3, type_id: null, type_name: "Minedrill Expedition Frigate", ship_class: "Frigate" }]
+          }
+        ]
+      }
+    ]
+  };
+}
+
+function arcSeed(arcId: number, missions: unknown[]) {
+  return { arc_id: arcId, name: `Arc ${arcId}`, faction: "GURISTAS", level: 3, missions };
+}
+
+function writeSeedDir(files: Record<string, unknown>): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-missions-seed-"));
+  for (const [fileName, body] of Object.entries(files)) {
+    fs.writeFileSync(path.join(dir, fileName), JSON.stringify(body, null, 2));
+  }
+  return dir;
+}
+
+function missionState(db: Database.Database) {
+  return {
+    missions: db.prepare("SELECT mission_id, arc_id FROM missions ORDER BY mission_id").all(),
+    links: db.prepare("SELECT arc_id, from_mission_id, to_mission_id FROM mission_links ORDER BY from_mission_id").all(),
+    pockets: (db.prepare("SELECT COUNT(*) AS n FROM mission_pockets").get() as { n: number }).n,
+    objectiveItems: (db.prepare("SELECT COUNT(*) AS n FROM mission_objective_items").get() as { n: number }).n
+  };
+}
+
+test("mission seed re-import handles a mission moved to an arc file that sorts first, keeping its links", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // Before: arc 10 (z-arc10.json) owns missions 1 -> 2; arc 20 (a-arc20.json) owns mission 5.
+  await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null)])
+    })
+  );
+  // After: missions 1 -> 2 moved to arc 20, whose file is imported first.
+  const summary = await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "z-arc10.json": arcSeed(10, []),
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null), arcMission(1, 2, 2), arcMission(2, 3, null)])
+    })
+  );
+
+  assert.equal(summary.missions, 3);
+  assert.deepEqual(missionState(db), {
+    missions: [
+      { mission_id: 1, arc_id: 20 },
+      { mission_id: 2, arc_id: 20 },
+      { mission_id: 5, arc_id: 20 }
+    ],
+    links: [{ arc_id: 20, from_mission_id: 1, to_mission_id: 2 }],
+    pockets: 3,
+    objectiveItems: 3
+  });
+
+  db.close();
+});
+
+test("mission seed re-import clears a moved mission whose old arc file was removed", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null)])
+    })
+  );
+  // The arc 10 file is gone; its missions now live in arc 20.
+  await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null), arcMission(1, 2, 2), arcMission(2, 3, null)])
+    })
+  );
+
+  const state = missionState(db);
+  assert.deepEqual(state.missions, [
+    { mission_id: 1, arc_id: 20 },
+    { mission_id: 2, arc_id: 20 },
+    { mission_id: 5, arc_id: 20 }
+  ]);
+  assert.deepEqual(state.links, [{ arc_id: 20, from_mission_id: 1, to_mission_id: 2 }]);
+  assert.equal(state.pockets, 3);
+
+  db.close();
+});
+
+test("mission seed import fails, naming both files, when two seed files claim one mission_id", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null)])
+    })
+  );
+  const before = missionState(db);
+
+  await assert.rejects(
+    importMissionsFromSeed(
+      db,
+      writeSeedDir({
+        "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+        "a-arc20.json": arcSeed(20, [arcMission(5, 1, null), arcMission(1, 2, null)])
+      })
+    ),
+    /mission_id 1 appears in both a-arc20\.json and z-arc10\.json/
+  );
+  // Nothing from the rejected import was written.
+  assert.deepEqual(missionState(db), before);
+
+  await assert.rejects(
+    importMissionsFromSeed(db, writeSeedDir({ "a-arc20.json": arcSeed(20, [arcMission(5, 1, null), arcMission(5, 2, null)]) })),
+    /mission_id 5 appears twice in a-arc20\.json/
+  );
+  assert.deepEqual(missionState(db), before);
+
+  db.close();
+});
+
+test("mission seed import fails, naming both files, when two seed files claim one arc_id", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  await importMissionsFromSeed(
+    db,
+    writeSeedDir({
+      "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+      "a-arc20.json": arcSeed(20, [arcMission(5, 1, null)])
+    })
+  );
+  const arcs = () => db.prepare("SELECT arc_id, name FROM mission_arcs ORDER BY arc_id").all();
+  const before = { ...missionState(db), arcs: arcs() };
+
+  // Distinct mission ids, so only the arc_id clash can trip the check.
+  await assert.rejects(
+    importMissionsFromSeed(
+      db,
+      writeSeedDir({
+        "z-arc10.json": arcSeed(10, [arcMission(1, 1, 2), arcMission(2, 2, null)]),
+        "a-arc20.json": arcSeed(20, [arcMission(5, 1, null)]),
+        "m-arc10-copy.json": { ...arcSeed(10, [arcMission(7, 1, null)]), name: "Arc 10 copy" }
+      })
+    ),
+    /arc_id 10 appears in both m-arc10-copy\.json and z-arc10\.json/
+  );
+  assert.deepEqual({ ...missionState(db), arcs: arcs() }, before);
+
+  db.close();
+});

@@ -765,6 +765,18 @@ test("diagnostics exports escapeHtml that escapes HTML special characters", () =
   assert.match(sharedUtilsJs, /replaceAll\(">",\s*"&gt;"\)/);
 });
 
+test("agents app escapes quotes in values it interpolates into title attributes", () => {
+  const agentsAppJs = fs.readFileSync(path.resolve("web/agents/app.js"), "utf8");
+  // A DOM textContent -> innerHTML round-trip leaves " and ' unescaped, which breaks out of
+  // title="..."; the agents app uses the shared escapeHtml instead.
+  assert.match(agentsAppJs, /import \{[^}]*\bescapeHtml\b[^}]*\} from "\/shared\/utils\.js"/);
+  assert.doesNotMatch(agentsAppJs, /function escapeText/);
+  assert.doesNotMatch(agentsAppJs, /\.textContent = value/);
+  assert.match(agentsAppJs, /title="\$\{escapeHtml\(agent\.station_name \?\? ""\)\}"/);
+  assert.match(sharedUtilsJs, /replaceAll\('"',\s*"&quot;"\)/);
+  assert.match(sharedUtilsJs, /replaceAll\("'",\s*"&#39;"\)/);
+});
+
 test("detail-drawer.js imports and uses escapeHtml for SDE item names and store names in innerHTML", () => {
   assert.match(detailDrawerJs, /import \{[^}]*escapeHtml[^}]*\} from "\.\/diagnostics\.js"/);
   assert.match(detailDrawerJs, /escapeHtml\(item\.name\)/);

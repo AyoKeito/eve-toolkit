@@ -2,7 +2,7 @@ import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { getBlueprintRecipe } from "../calc/manufacture.js";
 import { isEsiClientError, createEsiClient } from "../lib/esi.js";
-import { runFetcher } from "../lib/fetcher.js";
+import { runFetcher, settleEmptyBodySkips } from "../lib/fetcher.js";
 
 interface EsiRequiredItem {
   type_id?: number;
@@ -82,16 +82,25 @@ export async function fetchLpOffers(db: Db): Promise<number> {
     }
   });
 
-  return runFetcher(db, "esi-lp", async () => {
+  return runFetcher(db, "esi-lp", async (run) => {
+    const emptyBodyCorpIds: number[] = [];
     for (const corp of corps) {
+      let offers: EsiLpOffer[] | null;
       try {
-        const offers = await esi.getJson<EsiLpOffer[]>(`/latest/loyalty/stores/${corp.corp_id}/offers/?datasource=tranquility`);
-        persist(corp.corp_id, offers);
+        offers = await esi.getJson<EsiLpOffer[] | null>(`/latest/loyalty/stores/${corp.corp_id}/offers/?datasource=tranquility`);
       } catch (error) {
         if (isEsiClientError(error, 400, 404)) continue;
         throw error;
       }
+      // A 204 / empty-bodied 200 is not "this store has no offers": keep the corp's existing
+      // offers, carry on with the other corps, and report the skip in the run outcome.
+      if (offers === null) {
+        emptyBodyCorpIds.push(corp.corp_id);
+        continue;
+      }
+      persist(corp.corp_id, offers);
     }
+    settleEmptyBodySkips(run, "LP stores", corps.length, emptyBodyCorpIds);
     return count;
   });
 }

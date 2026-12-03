@@ -9,7 +9,10 @@ import { prepareCached } from "./prepare-cache.js";
 // Bumped 5 -> 6 when recipes moved from the legacy bp_manufacture table to the SDE
 // blueprint tables: v5 bodies lack the manufacture rows of 38 LP blueprints and carry
 // stale recipes (Needlejack filaments, Mekubal, Mamba).
-const responsePayloadVersion = 6;
+// Bumped 6 -> 7: v6 bodies show store_count 1 on a page's last grouped row when 2 to 41
+// stores share it, cap (sell) rows under an ISK budget against build costs they never pay,
+// and apostrophe-prefix every negative number in the CSV export.
+const responsePayloadVersion = 7;
 
 export interface ComputeDirtyMarker {
   seq: number;

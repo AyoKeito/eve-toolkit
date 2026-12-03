@@ -820,6 +820,92 @@ test("global offer list groups identical store economics by default", () => {
   db.close();
 });
 
+/**
+ * Cached-path fixture: one HIGHSEC corp per offer, offer_id = corp_id * 1e6 + 4167 like ESI
+ * offers, one product per offer, and persisted calc rows that drive the candidate order.
+ */
+function seedCachedOffers(
+  db: Database.Database,
+  offers: Array<{ corpId: number; corpName: string; typeId: number; typeName: string; instant: number }>
+): void {
+  const insertType = db.prepare("INSERT OR IGNORE INTO types(type_id, name) VALUES (?, ?)");
+  const insertPrice = db.prepare(`
+    INSERT OR IGNORE INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
+    VALUES (?, 10000000, 9000000, 10, 10, 1)
+  `);
+  for (const offer of offers) {
+    const offerId = offer.corpId * 1_000_000 + 4167;
+    db.prepare("INSERT INTO corporations(corp_id, name, risk_tier) VALUES (?, ?, 'HIGHSEC')").run(offer.corpId, offer.corpName);
+    insertType.run(offer.typeId, offer.typeName);
+    insertPrice.run(offer.typeId);
+    db.prepare(
+      "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 4167, ?, 1000, 1000000, 'now', '{}')"
+    ).run(offerId, offer.corpId);
+    db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)").run(offerId, offer.typeId);
+    db.prepare(`
+      INSERT INTO calc(
+        offer_id, corp_id, isk_per_lp_instant, isk_per_lp_patient, product_value_instant,
+        product_value_patient, input_cost, build_cost, net_profit_instant, net_profit_patient,
+        capital_required, roi_instant, roi_patient, days_of_supply, cargo_m3, computed_at
+      )
+      VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, NULL, 0, 'cached')
+    `).run(offerId, offer.corpId, offer.instant);
+  }
+}
+
+const cachedListQuery = { maxRiskTier: "HIGHSEC", hideVanity: false, includeFW: true } as const;
+
+test("cached offer list merges every store of the group that fills the page", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCachedOffers(db, [
+    { corpId: 1000035, corpName: "Alpha Logistics", typeId: 100, typeName: "Duplicate Charge", instant: 9000 },
+    { corpId: 1000036, corpName: "Beta Logistics", typeId: 100, typeName: "Duplicate Charge", instant: 9000 },
+    { corpId: 1000037, corpName: "Gamma Logistics", typeId: 100, typeName: "Duplicate Charge", instant: 9000 },
+    { corpId: 1000038, corpName: "Delta Logistics", typeId: 200, typeName: "Unique Module", instant: 9500 },
+    { corpId: 1000039, corpName: "Epsilon Logistics", typeId: 300, typeName: "Cheap Module", instant: 100 }
+  ]);
+
+  // n=2: "Unique Module" is group 1; the first "Duplicate Charge" store fills the page.
+  const rows = listOfferCalcs(db, { ...cachedListQuery, n: 2 });
+  assert.deepEqual(
+    rows.map((row) => row.offer_name),
+    ["Unique Module", "Duplicate Charge"]
+  );
+  assert.equal(rows[1].store_count, 3);
+  assert.deepEqual(
+    rows[1].store_options?.map((store) => store.corp_name),
+    ["Alpha Logistics", "Beta Logistics", "Gamma Logistics"]
+  );
+
+  db.close();
+});
+
+test("cached offer list keeps merging a page's last group past a tied row with different economics", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // All three tie on every persisted sort column, so they come back in offer_id order:
+  // Alpha (Duplicate Charge), Beta (Other Charge), Gamma (Duplicate Charge).
+  seedCachedOffers(db, [
+    { corpId: 1000035, corpName: "Alpha Logistics", typeId: 100, typeName: "Duplicate Charge", instant: 9000 },
+    { corpId: 1000036, corpName: "Beta Logistics", typeId: 400, typeName: "Other Charge", instant: 9000 },
+    { corpId: 1000037, corpName: "Gamma Logistics", typeId: 100, typeName: "Duplicate Charge", instant: 9000 },
+    { corpId: 1000038, corpName: "Delta Logistics", typeId: 500, typeName: "Lower Module", instant: 8000 }
+  ]);
+
+  const rows = listOfferCalcs(db, { ...cachedListQuery, n: 1 });
+  assert.deepEqual(
+    rows.map((row) => row.offer_name),
+    ["Duplicate Charge"]
+  );
+  assert.deepEqual(
+    rows[0].store_options?.map((store) => store.corp_name),
+    ["Alpha Logistics", "Gamma Logistics"]
+  );
+
+  db.close();
+});
+
 test("default global offer list excludes special LP stores unless opted in", () => {
   const db = new Database(":memory:");
   migrate(db);
