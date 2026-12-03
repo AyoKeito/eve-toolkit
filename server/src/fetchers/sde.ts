@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { Db } from "../db.js";
 import {
   hasEarnableLpSource,
@@ -5,10 +6,12 @@ import {
   hasLevel5BasicAgent
 } from "../reference/level5-agent-corps.js";
 import { nowIso, recordSourceImport as recordSourceImportDb, syncAgentDerivedCorpFlags } from "../db.js";
-import { bumpSnapshotDataVersion } from "../lib/compute-generation.js";
+import { bumpSnapshotDataVersion, markComputeDirty } from "../lib/compute-generation.js";
+import { readSdeImportRecord, sdeImporterVersion, type SdeImportRecord } from "../lib/sde-import-record.js";
 import { leastRiskTier, riskTierFromSecurity, type RiskTier } from "../calc/risk.js";
 import { arrayValue, integerValue, localizedName, numberValue, objectValue, rowName, stringValue } from "../lib/sde-row.js";
 import {
+  cachedArchivePath,
   latestRemoteBuildNumber,
   openSdeArchive,
   pruneCachedArchives,
@@ -83,26 +86,110 @@ function accessRiskTier(
   return stationTiers.length > 0 ? leastRiskTier(stationTiers) : fallback;
 }
 
-function manufacturingActivity(row: Record<string, unknown>): Record<string, unknown> {
-  const activities = row.activities;
-  if (activities && typeof activities === "object") {
-    const manufacturing = (activities as Record<string, unknown>).manufacturing;
-    if (manufacturing && typeof manufacturing === "object") return manufacturing as Record<string, unknown>;
-  }
-  return {};
+// -- Blueprint recipes --
+//
+// A real blueprints.jsonl row (build 3772124):
+//   {"_key": 681, "activities": {"copying": {"time": 480}, "manufacturing": {"materials":
+//    [{"quantity": 86, "typeID": 38}], "products": [{"quantity": 1, "typeID": 165}], "time": 600},
+//    ...}, "maxProductionLimit": 300}
+// Parsing is strict: a row or entry that does not have this shape throws instead of being
+// skipped, because a skipped blueprint loses its manufacture row and a skipped material
+// understates the build cost.
+
+interface TypedQuantity {
+  typeId: number;
+  quantity: number;
 }
 
-function typedQuantityRows(value: unknown): Array<{ typeId: number; quantity: number }> {
-  if (!Array.isArray(value)) return [];
-  const rows: Array<{ typeId: number; quantity: number }> = [];
-  for (const item of value) {
-    if (!item || typeof item !== "object") continue;
-    const row = item as Record<string, unknown>;
-    const typeId = integerValue(row, ["typeID", "type_id", "productTypeID", "materialTypeID"]);
-    const quantity = integerValue(row, ["quantity"]);
-    if (typeId !== null && quantity !== null) rows.push({ typeId, quantity });
+interface BlueprintRecipeRow {
+  blueprintTypeId: number;
+  products: TypedQuantity[];
+  materials: TypedQuantity[];
+}
+
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function blueprintRowError(row: Record<string, unknown>, problem: string): Error {
+  return new Error(`blueprints.jsonl: ${problem} in row ${JSON.stringify(row).slice(0, 300)}`);
+}
+
+/** The manufacturing activity, or null for blueprints without one (reaction formulas etc.). */
+function manufacturingActivity(row: Record<string, unknown>): Record<string, unknown> | null {
+  const activities = row.activities;
+  if (!isPlainObject(activities)) throw blueprintRowError(row, "no activities object");
+  const manufacturing = activities.manufacturing;
+  if (manufacturing === undefined) return null;
+  if (!isPlainObject(manufacturing)) throw blueprintRowError(row, "activities.manufacturing is not an object");
+  return manufacturing;
+}
+
+function typedQuantityRows(
+  row: Record<string, unknown>,
+  blueprintTypeId: number,
+  manufacturing: Record<string, unknown>,
+  key: "products" | "materials"
+): TypedQuantity[] {
+  const value = manufacturing[key];
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw blueprintRowError(row, `manufacturing.${key} is not an array`);
+  const seenTypeIds = new Set<number>();
+  return value.map((item: unknown) => {
+    const typeId = isPlainObject(item) ? item.typeID : undefined;
+    const quantity = isPlainObject(item) ? item.quantity : undefined;
+    if (!isPositiveInteger(typeId) || !isPositiveInteger(quantity)) {
+      throw blueprintRowError(row, `manufacturing.${key} entry without a positive integer typeID and quantity`);
+    }
+    // blueprint_products and blueprint_materials are keyed by (blueprint, type): a repeated
+    // typeID would hit the primary key inside the write transaction with a message that
+    // does not say which blueprint caused it.
+    if (seenTypeIds.has(typeId)) {
+      throw blueprintRowError(row, `blueprint ${blueprintTypeId} lists typeID ${typeId} more than once in manufacturing.${key}`);
+    }
+    seenTypeIds.add(typeId);
+    return { typeId, quantity };
+  });
+}
+
+/**
+ * Parses every blueprints.jsonl row before anything is written. Skipped, because there is
+ * nothing to build: blueprints without a manufacturing activity (reaction formulas and the
+ * like), without a product, or without materials. CCP lists 17 NPC or retired hulls and
+ * modules the last way (Devourer, Apotheosis, Scan Probe Launcher II, ...); as recipes they
+ * would value the product at zero build cost. Throws when a non-empty file yields no recipe
+ * at all, so a format change aborts the import instead of emptying blueprint_products and
+ * blueprint_materials. Also throws, naming the blueprint, on a duplicate `_key` or a typeID
+ * repeated within one products or materials list; build 3772124 has neither.
+ */
+function parseBlueprintRecipes(blueprintRows: Array<Record<string, unknown>>): BlueprintRecipeRow[] {
+  const recipes: BlueprintRecipeRow[] = [];
+  const seenBlueprintIds = new Set<number>();
+  for (const row of blueprintRows) {
+    const blueprintTypeId = row._key;
+    if (!isPositiveInteger(blueprintTypeId)) throw blueprintRowError(row, "no positive integer _key");
+    if (seenBlueprintIds.has(blueprintTypeId)) {
+      throw blueprintRowError(row, `blueprint ${blueprintTypeId} appears more than once (duplicate _key)`);
+    }
+    seenBlueprintIds.add(blueprintTypeId);
+    const manufacturing = manufacturingActivity(row);
+    if (manufacturing === null) continue;
+    const products = typedQuantityRows(row, blueprintTypeId, manufacturing, "products");
+    const materials = typedQuantityRows(row, blueprintTypeId, manufacturing, "materials");
+    if (products.length === 0 || materials.length === 0) continue;
+    recipes.push({ blueprintTypeId, products, materials });
   }
-  return rows;
+  if (blueprintRows.length > 0 && recipes.length === 0) {
+    throw new Error(
+      `blueprints.jsonl has ${blueprintRows.length} rows but none parsed into a manufacturing recipe; ` +
+        "refusing to replace blueprint_products and blueprint_materials"
+    );
+  }
+  return recipes;
 }
 
 // -- Buffered row sets read before any DB writes --
@@ -545,37 +632,30 @@ function writeCorporations(
   return count;
 }
 
-function writeBlueprints(
-  appDb: Db,
-  blueprintRows: Array<Record<string, unknown>>
-): number {
-  // Guard: empty parse must not wipe existing blueprint data.
-  if (blueprintRows.length === 0) return 0;
-  const insertProduct = appDb.prepare(`
-    INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity)
-    VALUES (?, ?, ?)
-    ON CONFLICT(blueprint_type_id, product_type_id) DO UPDATE SET quantity=excluded.quantity
-  `);
-  const insertMaterial = appDb.prepare(`
-    INSERT INTO blueprint_materials(blueprint_type_id, material_type_id, quantity)
-    VALUES (?, ?, ?)
-    ON CONFLICT(blueprint_type_id, material_type_id) DO UPDATE SET quantity=excluded.quantity
-  `);
+function writeBlueprints(appDb: Db, recipes: BlueprintRecipeRow[]): number {
+  // Only an empty blueprints.jsonl gets here with no recipes (parseBlueprintRecipes throws
+  // for a non-empty file that yields none): keep the existing tables instead of wiping them.
+  if (recipes.length === 0) return 0;
+  // Plain INSERTs: parseBlueprintRecipes already refused duplicate blueprint ids and repeated
+  // types, so a primary-key conflict here would be a bug and must abort the import too.
+  const insertProduct = appDb.prepare(
+    "INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity) VALUES (?, ?, ?)"
+  );
+  const insertMaterial = appDb.prepare(
+    "INSERT INTO blueprint_materials(blueprint_type_id, material_type_id, quantity) VALUES (?, ?, ?)"
+  );
   appDb.prepare("DELETE FROM blueprint_products").run();
   appDb.prepare("DELETE FROM blueprint_materials").run();
-  let count = 0;
-  for (const row of blueprintRows) {
-    const blueprintTypeId = integerValue(row, ["blueprintTypeID", "blueprint_type_id", "typeID", "type_id"]);
-    if (blueprintTypeId === null) continue;
-    const manufacturing = manufacturingActivity(row);
-    const products = typedQuantityRows(objectValue(manufacturing, ["products"]));
-    const materials = typedQuantityRows(objectValue(manufacturing, ["materials"]));
-    if (products.length === 0 && materials.length === 0) continue;
-    for (const product of products) insertProduct.run(blueprintTypeId, product.typeId, product.quantity);
-    for (const material of materials) insertMaterial.run(blueprintTypeId, material.typeId, material.quantity);
-    count += 1;
+  for (const recipe of recipes) {
+    for (const product of recipe.products) insertProduct.run(recipe.blueprintTypeId, product.typeId, product.quantity);
+    for (const material of recipe.materials) insertMaterial.run(recipe.blueprintTypeId, material.typeId, material.quantity);
   }
-  return count;
+  // bp_manufacture is the frozen pre-JSONL (Fuzzwork-era) recipe table that the calculator
+  // used to fall back to. Nothing reads it any more. Dropping it in the transaction that
+  // fills its replacement means a failed import rolls back with the table still present, so
+  // a rollback to the previous app version keeps its fallback.
+  appDb.exec("DROP TABLE IF EXISTS bp_manufacture");
+  return recipes.length;
 }
 
 function recordSourceImport(appDb: Db, reader: SdeArchiveReader, counts: Omit<SdeImportSummary, "source">): void {
@@ -584,20 +664,47 @@ function recordSourceImport(appDb: Db, reader: SdeArchiveReader, counts: Omit<Sd
     "ccp-jsonl-sde",
     reader.archiveUrl,
     nowIso(),
-    JSON.stringify({ ...reader.metadata.raw, counts }),
+    JSON.stringify({ ...reader.metadata.raw, importerVersion: sdeImporterVersion, counts }),
     reader.metadata.buildNumber,
     reader.metadata.releaseDate,
     { updateBuildInfo: true }
   );
 }
 
-export async function importSde(appDb: Db, options: OpenSdeArchiveOptions = {}): Promise<SdeImportSummary> {
+export interface ImportSdeOptions extends OpenSdeArchiveOptions {
+  /**
+   * Refuse, before anything is written, an archive whose build number is lower than this or
+   * missing. The re-import paths set it to the build recorded in source_imports.
+   */
+  minimumBuild?: number;
+}
+
+function assertBuildNotOlder(reader: SdeArchiveReader, minimumBuild: number): void {
+  const build = reader.metadata.buildNumber;
+  if (build === null) {
+    throw new Error(
+      `SDE archive ${reader.archivePath} has no build number; refusing to replace the imported build ${minimumBuild} with it`
+    );
+  }
+  if (build < minimumBuild) {
+    throw new Error(
+      `SDE archive ${reader.archivePath} is build ${build}, older than the imported build ${minimumBuild}; ` +
+        "refusing to move to an older SDE"
+    );
+  }
+}
+
+export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Promise<SdeImportSummary> {
   const reader = await openSdeArchive(options);
+  if (options.minimumBuild !== undefined) assertBuildNotOlder(reader, options.minimumBuild);
 
   // Read all JSONL files before touching the database.
   // This ensures that a streaming failure (e.g. corrupt archive member) leaves
   // the database untouched, and that all writes commit or roll back atomically.
   const rowSets = await readAllRows(reader);
+  // Same for blueprint parsing: a blueprints.jsonl format change throws here, before the
+  // transaction that deletes and rewrites the blueprint tables.
+  const blueprintRecipes = parseBlueprintRecipes(rowSets.blueprintRows);
 
   // All DB writes in one synchronous transaction — no partial SDE state possible.
   const tx = appDb.transaction(() => {
@@ -629,7 +736,7 @@ export async function importSde(appDb: Db, options: OpenSdeArchiveOptions = {}):
     const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
     const stations = writeStations(appDb, rowSets.stationRows, systems, corpNames, operationNames);
     const corporations = writeCorporations(appDb, rowSets.corporationRows, systems, stations);
-    const blueprints = writeBlueprints(appDb, rowSets.blueprintRows);
+    const blueprints = writeBlueprints(appDb, blueprintRecipes);
     const agentTypes = writeIdNameRows(
       appDb,
       {
@@ -672,10 +779,65 @@ export async function importSde(appDb: Db, options: OpenSdeArchiveOptions = {}):
 }
 
 export function readImportedSdeBuild(appDb: Db): number | null {
-  const row = appDb.prepare("SELECT build_number FROM source_imports WHERE source='ccp-jsonl-sde'").get() as
-    | { build_number: number | null }
-    | undefined;
-  return row?.build_number ?? null;
+  return readSdeImportRecord(appDb)?.buildNumber ?? null;
+}
+
+export interface SdeImporterUpgrade {
+  /** null when the previous import predates the importer-version marker. */
+  previousImporterVersion: number | null;
+  importerVersion: number;
+  summary: SdeImportSummary;
+}
+
+/**
+ * Re-imports the SDE build recorded in source_imports after an importer change. The archive
+ * is chosen by build number, eve-online-static-data-<build>-jsonl.zip in the cache dir, never
+ * by mtime. When the cache does not hold it, warns and downloads the latest archive instead.
+ * Either way an archive older than the recorded build is refused before anything is written.
+ */
+async function reimportRecordedBuild(
+  appDb: Db,
+  record: SdeImportRecord,
+  options: OpenSdeArchiveOptions
+): Promise<SdeImportSummary> {
+  const recordedBuild = record.buildNumber;
+  const minimumBuild = recordedBuild ?? undefined;
+  const archivePath = recordedBuild === null ? null : cachedArchivePath(options, recordedBuild);
+  if (archivePath !== null && fs.existsSync(archivePath)) {
+    return importSde(appDb, { ...options, archivePath, minimumBuild });
+  }
+  console.warn(
+    JSON.stringify({
+      component: "sde-import",
+      event: "recorded_archive_missing",
+      build: recordedBuild,
+      expected_path: archivePath,
+      message:
+        `no cached archive for the recorded SDE build ${recordedBuild ?? "(none recorded)"}` +
+        `${archivePath === null ? "" : ` at ${archivePath}`}; downloading the latest archive to re-import instead`
+    })
+  );
+  return importSde(appDb, { ...options, forceDownload: true, minimumBuild });
+}
+
+/**
+ * Startup hook, run by index.ts before the scheduler and the HTTP server start. When the
+ * recorded SDE import was written by an older importer (see sdeImporterVersion), re-import
+ * once (reimportRecordedBuild: the cached archive of the recorded build, else a download of
+ * the latest) and mark the compute generation dirty so the debounced recompute rebuilds calc
+ * from the corrected tables. Recipes come only from the SDE blueprint tables, so running this
+ * before anything serves or recomputes is what keeps manufacture rows from disappearing after
+ * a deploy. A database with no SDE import is left to the startup warmup. Errors propagate.
+ */
+export async function reimportSdeIfImporterChanged(
+  appDb: Db,
+  options: OpenSdeArchiveOptions = {}
+): Promise<SdeImporterUpgrade | null> {
+  const record = readSdeImportRecord(appDb);
+  if (record === null || record.importerVersion === sdeImporterVersion) return null;
+  const summary = await reimportRecordedBuild(appDb, record, options);
+  markComputeDirty(appDb, "sde-importer-upgrade");
+  return { previousImporterVersion: record.importerVersion, importerVersion: sdeImporterVersion, summary };
 }
 
 export interface SdeRefreshResult {
@@ -689,14 +851,20 @@ export interface SdeRefreshResult {
 
 // Daily refresh: import the SDE only when CCP has published a newer build. A cheap HEAD on
 // the `latest` URL reveals the remote build number (via its redirect) without pulling the
-// ~100MB archive; when it matches the build we last imported we skip entirely. On a new build
-// — or when the remote build can't be determined and we can't safely skip — we force a fresh
-// download + import (idempotent upserts) and prune superseded archives from the cache.
+// ~100MB archive; when it matches the build we last imported we skip entirely, unless that
+// import was written by an older importer, in which case that build is re-imported
+// (reimportRecordedBuild). On a new build, or when the remote build can't be determined and
+// we can't safely skip, we force a fresh download + import and prune superseded archives.
 export async function refreshSde(appDb: Db, options: OpenSdeArchiveOptions = {}): Promise<SdeRefreshResult> {
-  const previousBuild = readImportedSdeBuild(appDb);
+  const record = readSdeImportRecord(appDb);
+  const previousBuild = record?.buildNumber ?? null;
   const latestBuild = await latestRemoteBuildNumber(options);
-  if (latestBuild !== null && previousBuild !== null && latestBuild === previousBuild) {
-    return { imported: false, build: previousBuild, previousBuild, latestBuild, pruned: [] };
+  if (record !== null && latestBuild !== null && record.buildNumber === latestBuild) {
+    if (record.importerVersion === sdeImporterVersion) {
+      return { imported: false, build: previousBuild, previousBuild, latestBuild, pruned: [] };
+    }
+    const summary = await reimportRecordedBuild(appDb, record, options);
+    return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, pruned: [], summary };
   }
   const summary = await importSde(appDb, { ...options, forceDownload: true });
   const pruned = pruneCachedArchives(options);

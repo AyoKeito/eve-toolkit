@@ -23,7 +23,8 @@ export interface OpenSdeArchiveOptions {
   cacheDir?: string;
   fetchImpl?: typeof fetch;
   // Skip the "reuse the newest cached archive" short-circuit and download the latest
-  // published archive. Used by the daily refresh; ignored when archivePath is set.
+  // published archive. Used by the daily refresh and by a re-import whose recorded build is
+  // not in the cache; ignored when archivePath is set.
   forceDownload?: boolean;
 }
 
@@ -63,6 +64,11 @@ function localArchiveUrl(archivePath: string): string {
 
 function sdeCacheDir(options: OpenSdeArchiveOptions): string {
   return path.resolve(options.cacheDir ?? path.join(dataDir, "sde"));
+}
+
+/** Where the cache keeps the archive of one CCP build: the name downloadArchive gives it. */
+export function cachedArchivePath(options: OpenSdeArchiveOptions, build: number): string {
+  return path.join(sdeCacheDir(options), `eve-online-static-data-${build}-jsonl.zip`);
 }
 
 function cachedArchives(cacheDir: string): string[] {
@@ -257,7 +263,7 @@ async function downloadArchive(url: string, cacheDir: string, fetchImpl: typeof 
     if (metadata.buildNumber === null) {
       throw new Error(`Downloaded SDE archive from ${url} is missing _sde.jsonl or has no buildNumber`);
     }
-    const finalPath = path.join(cacheDir, `eve-online-static-data-${metadata.buildNumber}-jsonl.zip`);
+    const finalPath = cachedArchivePath({ cacheDir }, metadata.buildNumber);
     if (!fs.existsSync(finalPath)) {
       fs.renameSync(tempPath, finalPath);
     } else {

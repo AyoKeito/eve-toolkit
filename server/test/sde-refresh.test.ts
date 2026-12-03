@@ -7,6 +7,7 @@ import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { readImportedSdeBuild, refreshSde } from "../src/fetchers/sde.js";
 import { latestRemoteBuildNumber, pruneCachedArchives } from "../src/fetchers/sde-archive.js";
+import { readSdeImportRecord, sdeImporterVersion } from "../src/lib/sde-import-record.js";
 
 // --- Minimal store-method ZIP writer (same shape as sde-archive.test.ts) ---
 
@@ -127,6 +128,47 @@ test("refreshSde imports on first run, skips an unchanged build, and re-imports 
   assert.equal(third.previousBuild, 111);
   assert.equal(readImportedSdeBuild(db), 222);
   assert.equal((db.prepare("SELECT type_id FROM types WHERE type_id=6002").get() as { type_id: number } | undefined)?.type_id, 6002);
+});
+
+test("refreshSde re-imports the recorded build's cached archive when the build is unchanged but the importer is newer", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-refresh-importer-"));
+  const cacheDir = path.join(tempDir, "cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  // The cached archive under the name downloadArchive gives it.
+  fs.renameSync(buildArchive(tempDir, 333, 6003), path.join(cacheDir, "eve-online-static-data-333-jsonl.zip"));
+  // Another build with a newer mtime: the re-import must pick the recorded build by number.
+  const newerFile = path.join(cacheDir, "eve-online-static-data-334-jsonl.zip");
+  fs.renameSync(buildArchive(tempDir, 334, 6004), newerFile);
+  const later = new Date(Date.now() + 60_000);
+  fs.utimesSync(newerFile, later, later);
+  const db = new Database(":memory:");
+  migrate(db);
+  // An import of build 333 recorded by the v1 importer: same metadata, no importerVersion.
+  db.prepare(`
+    INSERT INTO source_imports(source, build_number, release_date, archive_url, imported_at, metadata_json)
+    VALUES ('ccp-jsonl-sde', 333, '2026-07-07T11:24:17Z', 'https://x/eve-online-static-data-333-jsonl.zip', '2026-07-07T11:35:00Z', ?)
+  `).run(JSON.stringify({ buildNumber: 333, releaseDate: "2026-07-07T11:24:17Z", counts: { blueprints: 0 } }));
+
+  const methods: string[] = [];
+  const headOnly = (async (_url: string, init?: RequestInit) => {
+    methods.push(init?.method ?? "GET");
+    if (init?.method !== "HEAD") throw new Error("test: the re-import must not download");
+    return { url: "https://x/eve-online-static-data-333-jsonl.zip", ok: true };
+  }) as unknown as typeof fetch;
+
+  const result = await refreshSde(db, { fetchImpl: headOnly, cacheDir });
+  assert.equal(result.imported, true);
+  assert.equal(result.build, 333);
+  assert.equal(result.latestBuild, 333);
+  assert.deepEqual(methods, ["HEAD"]);
+  assert.equal((db.prepare("SELECT type_id FROM types WHERE type_id=6003").get() as { type_id: number } | undefined)?.type_id, 6003);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM types WHERE type_id=6004").pluck().get(), 0, "build 334 is not imported");
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 333, importerVersion: sdeImporterVersion });
+
+  // Now current: the same HEAD result skips.
+  const again = await refreshSde(db, { fetchImpl: headOnly, cacheDir });
+  assert.equal(again.imported, false);
+  db.close();
 });
 
 test("latestRemoteBuildNumber reads the build from the redirect target and null-fails safe", async () => {

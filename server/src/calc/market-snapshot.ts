@@ -2,7 +2,7 @@ import type { Db } from "../db.js";
 import { snapshotDataVersion } from "../lib/compute-generation.js";
 import type { ContractPriceRow } from "./contract-prices.js";
 import type { OrderLevel } from "./depth.js";
-import { buildRecipe, parseManufactureRow } from "./manufacture.js";
+import { buildRecipe } from "./manufacture.js";
 import type { BlueprintRecipe, MaterialLine } from "./manufacture.js";
 import type { OfferBase, HistoryRow, PriceRow } from "./offer-calc.js";
 import type { OfferItem } from "./offer-types.js";
@@ -79,8 +79,8 @@ function loadRecipes(db: Db): Map<number, BlueprintRecipe> {
     list.push({ type_id: row.type_id, quantity: row.quantity });
   }
 
-  // blueprint_products wins over bp_manufacture (mirrors getBlueprintRecipe); the
-  // ORDER BY + first-seen keeps the ORDER BY product_type_id LIMIT 1 semantics.
+  // Mirrors getBlueprintRecipe: the SDE blueprint tables are the only recipe source, and
+  // ORDER BY + first-seen keeps its ORDER BY product_type_id LIMIT 1 semantics.
   const productRows = db
     .prepare(
       "SELECT blueprint_type_id, product_type_id, quantity AS runs FROM blueprint_products ORDER BY blueprint_type_id, product_type_id"
@@ -97,14 +97,6 @@ function loadRecipes(db: Db): Map<number, BlueprintRecipe> {
         materialsByBlueprint.get(row.blueprint_type_id) ?? []
       )
     );
-  }
-
-  const manufactureRows = db
-    .prepare("SELECT blueprint_type_id, product_type_id, runs, materials_json FROM bp_manufacture")
-    .all() as Array<{ blueprint_type_id: number; product_type_id: number; runs: number; materials_json: string }>;
-  for (const row of manufactureRows) {
-    if (recipes.has(row.blueprint_type_id)) continue;
-    recipes.set(row.blueprint_type_id, parseManufactureRow(row));
   }
 
   return recipes;

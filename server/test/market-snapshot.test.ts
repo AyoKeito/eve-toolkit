@@ -9,6 +9,8 @@ import {
 import { getMarketSnapshot } from "../src/calc/market-snapshot.js";
 import { runFetcher } from "../src/lib/fetcher.js";
 import { calculateOffer, createOfferCalcMemo, recomputeAndPersist, SELL_VARIANT_OFFSET } from "../src/calc/ratio.js";
+import { getBlueprintRecipe } from "../src/calc/manufacture.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 /** Small fixture exercising the plain-item, manufacture, and contract-priced paths. */
 function buildFixture(): Db {
@@ -53,7 +55,7 @@ function buildFixture(): Db {
 
   db.prepare("INSERT INTO offer_meta(offer_id, required_standing, is_fw) VALUES (2, 5.0, 0)").run();
 
-  // blueprint_products (200) and bp_manufacture-style recipe path both covered.
+  // Two SDE recipes: one unit per run (200) and five units per run (600).
   db.prepare("INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity) VALUES (200, 300, 1)").run();
   db.prepare("INSERT INTO blueprint_materials(blueprint_type_id, material_type_id, quantity) VALUES (200, 400, 100)").run();
   db.prepare("INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity) VALUES (600, 700, 5)").run();
@@ -188,5 +190,46 @@ test("calculateOffer is output-identical with and without the snapshot", () => {
     );
   }
   assert.ok(nonNull >= 3, "fixture should produce several non-null rows");
+  db.close();
+});
+
+test("recipes come only from the SDE blueprint tables, never a leftover legacy bp_manufacture table", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // The pre-JSONL table as production still has it until the first fixed SDE import drops
+  // it, holding its stale Noise-15 'Needlejack' Filament Blueprint recipe (SDE: 150 + 3).
+  db.exec(`
+    CREATE TABLE bp_manufacture(
+      blueprint_type_id INTEGER PRIMARY KEY,
+      product_type_id INTEGER NOT NULL,
+      runs INTEGER NOT NULL DEFAULT 1,
+      materials_json TEXT NOT NULL
+    )
+  `);
+  db.prepare("INSERT INTO bp_manufacture VALUES (53988, 53985, 1, ?)").run(
+    JSON.stringify([
+      { type_id: 30305, quantity: 1000 },
+      { type_id: 53977, quantity: 1 }
+    ])
+  );
+  assert.equal(getBlueprintRecipe(db, 53988), null);
+  assert.equal(getMarketSnapshot(db).recipe.has(53988), false);
+
+  insertBlueprintRecipe(db, 53988, 53985, [
+    { type_id: 30305, quantity: 150 },
+    { type_id: 53977, quantity: 3 }
+  ]);
+  markComputeDirty(db, "test-sde-import");
+  const expected = {
+    blueprint_type_id: 53988,
+    product_type_id: 53985,
+    runs: 1,
+    materials: [
+      { type_id: 30305, quantity: 150 },
+      { type_id: 53977, quantity: 3 }
+    ]
+  };
+  assert.deepEqual(getBlueprintRecipe(db, 53988), expected);
+  assert.deepEqual(getMarketSnapshot(db).recipe.get(53988), expected);
   db.close();
 });

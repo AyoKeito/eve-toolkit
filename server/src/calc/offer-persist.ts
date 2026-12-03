@@ -4,6 +4,7 @@ import { bumpComputeGeneration } from "../lib/compute-generation.js";
 import { canonicalPurgePrefixes, purgeCloudflareWithRetries, recordCloudflarePurge } from "../lib/cloudflare-purge.js";
 import { clearResponseCaches } from "../lib/response-cache.js";
 import { materializeCanonicalResponses } from "../lib/response-materialize.js";
+import { assertSdeImportCurrent } from "../lib/sde-import-record.js";
 import { countFlags, suspicious } from "./flags.js";
 import { lineSignature, targetSignature } from "./offer-types.js";
 import { summarizeOfferCalc } from "./offer-calc.js";
@@ -16,6 +17,10 @@ export function waitForPendingCloudflarePurge(): Promise<void> {
 }
 
 export function recomputeAndPersist(db: Db): number {
+  // Recipes come only from the SDE blueprint tables; an import written by an older
+  // importer can leave them empty or stale, and persisting calc from that would drop
+  // manufacture rows from the leaderboard without any error.
+  assertSdeImportCurrent(db);
   const startedAt = Date.now();
   const rows = listOfferCalcs(db, {
     n: 1_000_000,

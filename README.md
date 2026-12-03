@@ -145,6 +145,33 @@ npm run fetch-history -- --limit=20
 under `data/sde/` and is not extracted into the repo tree; import metadata lives in
 `source_imports`.
 
+Manufacturing recipes come only from the SDE's `blueprints.jsonl` (tables `blueprint_products`
+and `blueprint_materials`). The import parses every row before it deletes anything. Blueprints
+with no manufacturing activity, no product or no materials are skipped, since there is nothing to
+build. Anything else it cannot read stops the import with an error that quotes the row: a `_key`
+that is missing or not a positive integer, a `products` or `materials` entry without a positive
+integer `typeID` and `quantity`, a `_key` that appears twice, or a `typeID` listed twice in one
+blueprint's products or materials. A non-empty file that yields no recipe at all stops it too. A
+failed import changes no table.
+
+Each import stores the importer version (`sdeImporterVersion` in
+`server/src/lib/sde-import-record.ts`) as `importerVersion` in its `source_imports` row. When a
+code change bumps that number, the app re-imports once on its next start, before it starts the
+scheduler or opens the HTTP port, and marks the leaderboard for recompute:
+
+- It re-imports the build recorded in `source_imports` from
+  `data/sde/eve-online-static-data-<build>-jsonl.zip`, picked by build number. Other cached
+  builds are ignored, even one with a newer file date.
+- If that file is missing, it logs a `recorded_archive_missing` warning, downloads the latest
+  archive from `SDE_JSONL_URL` and imports that.
+- It refuses an archive whose build is lower than the recorded one, or that has no build number,
+  before writing anything.
+- If the re-import fails, the app logs the error and exits instead of serving.
+
+`npm run refresh-sde` and the daily `sde-refresh` job run the same re-import when CCP's build
+number is unchanged but the importer version is not. Until a re-import has succeeded,
+`npm run compute` refuses to run against the older import.
+
 `npm start` runs the HTTP API, startup warmup, and the built-in scheduler. Keep it running to
 refresh hot prices every 15 minutes, cold prices hourly, public contracts every 30 minutes, LP
 offers daily at 11:10, market history daily at 11:20, and snapshots daily at 11:45. Transient ESI

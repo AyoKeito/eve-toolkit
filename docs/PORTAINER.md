@@ -73,7 +73,14 @@ Daily backup storage is roughly `BACKUP_RETENTION_DAYS x lp.db size`; at the def
 
 ## Initial Bootstrap
 
-On startup, the container launches a non-blocking `startup-warmup` scheduler job. It imports missing SDE data, fills missing or stale LP offers, cold prices, hot prices, and history, then recomputes the leaderboard. Use these one-off commands only when you want to bootstrap or repair data explicitly from a container console:
+On startup, the container launches a non-blocking `startup-warmup` scheduler job. It imports missing SDE data, fills missing or stale LP offers, cold prices, hot prices, and history, then recomputes the leaderboard. Before that job starts and before the HTTP port opens, the app compares the importer version stored with the last SDE import against its own. After an update that changed the importer, it re-imports once:
+
+- It re-imports the build recorded with the last import from `./data/sde/eve-online-static-data-<build>-jsonl.zip`, chosen by build number. Other cached builds are ignored, even one with a newer file date.
+- If that file is missing, the log shows a `recorded_archive_missing` warning and the app downloads the latest archive from `SDE_JSONL_URL` and imports that instead.
+- An archive whose build is lower than the recorded one, or that has no build number, is refused before anything is written.
+- If the re-import fails, the container logs the error and exits rather than serve a leaderboard without its manufacture rows. The import checks every `blueprints.jsonl` row before it deletes anything (see "Data Pipeline" in `README.md`), so a failure leaves the database as it was.
+
+Until a re-import has succeeded, `npm run compute` from the console refuses to run against the older import. Use these one-off commands only when you want to bootstrap or repair data explicitly from a container console:
 
 ```bash
 npm run import-sde

@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { jobInstallationCost, jobInstallationRate, NPC_FACILITY, resolveFacility } from "../src/calc/job-cost.js";
 import { calculateOffer, recomputeAndPersist, SELL_VARIANT_OFFSET } from "../src/calc/ratio.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 // Default NPC facility: 2.5% system cost index × 1.0 structure + 0.25% facility + 4% SCC.
 const DEFAULT_RATE = 0.025 + 0.0025 + 0.04;
@@ -26,9 +27,7 @@ function seedManufactureOffer(db: Database.Database, options: { adjustedPrice?: 
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (15676, 'Some Blueprint', 9, 'Blueprint')").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15677, 'Some Module', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (34, 'Tritanium', 0.01)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 100 }])
-  );
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1)"
   ).run();
@@ -172,9 +171,10 @@ test("partial EIV: an unpriced material is skipped, the priced one still drives 
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15677, 'Some Module', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (34, 'Tritanium', 0.01)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (35, 'Pyerite', 0.01)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 100 }, { type_id: 35, quantity: 50 }])
-  );
+  insertBlueprintRecipe(db, 15676, 15677, [
+    { type_id: 34, quantity: 100 },
+    { type_id: 35, quantity: 50 }
+  ]);
   db.prepare("INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1)").run();
   db.prepare("INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (34, 5, 4, 5, 5, 1)").run();
   db.prepare("INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (35, 8, 7, 5, 5, 1)").run();
@@ -202,12 +202,8 @@ test("multi-product offer sums EIV across both recipes and flags it as a manufac
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15677, 'Module A', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15679, 'Module B', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (34, 'Tritanium', 0.01)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 100 }])
-  );
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15678, 15679, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 50 }])
-  );
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
+  insertBlueprintRecipe(db, 15678, 15679, [{ type_id: 34, quantity: 50 }]);
   for (const t of [15677, 15679]) {
     db.prepare("INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (?, 60000000, 50000000, 5, 5, 1)").run(t);
   }

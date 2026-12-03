@@ -365,13 +365,9 @@ export function migrate(db: Db): void {
       FOREIGN KEY(type_id) REFERENCES types(type_id)
     );
 
-    CREATE TABLE IF NOT EXISTS bp_manufacture(
-      blueprint_type_id INTEGER PRIMARY KEY,
-      product_type_id INTEGER NOT NULL,
-      runs INTEGER NOT NULL DEFAULT 1,
-      materials_json TEXT NOT NULL
-    );
-
+    -- Manufacturing recipes from CCP's JSONL SDE (fetchers/sde.ts), the calculator's only
+    -- recipe source. The legacy bp_manufacture table is dropped by the first import that
+    -- fills these.
     CREATE TABLE IF NOT EXISTS blueprint_products(
       blueprint_type_id INTEGER NOT NULL,
       product_type_id INTEGER NOT NULL,

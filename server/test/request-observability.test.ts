@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Writable } from "node:stream";
 import test from "node:test";
 import Fastify from "fastify";
 import { createRequestId, flushProblemLogs, registerRequestObservability } from "../src/lib/request-observability.js";
@@ -182,4 +183,49 @@ test("request observability records thrown route errors without leaking request 
   assert.equal(JSON.stringify(entry).includes("secret"), false);
 
   await app.close();
+});
+
+test("a failed problem-log write reaches the app log with its error message and stack", async () => {
+  // A log dir below a regular file: mkdir fails with ENOTDIR.
+  const blocker = path.join(tempLogDir(), "not-a-dir");
+  fs.writeFileSync(blocker, "");
+  const lines: Array<Record<string, unknown>> = [];
+  const stream = new Writable({
+    write(chunk, _encoding, callback) {
+      lines.push(JSON.parse(String(chunk)) as Record<string, unknown>);
+      callback();
+    }
+  });
+  const app = Fastify({ logger: { level: "error", stream }, genReqId: () => "req_logfail123456789", requestIdHeader: false });
+  await registerRequestObservability(app, { logDir: path.join(blocker, "logs"), echo: false });
+  app.get("/api/fail", async (_request, reply) => reply.status(503).send({ error: "unavailable" }));
+
+  await app.inject({ method: "GET", url: "/api/fail" });
+  await flushProblemLogs();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const failure = lines.find((line) => line.msg === "http problem logging failed");
+  assert.ok(failure, "the failed write is logged");
+  // pino serializes an Error only under `err`; under `error` the line read "error":{}.
+  const err = failure.err as { message?: unknown; stack?: unknown } | undefined;
+  assert.match(String(err?.message), /ENOTDIR|EEXIST/);
+  assert.match(String(err?.stack), /^Error: /);
+
+  await app.close();
+});
+
+test("server code hands Errors to pino under err, the only key it serializes them under", () => {
+  // Static check for logger calls this suite cannot run, such as the startup and shutdown
+  // handlers in index.ts: an object-literal first argument must not carry an `error` key.
+  const srcDir = path.resolve("server/src");
+  const offenders: string[] = [];
+  for (const file of fs.readdirSync(srcDir, { recursive: true, encoding: "utf8" })) {
+    if (!file.endsWith(".ts")) continue;
+    const source = fs.readFileSync(path.join(srcDir, file), "utf8");
+    for (const call of source.matchAll(/\.log\.(?:trace|debug|info|warn|error|fatal)\(\s*\{([^{}]*)\}/g)) {
+      const keys = call[1].split(",").map((part) => part.trim().split(/\s*:/)[0]);
+      if (keys.includes("error")) offenders.push(`${file}: ${call[0]}`);
+    }
+  }
+  assert.deepEqual(offenders, []);
 });

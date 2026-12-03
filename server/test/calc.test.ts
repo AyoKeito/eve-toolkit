@@ -9,6 +9,7 @@ import { estimateDaysToFill } from "../src/calc/fill.js";
 import { qualityFlags, suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { leastRiskTier, riskAllowed, riskTierFromSecurity } from "../src/calc/risk.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 test("walkOrders depth-walks and extrapolates the missing tail", () => {
   const result = walkOrders(
@@ -169,9 +170,7 @@ test("a non-default facility forces the live path so ME and job cost apply", () 
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (15676, 'Some Blueprint', 9, 'Blueprint')").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15677, 'Some Module', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (34, 'Tritanium', 0.01)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 100 }])
-  );
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1)"
   ).run();
@@ -193,6 +192,14 @@ test("a non-default facility forces the live path so ME and job cost apply", () 
   assert.equal(nullT2.length, 1);
   assert.equal(nullT2[0].build_cost, 95 * 5);
 
+  db.close();
+});
+
+test("the insertBlueprintRecipe fixture refuses a recipe without materials, which the importer never stores", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  assert.throws(() => insertBlueprintRecipe(db, 15676, 15677, []), /needs at least one material/);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM blueprint_products").pluck().get(), 0);
   db.close();
 });
 
@@ -889,9 +896,7 @@ test("BPC cost-leg quality issues contribute row flags", () => {
   );
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 100, 1)").run();
   db.prepare("INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (1, 200, 1)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (100, 101, 1, ?)").run(
-    JSON.stringify([{ type_id: 300, quantity: 1 }])
-  );
+  insertBlueprintRecipe(db, 100, 101, [{ type_id: 300, quantity: 1 }]);
 
   const insertPrice = db.prepare(`
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
@@ -1014,9 +1019,7 @@ test("recompute marks BPC required inputs and build materials as hot price legs"
   );
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 100, 1)").run();
   db.prepare("INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (1, 200, 1)").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (100, 101, 1, ?)").run(
-    JSON.stringify([{ type_id: 300, quantity: 1 }])
-  );
+  insertBlueprintRecipe(db, 100, 101, [{ type_id: 300, quantity: 1 }]);
 
   const insertPrice = db.prepare(`
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)

@@ -123,7 +123,7 @@ export async function registerRequestObservability(
         }
       }
     } catch (error) {
-      request.log.error({ error }, "http problem logging failed");
+      request.log.error({ err: error }, "http problem logging failed");
     }
   });
 }

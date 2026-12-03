@@ -20,6 +20,7 @@ import {
 } from "../src/lib/compute-generation.js";
 import { applyLpPerHour, materializeCanonicalResponses, readMaterializedResponse, responseCacheKey } from "../src/lib/response-materialize.js";
 import { ResponseCache } from "../src/lib/response-cache.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 test("cacheable read endpoints advertise browser and CDN caching aligned to compute cadence", async () => {
   const db = new Database(":memory:");
@@ -295,20 +296,20 @@ test("materializeCanonicalResponses bakes the manufacturer-mode preset, blueprin
     "INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_l4_l5_security_agent) VALUES (1, 'Build Corp', 'HIGHSEC', 'STANDARD', 1)"
   ).run();
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (200, 'Faction BP', 9, 'Blueprint'), (300, 'Spiky BP', 9, 'Blueprint')").run();
-  db.prepare("INSERT INTO types(type_id, name) VALUES (201, 'Built Module'), (301, 'Spiky Module'), (100, 'Plain Module')").run();
-  db.prepare(`
-    INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json)
-    VALUES (200, 201, 1, '[]'), (300, 301, 1, '[]')
-  `).run();
+  db.prepare("INSERT INTO types(type_id, name) VALUES (201, 'Built Module'), (301, 'Spiky Module'), (100, 'Plain Module'), (34, 'Tritanium')").run();
+  insertBlueprintRecipe(db, 200, 201, [{ type_id: 34, quantity: 100 }]);
+  insertBlueprintRecipe(db, 300, 301, [{ type_id: 34, quantity: 100 }]);
   db.prepare(`
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
-    VALUES (201, 5000, 4000, 5, 5, 1), (301, 5000, 4000, 5, 5, 1), (100, 1000, 900, 5, 5, 1)
+    VALUES (201, 5000, 4000, 5, 5, 1), (301, 5000, 4000, 5, 5, 1), (100, 1000, 900, 5, 5, 1), (34, 5, 4, 5, 5, 1)
   `).run();
   // Built Module trades healthily (clean row); Spiky Module's sell is >2x its 28d median
   // → PRICE_SPIKE (strong) → suspicious, so the suspicious build row must be excluded too.
+  // Tritanium, the build material, trades billions of units a day; without history its
+  // LOW_VOLUME + NO_HISTORY warnings would make the clean row suspicious as well.
   db.prepare(`
     INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
-    VALUES (201, 1000, 5000, 5200, 28, 'now'), (301, 1000, 1000, 5200, 28, 'now')
+    VALUES (201, 1000, 5000, 5200, 28, 'now'), (301, 1000, 1000, 5200, 28, 'now'), (34, 10000000000, 5, 5.5, 28, 'now')
   `).run();
   // Offer 2 = clean buildable blueprint; offer 1 = plain direct item (hidden — not buildable);
   // offer 3 = suspicious buildable blueprint (hidden — hideSuspicious default).
@@ -566,6 +567,30 @@ test("materialized response_cache ignores same-generation blobs from prior paylo
   );
 
   assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
+
+  db.close();
+});
+
+test("materialized response_cache ignores v5 blobs computed from the legacy bp_manufacture recipes", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // A v5 body baked before the SDE blueprint import worked: no manufacture rows for
+  // blueprints missing from bp_manufacture, stale materials for the rest.
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'now')
+  `).run(
+    "/api/offers/top ",
+    generation,
+    "application/json; charset=utf-8",
+    Buffer.from(JSON.stringify({ rows: [{ offer_name: "Noise-15 'Needlejack' Filament Blueprint (manufacture)" }] })),
+    null,
+    `W/"gen-${generation}-v5"`
+  );
+
+  assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
+  assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v5"`);
 
   db.close();
 });

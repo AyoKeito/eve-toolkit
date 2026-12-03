@@ -6,7 +6,10 @@ import { prepareCached } from "./prepare-cache.js";
 // basis, volume): changing this invalidates every stored response_cache body and
 // client ETag, so a deploy immediately stops serving the old-ordering bodies even
 // before the next recompute re-materializes them.
-const responsePayloadVersion = 5;
+// Bumped 5 -> 6 when recipes moved from the legacy bp_manufacture table to the SDE
+// blueprint tables: v5 bodies lack the manufacture rows of 38 LP blueprints and carry
+// stale recipes (Needlejack filaments, Mekubal, Mamba).
+const responsePayloadVersion = 6;
 
 export interface ComputeDirtyMarker {
   seq: number;

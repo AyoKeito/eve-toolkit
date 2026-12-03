@@ -31,6 +31,7 @@ import { registerContractPriceRoutes } from "./api/contract-prices.js";
 import { registerFitRoutes } from "./api/fits.js";
 import { registerBurnerRoutes } from "./api/burners.js";
 import { startScheduler } from "./jobs/scheduler.js";
+import { reimportSdeIfImporterChanged } from "./fetchers/sde.js";
 import { startEventLoopMonitor } from "./lib/event-loop-monitor.js";
 
 const config = loadConfig({ requireAdminToken: true, requireEsiIdentity: true });
@@ -67,6 +68,19 @@ const app = Fastify({
   genReqId: createRequestId,
   requestIdHeader: false
 });
+// Must finish before startScheduler and app.listen: recipes come only from the SDE blueprint
+// tables, so when the importer changed since the last SDE import (sdeImporterVersion), serving
+// or recomputing first would show a leaderboard without its manufacture rows. A failed
+// re-import stops startup instead.
+try {
+  const sdeUpgrade = await reimportSdeIfImporterChanged(db);
+  if (sdeUpgrade) app.log.info({ sdeUpgrade }, "re-imported cached SDE after importer change");
+} catch (error) {
+  app.log.error({ err: error }, "SDE re-import after importer change failed; refusing to start");
+  db.close();
+  appLock.release();
+  throw error;
+}
 const missionAssetFiles = new Set([
   "index.html",
   "app.js",
@@ -351,7 +365,7 @@ function exitAfterClose(signal: ShutdownReason, exitCode: number): void {
   void close(signal).then(
     () => process.exit(exitCode),
     (error: unknown) => {
-      app.log.error({ error, signal }, "shutdown failed");
+      app.log.error({ err: error, signal }, "shutdown failed");
       process.exit(1);
     }
   );
@@ -362,7 +376,7 @@ function handleSignal(signal: NodeJS.Signals): void {
 }
 
 function handleFatal(signal: "unhandledRejection" | "uncaughtException", error: unknown): void {
-  app.log.error({ error, signal }, "fatal process error");
+  app.log.error({ err: error, signal }, "fatal process error");
   exitAfterClose(signal, 1);
 }
 

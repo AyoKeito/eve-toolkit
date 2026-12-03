@@ -6,6 +6,7 @@ import { computeContractFit } from "../src/fetchers/esi-contracts.js";
 import { hashFit, computeFitHash } from "../src/fetchers/killmails.js";
 import { rebuildContractPrices } from "../src/calc/contract-prices.js";
 import { computeTrending } from "../src/api/fits.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 // EVE inventory category ids used by the fit fingerprint: ship=6, module/rig=7, charge=8,
 // drone=18, subsystem=32. Killmail fitted-slot flags: low 11-18, mid 19-26, high 27-34, rigs
@@ -179,7 +180,7 @@ test("rebuildContractPrices scopes the rollup to the price regions, excluding wa
   const PRODUCT = 57145;
   // A recipe whose product trades on the market, so the recipe cap admits the (modest) Forge asks
   // and the rollup can publish — same setup contract-prices.test.ts uses.
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (?, ?, 1, '[]')").run(BPC, PRODUCT);
+  insertBlueprintRecipe(db, BPC, PRODUCT, [{ type_id: 34, quantity: 100 }]);
   db.prepare("INSERT INTO types(type_id, name) VALUES (?, 'Built Product')").run(PRODUCT);
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (?, 1000, 900, 5, 5, 1)"

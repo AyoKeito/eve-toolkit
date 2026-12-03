@@ -287,7 +287,6 @@ function sellVariantCandidateIds(db: Db): Set<number> {
     SELECT DISTINCT op.offer_id
     FROM offer_products op
     WHERE op.type_id IN (SELECT blueprint_type_id FROM blueprint_products)
-       OR op.type_id IN (SELECT blueprint_type_id FROM bp_manufacture)
   `).all() as { offer_id: number }[];
   return new Set(rows.map((row) => row.offer_id));
 }

@@ -10,6 +10,7 @@ import {
 } from "../src/calc/contract-prices.js";
 import { suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
+import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 function ask(unitPrice: number, isBpc = false, runs: number | null = null) {
   return { unitPrice, isBpc, runs };
@@ -105,7 +106,7 @@ test("rebuildContractPrices publishes qualifying types, keeps stale rows, prunes
   seedContract(db, 9, 950, 30_000_000, { isBpc: true, runs: 1000 });
   // The Harbinger shape: only scam asks, but the built product's market value
   // caps what a run can be worth — nothing publishes.
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (960, 961, 1, '[]')").run();
+  insertBlueprintRecipe(db, 960, 961, [{ type_id: 34, quantity: 100 }]);
   db.prepare("INSERT INTO types(type_id, name) VALUES (961, 'Built Product')").run();
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (961, 400, 350, 5, 5, 1)"
@@ -218,9 +219,7 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (15677, 'Caldari Navy Co-Processor', 1)").run();
   db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (34, 'Tritanium', 0.01)").run();
   // The BPC has a manufacture recipe whose product trades on the market...
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, ?)").run(
-    JSON.stringify([{ type_id: 34, quantity: 100 }])
-  );
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1)"
   ).run();
@@ -334,10 +333,10 @@ test("manufacturer mode (bpc=manufacture) is buildables-only: plain direct-item 
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 100, 1)").run();
   // A blueprint offer: the LP store hands over a BPC that builds into a market product.
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (200, 'Some Blueprint', 9, 'Blueprint')").run();
-  db.prepare("INSERT INTO types(type_id, name) VALUES (201, 'Built Module')").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (200, 201, 1, '[]')").run();
+  db.prepare("INSERT INTO types(type_id, name) VALUES (201, 'Built Module'), (34, 'Tritanium')").run();
+  insertBlueprintRecipe(db, 200, 201, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
-    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (201, 5000, 4000, 5, 5, 1)"
+    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (201, 5000, 4000, 5, 5, 1), (34, 5, 4, 5, 5, 1)"
   ).run();
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (2, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (2, 200, 1)").run();
@@ -388,7 +387,7 @@ test("manufacturer mode (bpc=manufacture) is buildables-only: plain direct-item 
   // IS NULL escape), matching the full scan rather than silently hiding a fresh buildable.
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (300, 'Fresh Blueprint', 9, 'Blueprint')").run();
   db.prepare("INSERT INTO types(type_id, name) VALUES (301, 'Fresh Module')").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (300, 301, 1, '[]')").run();
+  insertBlueprintRecipe(db, 300, 301, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
     "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (301, 7000, 6000, 5, 5, 1)"
   ).run();
@@ -409,10 +408,10 @@ test("the (sell) variant does not exist without a fresh contract price", () => {
 
   db.prepare("INSERT INTO corporations(corp_id, name, risk_tier) VALUES (1, 'Navy Corp', 'HIGHSEC')").run();
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (15676, 'Some Blueprint', 9, 'Blueprint')").run();
-  db.prepare("INSERT INTO types(type_id, name) VALUES (15677, 'Some Module')").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, '[]')").run();
+  db.prepare("INSERT INTO types(type_id, name) VALUES (15677, 'Some Module'), (34, 'Tritanium')").run();
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
-    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 1000, 900, 5, 5, 1)"
+    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 1000, 900, 5, 5, 1), (34, 5, 4, 5, 5, 1)"
   ).run();
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 15676, 1)").run();
@@ -420,8 +419,10 @@ test("the (sell) variant does not exist without a fresh contract price", () => {
   assert.equal(calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, includeSpecial: true }), null);
   const manufacture = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
   assert.ok(manufacture);
-  // No contract price: no opportunity cost in capital either.
-  assert.equal(manufacture.capital_required, 0);
+  // No contract price: no opportunity cost in capital either. Capital is the build cost
+  // alone, 100x Tritanium at 5 ISK.
+  assert.equal(manufacture.build_cost, 500);
+  assert.equal(manufacture.capital_required, 500);
 
   db.close();
 });
@@ -432,10 +433,10 @@ test("(sell) rows suppress ROI even when the LP-store ISK fee makes capital posi
 
   db.prepare("INSERT INTO corporations(corp_id, name, risk_tier) VALUES (1, 'Navy Corp', 'HIGHSEC')").run();
   db.prepare("INSERT INTO types(type_id, name, category_id, category_name) VALUES (15676, 'Some Blueprint', 9, 'Blueprint')").run();
-  db.prepare("INSERT INTO types(type_id, name) VALUES (15677, 'Some Module')").run();
-  db.prepare("INSERT INTO bp_manufacture(blueprint_type_id, product_type_id, runs, materials_json) VALUES (15676, 15677, 1, '[]')").run();
+  db.prepare("INSERT INTO types(type_id, name) VALUES (15677, 'Some Module'), (34, 'Tritanium')").run();
+  insertBlueprintRecipe(db, 15676, 15677, [{ type_id: 34, quantity: 100 }]);
   db.prepare(
-    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1)"
+    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (15677, 60000000, 50000000, 5, 5, 1), (34, 5, 4, 5, 5, 1)"
   ).run();
   // Non-zero LP-store ISK fee → capital_required > 0, but it is a token next to the
   // contract value, so an unsuppressed ROI would read in the thousands of percent.
