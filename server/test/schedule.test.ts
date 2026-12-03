@@ -11,6 +11,7 @@ import {
   maintenanceSchedule,
   mostRecentDailySlotMs,
   scheduledFetchers,
+  snapshotCatchUp,
   type CatchUpRule,
   type FetcherRunState
 } from "../src/jobs/schedule.js";
@@ -50,6 +51,23 @@ test("schedule: every fetcher the scheduler owns appears exactly once, each with
   }
   assert.ok(scheduledFetchers.includes("esi-adjusted-prices"), "adjusted prices must be covered by the catch-up");
   assert.deepEqual(maintenanceSchedule.map((entry) => entry.job).sort(), [...maintenanceJobs].sort());
+});
+
+test("schedule: a maintenance job's catch-up slot is its cron's only firing time", () => {
+  const withCatchUp = maintenanceSchedule.filter((entry) => entry.catchUp);
+  assert.deepEqual(withCatchUp.map((entry) => entry.job), ["snapshot"]);
+  for (const entry of withCatchUp) {
+    assert.equal(entry.catchUp, snapshotCatchUp);
+    assert.ok(entry.catchUp?.kind === "daily");
+    assert.deepEqual([...minutesOfDay(entry.cron)], [entry.catchUp.slot.hour * 60 + entry.catchUp.slot.minute], entry.job);
+  }
+});
+
+test("schedule: killmail retention runs once a day and there is no VACUUM job", () => {
+  const retention = maintenanceSchedule.find((entry) => entry.job === "killmail-retention");
+  assert.ok(retention);
+  assert.equal(minutesOfDay(retention.cron).size, 1);
+  assert.ok(!(maintenanceJobs as readonly string[]).includes("vacuum"));
 });
 
 test("schedule: no two jobs start on the same minute, except the compute poll with the hot tier", () => {
@@ -204,7 +222,7 @@ test("schedule: the times the web page and the docs show match the timetable", (
 
   const about = fs.readFileSync("web/lp/about.html", "utf8");
   for (const [label, job] of [
-    ["snapshots at", "snapshot"],
+    ["database backup at", "snapshot"],
     ["LP offers at", "esi-lp"],
     ["adjusted reference prices at", "esi-adjusted-prices"],
     ["market history at", "esi-history"]
@@ -213,9 +231,11 @@ test("schedule: the times the web page and the docs show match the timetable", (
   }
   const coldMinute = [...minutesOfDay(fetcherSchedule.find((entry) => entry.job === "esi-prices-cold")!.cron)][0]! % 60;
   assert.ok(about.includes(`hourly at minute ${coldMinute}`));
+  // The hourly catch-up reruns the backup as well as the daily fetchers (snapshotCatchUp).
+  assert.match(about, /hourly check reruns any daily fetch[^<]*database backup that failed or was missed/);
 
   const portainer = fs.readFileSync("docs/PORTAINER.md", "utf8");
-  for (const job of ["snapshot", "sde-refresh", "esi-lp", "esi-adjusted-prices", "esi-history", "killmails", "esi-contracts"]) {
+  for (const job of ["killmail-retention", "snapshot", "sde-refresh", "esi-lp", "esi-adjusted-prices", "esi-history", "killmails", "esi-contracts"]) {
     assert.match(portainer, new RegExp(`^${job} +daily at ${dailySlotText(job)}$`, "m"), `PORTAINER.md: ${job}`);
   }
   assert.match(portainer, new RegExp(`^esi-prices-cold +hourly at minute ${coldMinute}$`, "m"));

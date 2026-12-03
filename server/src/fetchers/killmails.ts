@@ -227,6 +227,15 @@ export function killmailWindowDays(nowMs: number, windowDays: number): string[] 
   return days;
 }
 
+/**
+ * First UTC day of the killmailRetentionDays window at `nowMs`. The fetcher never reads a day
+ * before it and drops killmail_days rows before it; the killmail-retention job deletes the
+ * killmails before it. Both use this one function, so they agree on the boundary day.
+ */
+export function oldestRetainedKillmailDay(nowMs: number): string {
+  return killmailWindowDays(nowMs, killmailRetentionDays)[0]!;
+}
+
 export type KillmailDayStatus = "ingested" | "pending" | "missing";
 
 /** A killmail_days row, as far as the scheduling decisions need it. */
@@ -631,7 +640,7 @@ export async function fetchKillmails(db: Db, options: KillmailsFetchOptions = {}
     // Tracking rows for days past retention are never read again. Rows inside retention but
     // outside a shorter window (KILLMAILS_WINDOW_DAYS, or a CLI --backfill) are kept, so a
     // short manual run does not forget which days were ingested or given up.
-    db.prepare("DELETE FROM killmail_days WHERE day < ?").run(retained[0]!);
+    db.prepare("DELETE FROM killmail_days WHERE day < ?").run(oldestRetainedKillmailDay(nowMs));
     const tracked = readDayRows(db, retained[0]!);
     summary.days_seeded = seedIngestedDays(db, window.filter((day) => !tracked.has(day)));
     if (summary.days_seeded > 0) run.committed();

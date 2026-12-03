@@ -173,16 +173,23 @@ number is unchanged but the importer version is not. Until a re-import has succe
 `npm run compute` refuses to run against the older import.
 
 `npm start` runs the HTTP API, startup warmup, and the built-in scheduler. Scheduler times are
-UTC. Hot prices refresh every 15 minutes and cold prices hourly at :53. The daily jobs start after
-EVE downtime (11:00): snapshot 11:51, SDE check 12:03, LP offers 12:09, adjusted prices 12:13,
-market history 12:17 (ESI publishes the previous day at 11:05), killmails 12:37 and public
-contracts 13:07. The monthly VACUUM runs at 03:13 on the 1st.
+UTC. Hot prices refresh every 15 minutes and cold prices hourly at :53. Killmails older than 90
+days are deleted at 04:41. The daily jobs start after EVE downtime (11:00): database backup 11:51,
+SDE check 12:03, LP offers 12:09, adjusted prices 12:13, market history 12:17 (ESI publishes the
+previous day at 11:05), killmails 12:37 and public contracts 13:07. There is no VACUUM job; see
+[`docs/RETENTION.md`](docs/RETENTION.md) for why and for what the file size does instead.
 
-An hourly catch-up at :25 (not 11:25) reruns a daily fetcher whose last run failed, or whose
-slot passed without a successful run, and reruns killmails while days in their window are due.
-A job that starts more than a second after its slot logs `late` in `scheduler.log`; a slot
-node-cron drops (more than 10 minutes late) logs `missed`. Hot and cold prices run again at their
-next slot; a missed snapshot, SDE check or VACUUM waits for its next day (or month).
+An hourly catch-up at :25 (not 11:25) reruns a daily fetcher or the backup whose last run failed,
+or whose slot passed without a successful run, and reruns killmails while days in their window
+are due. A job that starts more than a second after its slot logs `late` in `scheduler.log`; a
+slot node-cron drops (more than 10 minutes late) logs `missed`. Hot and cold prices run again at
+their next slot; a missed SDE check or killmail retention run waits for the next day.
+
+The backup (`npm run snapshot` runs the same job) writes a `VACUUM INTO` copy of `lp.db` from a
+worker thread, checks it with `PRAGMA quick_check`, renames it to `backups/lp-YYYY-MM-DD.db`, and
+only then deletes backups beyond `BACKUP_RETENTION_DAYS`. `/api/health` reports the last attempt
+under `backup`, with the issues `backup_failed`, `stale_backup` and `backup_rotation_failed` (the
+backup was written but old ones could not be deleted).
 
 Hot prices cover the market types behind the first 100 rows of each of the eight materialized
 default sorts, the rows the leaderboard page loads (426 types on a production copy in December
@@ -216,7 +223,8 @@ after deploying; the daily run afterwards only touches new contracts.
 - `GET /api/arcs` — arc summaries.
 - `GET /api/arcs/:id` — an ordered mission timeline for one arc.
 - `GET /api/health` — fetcher freshness, fetcher runs that skipped items (`fetcher_partial:<name>`),
-  database size, empty-table issues, and SDE metadata.
+  database size, empty-table issues, the last database backup (`backup_failed`, `stale_backup`,
+  `backup_rotation_failed`), and SDE metadata.
 - `POST /api/refresh` — recomputes `calc`; requires `X-Admin-Token`.
 
 LP surfaces exclude SDE corporations without an earnable LP source. Default leaderboard guardrails

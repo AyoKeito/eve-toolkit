@@ -2,9 +2,9 @@ import "dotenv/config";
 import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
-import { migrate } from "../src/db.js";
+import { bulkOrderPageCacheKeyPrefix, migrate } from "../src/db.js";
 import { hotTierTypeBudget } from "../src/calc/hot-tier.js";
-import { fetchPrices, referencedTypeIds } from "../src/fetchers/esi-prices.js";
+import { fetchPrices, referencedTypeIds, regionBulkOrdersPath } from "../src/fetchers/esi-prices.js";
 import { readComputeDirty } from "../src/lib/compute-generation.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
@@ -924,4 +924,58 @@ test("fetchPrices hot reads the ranked types in rank order, at most hotTierTypeB
     restoreEnv("ESI_FETCH_CONCURRENCY", originalConcurrency);
     db.close();
   }
+});
+
+test("fetchPrices cold bulk keeps no order page bodies in esi_cache, only their Expires", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.pragma("foreign_keys = OFF");
+  db.prepare("INSERT INTO types(type_id, name) VALUES (34, 'Tritanium')").run();
+  db.prepare("INSERT INTO offer_market_types(offer_id, type_id, role) VALUES (1, 34, 'PRODUCT')").run();
+  const originalFetch = globalThis.fetch;
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = testAppUrl;
+  const expires = new Date(Date.now() + 300_000).toUTCString();
+  globalThis.fetch = async (input) => {
+    const page = Number.parseInt(new URL(String(input)).searchParams.get("page") ?? "1", 10);
+    // Every page carries orders, as in The Forge; the last one may be empty, the others may not.
+    const rows = [
+      { is_buy_order: false, location_id: 60003760, order_id: 6823445932 + page, price: 4.12 + page / 100, system_id: 30000142, type_id: 34, volume_remain: 1_250_000 }
+    ];
+    return new Response(JSON.stringify(rows), { status: 200, headers: { expires, "x-pages": "3" } });
+  };
+
+  try {
+    assert.equal(await fetchPrices(db, "cold"), 1);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM esi_cache").pluck().get(), 0);
+    assert.deepEqual(
+      db.prepare("SELECT cache_key FROM esi_expires ORDER BY cache_key").pluck().all(),
+      [1, 2, 3].map((page) => `https://esi.evetech.net${regionBulkOrdersPath(page)}`)
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv("CONTACT_EMAIL", originalContactEmail);
+    restoreEnv("APP_URL", originalAppUrl);
+    db.close();
+  }
+});
+
+test("migrate deletes bulk order pages cached by older versions and keeps per-type order pages", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const insert = db.prepare("INSERT INTO esi_cache(cache_key, expires_at, body, headers_json, updated_at) VALUES (?, ?, ?, ?, ?)");
+  const bulkKeys = [1, 2, 317].map((page) => `https://esi.evetech.net${regionBulkOrdersPath(page)}`);
+  for (const key of bulkKeys) assert.ok(key.startsWith(bulkOrderPageCacheKeyPrefix), key);
+  const perType = "https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&type_id=34&page=1";
+  const status = "https://esi.evetech.net/latest/status/";
+  for (const key of [...bulkKeys, perType, status]) {
+    insert.run(key, "2026-12-03T12:05:00.000Z", "[]", '{"xPages":317}', "2026-12-03T12:00:00.000Z");
+  }
+
+  migrate(db);
+
+  assert.deepEqual(db.prepare("SELECT cache_key FROM esi_cache ORDER BY cache_key").pluck().all(), [perType, status].sort());
+  db.close();
 });

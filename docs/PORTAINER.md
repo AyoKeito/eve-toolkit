@@ -2,7 +2,7 @@
 
 This stack runs one EVE LP Calculator container. The HTTP API, static frontend, data pipeline CLI entrypoints, startup warmup, and scheduler all run from the same image; the long-running container starts `node dist/server/src/index.js` directly so there is no npm wrapper process.
 
-The application process takes a heartbeat-based singleton lock in `/app/data/app.lock` before opening SQLite. A second live HTTP/scheduler runtime pointed at the same bind-mounted data directory refuses to start, which keeps duplicate schedulers from starving the refresh jobs. The Compose service uses a stable `eve-lp` hostname and records process start time in the lock so Docker replacements can reclaim a dead owner even when Linux reuses the same PID number. One-off CLI commands still use the separate refresh lock.
+The application process takes a heartbeat-based singleton lock in `/app/data/app.lock` before opening SQLite. A second live HTTP/scheduler runtime pointed at the same bind-mounted data directory refuses to start, which keeps duplicate schedulers from starving the refresh jobs. The Compose service uses a stable `eve-lp` hostname and records process start time in the lock so Docker replacements can reclaim a dead owner even when Linux reuses the same PID number. One-off CLI commands still use the separate refresh lock. Every 30 seconds the running runtime checks that the lock still names it. If another process has taken it over, the runtime logs `lock_lost` and shuts down with exit code 1 instead of running a second scheduler; the restart policy then starts it again, and that start refuses to run while the other runtime holds the lock.
 
 ## Prerequisites
 
@@ -69,7 +69,7 @@ The compose file bind-mounts these host directories:
 
 SQLite, ESI cache rows, cached SDE ZIPs, daily snapshots, scheduler logs, and HTTP problem logs survive container restarts as long as those host directories remain in place.
 
-Daily backup storage is roughly `BACKUP_RETENTION_DAYS x lp.db size`; at the default `30` and a ~200 MB database, plan for about 6 GB in `./backups`. `ESI_CACHE_MAX_ROWS` defaults to `20000` and prevents cache growth if an upstream response gets an unexpectedly long expiry. `ESI_REQUEST_TIMEOUT_MS` defaults to `30000` and bounds individual ESI HTTP requests. See `docs/RETENTION.md` for the full bounded-storage table.
+Each daily backup holds the live data of `lp.db` without its free pages: 666 MB on a production copy in December 2026. At the default `BACKUP_RETENTION_DAYS=30`, plan for about 20 GB in `./backups`. Backups written by versions before December 2026 were full 1.17 GB file copies; they rotate out as new backups arrive. `ESI_CACHE_MAX_ROWS` defaults to `20000` and prevents cache growth if an upstream response gets an unexpectedly long expiry. `ESI_REQUEST_TIMEOUT_MS` defaults to `30000` and bounds individual ESI HTTP requests. See `docs/RETENTION.md` for the full bounded-storage table.
 
 ## Initial Bootstrap
 
@@ -120,6 +120,7 @@ esi-prices-hot       every 15 minutes
 compute-debounced    every 2 minutes (recomputes only when data changed)
 fetcher-catch-up     hourly at minute 25, except 11:25
 esi-prices-cold      hourly at minute 53
+killmail-retention   daily at 04:41
 snapshot             daily at 11:51
 sde-refresh          daily at 12:03
 esi-lp               daily at 12:09
@@ -127,10 +128,11 @@ esi-adjusted-prices  daily at 12:13
 esi-history          daily at 12:17
 killmails            daily at 12:37
 esi-contracts        daily at 13:07
-vacuum               monthly at 03:13 on the 1st
 ```
 
-`fetcher-catch-up` reruns one of the five daily fetchers (`esi-lp`, `esi-adjusted-prices`, `esi-history`, `killmails`, `esi-contracts`) when its last run failed or its slot passed without a successful run, and reruns `killmails` while days in its window are due. It takes the same per-job lock as the scheduled run and logs `catch_up_skip` when that run is still going; the startup warmup takes the same locks and logs `warmup_skip`. A job that starts more than a second after its slot logs `late` with `late_ms`. A slot dropped because the process was blocked for more than 10 minutes logs `missed`. For a daily fetcher the next catch-up reruns it within the hour. `esi-prices-hot` and `esi-prices-cold` run again at their next 15-minute or hourly slot. A missed `snapshot`, `sde-refresh` or `vacuum` waits for its next slot: the next day, or the next month for `vacuum`.
+`fetcher-catch-up` reruns one of the five daily fetchers (`esi-lp`, `esi-adjusted-prices`, `esi-history`, `killmails`, `esi-contracts`) when its last run failed or its slot passed without a successful run, and reruns `killmails` while days in its window are due. It takes the same per-job lock as the scheduled run and logs `catch_up_skip` when that run is still going; the startup warmup takes the same locks and logs `warmup_skip`. A job that starts more than a second after its slot logs `late` with `late_ms`. A slot dropped because the process was blocked for more than 10 minutes logs `missed`. For a daily fetcher the next catch-up reruns it within the hour. The catch-up also reruns `snapshot` (the database backup) when the last backup failed, today's 11:51 slot passed without one, or none was ever recorded, so the first start of a new deployment takes a backup within the hour. `esi-prices-hot` and `esi-prices-cold` run again at their next 15-minute or hourly slot. A missed `sde-refresh` waits for the next day. A missed `killmail-retention` needs no catch-up: the next day's run deletes everything before its cutoff, and the table holds one day more until then.
+
+`killmail-retention` deletes killmails from before the first day of the 90-day window, with their `killmail_items` rows and every fit whose last killmail they were, 1,000 killmails per transaction with a 10 ms pause between transactions. It logs `pruned` with the counts. The first run after an upgrade deletes the backlog: on a copy of the production database on 2026-12-03 that was 321,406 killmails, 2.17 million item rows and 99,512 fits in 322 transactions, about 15 s in total, with no transaction longer than about 50 ms. Later runs delete about one day of kills. There is no VACUUM job; `docs/RETENTION.md` explains why and what the database file size does instead.
 
 `killmails` keeps the last `KILLMAILS_WINDOW_DAYS` (default and maximum 90) archive days complete, reading at most 7 due days per run, newest first. The older `KILLMAILS_BACKFILL_DAYS` is no longer read: it meant days back per run, and an older `.env.example` set it to 1. If it is still set in the stack, the fetcher logs `retired_env_ignored` and carries on with the 90-day window; remove it when convenient. Progress is in the `killmail_days` table. A day EVE-Ref has not published stays `pending` and every run asks for it again. After three 404s for a day that ended more than seven days ago it becomes `missing`: it is listed in the fetcher's `last_warning_msg` on every run and asked for once a day until it leaves the 90-day window. A download error (5xx, dropped connection, corrupt archive) fails the run and keeps the day `pending`. The next run retries it; after a second error the day waits 2 hours, then 4, 8 and 16, then a day between tries:
 

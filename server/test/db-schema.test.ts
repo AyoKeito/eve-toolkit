@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate, calcColumnNames } from "../src/db.js";
@@ -190,6 +193,7 @@ test("migration adds 28-day volume cache column before indexing existing calc ta
   assert.ok(calcColumns.has("avg_daily_volume_28d"));
   assert.equal(calcColumns.has("avg_daily_volume_30d"), false);
   assert.ok(schemaObjectNames(db, "index").has("idx_calc_volume"));
+  assert.equal(schemaObjectNames(db, "table").has("calc_prev"), false, "the legacy calc_prev table is dropped");
 
   db.close();
 });
@@ -216,12 +220,11 @@ test("migration back-fills every calc column from the single source of truth on 
 
   migrate(db);
 
-  for (const table of ["calc", "calc_prev"]) {
-    const cols = columnNames(db, table);
-    for (const name of calcColumnNames) {
-      assert.ok(cols.has(name), `${table} is missing ${name} after migration`);
-    }
+  const cols = columnNames(db, "calc");
+  for (const name of calcColumnNames) {
+    assert.ok(cols.has(name), `calc is missing ${name} after migration`);
   }
+  assert.equal(schemaObjectNames(db, "table").has("calc_prev"), false);
 
   db.close();
 });
@@ -267,11 +270,10 @@ test("migration renames 30-day history and calc columns to 28-day columns", () =
   assert.equal(historyColumns.has("median_price_30d"), false);
   assert.equal(historyColumns.has("max_price_30d"), false);
 
-  for (const table of ["calc", "calc_prev"]) {
-    const calcColumns = columnNames(db, table);
-    assert.ok(calcColumns.has("avg_daily_volume_28d"));
-    assert.equal(calcColumns.has("avg_daily_volume_30d"), false);
-  }
+  const calcColumns = columnNames(db, "calc");
+  assert.ok(calcColumns.has("avg_daily_volume_28d"));
+  assert.equal(calcColumns.has("avg_daily_volume_30d"), false);
+  assert.equal(schemaObjectNames(db, "table").has("calc_prev"), false);
 
   assert.deepEqual(db.prepare("SELECT avg_daily_volume_28d, median_price_28d, max_price_28d FROM history").get(), {
     avg_daily_volume_28d: 123,
@@ -279,7 +281,6 @@ test("migration renames 30-day history and calc columns to 28-day columns", () =
     max_price_28d: 789
   });
   assert.equal(db.prepare("SELECT avg_daily_volume_28d FROM calc").pluck().get(), 321);
-  assert.equal(db.prepare("SELECT avg_daily_volume_28d FROM calc_prev").pluck().get(), 654);
   const indexSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_calc_volume'").pluck().get() as
     | string
     | null;
@@ -310,4 +311,139 @@ test("migration adds fetcher_status.last_warning_msg to an existing table and ke
   ]);
 
   db.close();
+});
+
+test("migration drops calc_prev and the duplicate indexes, keeping the rows of the tables they were on", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // The state of production before this change: calc_prev holding yesterday's calc, and two
+  // indexes that duplicated a primary key.
+  const calcColumns = (db.prepare("PRAGMA table_info(calc)").all() as Array<{ name: string; type: string }>)
+    .map((column) => `${column.name} ${column.type}`)
+    .join(", ");
+  db.exec(`
+    CREATE TABLE calc_prev(${calcColumns});
+    CREATE INDEX idx_killmail_items_km ON killmail_items(killmail_id);
+    CREATE INDEX idx_prices_book_type_side_rank ON prices_book(type_id, side, rank);
+    CREATE INDEX idx_calc_default_filter ON calc(risk_tier, isk_per_lp_instant DESC);
+    INSERT INTO killmails(killmail_id, killmail_time, fit_hash, ingested_at)
+      VALUES (135741030, '2026-11-25T00:01:07Z', 'ca664da195bba70336afde61aea7ca69fdd297d6', '2026-11-26T12:37:40.000Z');
+    INSERT INTO killmail_items(killmail_id, flag, type_id, quantity) VALUES (135741030, 27, 448, 1), (135741030, 19, 527, 1);
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+      VALUES (34, 'sell', 0, 6823445932, 4.12, 1250000, 60003760, 30000142, 1);
+  `);
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => logs.push(line);
+  try {
+    migrate(db);
+  } finally {
+    console.log = originalLog;
+  }
+
+  assert.equal(schemaObjectNames(db, "table").has("calc_prev"), false);
+  const indexes = schemaObjectNames(db, "index");
+  for (const name of ["idx_killmail_items_km", "idx_prices_book_type_side_rank", "idx_calc_default_filter"]) {
+    assert.equal(indexes.has(name), false, `${name} must be dropped`);
+  }
+  assert.equal(db.prepare("SELECT COUNT(*) FROM killmail_items").pluck().get(), 2);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM prices_book").pluck().get(), 1);
+  const event = logs.map((line) => JSON.parse(line) as { event?: string; objects?: string[] }).find((entry) => entry.event === "retired_schema_dropped");
+  assert.deepEqual(event?.objects?.sort(), ["calc_prev", "idx_calc_default_filter", "idx_killmail_items_km", "idx_prices_book_type_side_rank"]);
+  db.close();
+});
+
+test("every query on the tables that lost an index still finds its rows through an index", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // The queries the code runs (market-snapshot.ts, offer-calc.ts, esi-prices.ts, killmails.ts,
+  // killmail-retention.ts). Each plan step must use an index: no full scan, no sort.
+  const queries: Array<[string, string, number]> = [
+    ["market snapshot book", "SELECT type_id, side, price, qty, order_id, location_id, system_id, is_jita44 FROM prices_book ORDER BY type_id, side, rank", 0],
+    ["offer calc book", "SELECT price, qty, order_id, location_id, system_id, is_jita44 FROM prices_book WHERE type_id=? AND side=? ORDER BY rank", 2],
+    ["price fetch delete", "DELETE FROM prices_book WHERE type_id=?", 1],
+    ["killmail items by killmail", "SELECT * FROM killmail_items WHERE killmail_id = ?", 1],
+    ["retention item delete", "DELETE FROM killmail_items WHERE killmail_id = ?", 1],
+    ["retention killmail delete (with the cascade check)", "DELETE FROM killmails WHERE killmail_id = ?", 1],
+    ["retention batch pick", "SELECT killmail_id, fit_hash FROM killmails WHERE killmail_time < ? ORDER BY killmail_time LIMIT ?", 2],
+    ["retention orphan fit", "DELETE FROM fits WHERE fit_hash = ? AND NOT EXISTS (SELECT 1 FROM killmails WHERE fit_hash = ?)", 2]
+  ];
+  for (const [name, sql, parameters] of queries) {
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array.from({ length: parameters }, () => 1)) as Array<{ detail: string }>)
+      .map((row) => row.detail)
+      .filter((detail) => /^(SCAN|SEARCH|USE TEMP)/.test(detail));
+    assert.ok(plan.length > 0, name);
+    for (const detail of plan) {
+      assert.match(detail, /USING (COVERING )?INDEX|USING INTEGER PRIMARY KEY/, `${name}: ${detail}`);
+      assert.doesNotMatch(detail, /TEMP B-TREE/, `${name}: ${detail}`);
+    }
+  }
+  db.close();
+});
+
+test("migration rebuilds idx_calc_fast_filters only while it still has the removed column", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.exec(`
+    DROP INDEX idx_calc_fast_filters;
+    ALTER TABLE calc ADD COLUMN all_sell_legs_jita44 INTEGER;
+    CREATE INDEX idx_calc_fast_filters ON calc(access_risk_tier, all_sell_legs_jita44, isk_per_lp_instant DESC);
+  `);
+  migrate(db);
+  const indexSql = () => db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_calc_fast_filters'").pluck().get() as string;
+  assert.doesNotMatch(indexSql(), /all_sell_legs_jita44/);
+  assert.match(indexSql(), /has_manufactured_bpc/);
+
+  // Current already: nothing is dropped or rebuilt.
+  const schemaVersion = db.pragma("schema_version", { simple: true });
+  migrate(db);
+  assert.equal(db.pragma("schema_version", { simple: true }), schemaVersion);
+  db.close();
+});
+
+test("opening a current database writes nothing, so it never waits for another process's write lock", () => {
+  // Every CLI command and container start runs migrate. It used to drop and rebuild
+  // idx_calc_fast_filters and rewrite every corporation row each time, which took the write
+  // lock: a CLI started during a fetch waited for it, and the open itself cost seconds.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-migrate-"));
+  const file = path.join(dir, "lp.db");
+  try {
+    const setup = new Database(file);
+    setup.pragma("journal_mode = WAL");
+    migrate(setup);
+    setup.exec(`
+      INSERT INTO corporations(corp_id, name, faction_id, hq_station_id, risk_tier, access_risk_tier, lp_source_tier, has_lp_store)
+      VALUES (1000002, 'CBD Corporation', 500001, 60000004, 'HIGHSEC', 'HIGHSEC', 'STANDARD', 1),
+             (1000125, 'CONCORD', 500006, 60012316, 'HIGHSEC', 'HIGHSEC', 'STANDARD', 1);
+      INSERT INTO npc_agents(agent_id, name, corp_id, station_id, system_id, level, division_id, agent_type_id, is_locator, in_space)
+      VALUES (3008416, 'Antaken Kamola', 1000002, 60000004, 30002780, 4, 24, 2, 0, 0);
+    `);
+    migrate(setup); // settles the derived flags once
+    setup.close();
+
+    const observer = new Database(file);
+    const writer = new Database(file);
+    const opener = new Database(file);
+    try {
+      const schemaVersion = observer.pragma("schema_version", { simple: true });
+      const dataVersion = observer.pragma("data_version", { simple: true });
+      // Another process mid-write (a fetcher's transaction).
+      writer.prepare("BEGIN IMMEDIATE").run();
+      opener.pragma("busy_timeout = 0");
+      opener.pragma("foreign_keys = ON");
+
+      migrate(opener);
+
+      writer.prepare("ROLLBACK").run();
+      assert.equal(observer.pragma("data_version", { simple: true }), dataVersion, "migrate committed a write");
+      assert.equal(observer.pragma("schema_version", { simple: true }), schemaVersion);
+      assert.equal(opener.prepare("SELECT lp_source_tier FROM corporations WHERE corp_id = 1000125").pluck().get(), "SPECIAL");
+    } finally {
+      observer.close();
+      writer.close();
+      opener.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

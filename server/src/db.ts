@@ -16,7 +16,7 @@ interface CalcColumn {
   /** SQLite column definition (everything after the column name in the DDL). */
   definition: string;
   /**
-   * Base columns are part of the original `calc`/`calc_prev` schema and cannot be
+   * Base columns are part of the original `calc` schema and cannot be
    * added by `ALTER TABLE ADD COLUMN` (a PRIMARY KEY, or NOT NULL with no usable
    * default), so they appear in the CREATE TABLE DDL only and are skipped by the
    * column back-fill migration. Every other column is both created and migrated
@@ -64,7 +64,7 @@ const calcColumnDefs: CalcColumn[] = [
   { name: "computed_at", definition: "TEXT NOT NULL", base: true }
 ];
 
-/** Names of all `calc`/`calc_prev` columns, in DDL order. Exported for schema tests. */
+/** Names of all `calc` columns, in DDL order. Exported for schema tests. */
 export const calcColumnNames: readonly string[] = calcColumnDefs.map((column) => column.name);
 
 export function nowIso(): string {
@@ -88,7 +88,13 @@ export function openDb(dbPath = loadConfig().dbPath): Db {
   return db;
 }
 
+/**
+ * Bring the schema up to date. Every step checks the database first and writes only when
+ * something is out of date, so opening a current database (every container start and every CLI
+ * command) commits nothing and never waits for the write lock another process holds.
+ */
 export function migrate(db: Db): void {
+  dropRetiredSchema(db);
   migratePricesBook(db);
   migrateHistoryWindowColumns(db);
 
@@ -419,7 +425,6 @@ export function migrate(db: Db): void {
     );
 
     CREATE TABLE IF NOT EXISTS calc(${calcColumns});
-    CREATE TABLE IF NOT EXISTS calc_prev(${calcColumns});
 
     CREATE TABLE IF NOT EXISTS kv(
       key TEXT PRIMARY KEY,
@@ -452,6 +457,14 @@ export function migrate(db: Db): void {
       body TEXT NOT NULL,
       headers_json TEXT,
       updated_at TEXT NOT NULL
+    );
+
+    -- ESI Expires of responses whose body is not kept (lib/esi.ts, store: "expires-only"): the
+    -- bulk market-order pages. A request for one of these URLs before expires_at waits for it.
+    -- Rows are deleted once expired, after every fetcher run.
+    CREATE TABLE IF NOT EXISTS esi_expires(
+      cache_key TEXT PRIMARY KEY,
+      expires_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS mission_arcs(
@@ -577,7 +590,6 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_offer_market_types_type ON offer_market_types(type_id, role);
     CREATE INDEX IF NOT EXISTS idx_offer_market_types_offer ON offer_market_types(offer_id);
     CREATE INDEX IF NOT EXISTS idx_prices_rank_hot ON prices(rank_hot);
-    CREATE INDEX IF NOT EXISTS idx_prices_book_type_side_rank ON prices_book(type_id, side, rank);
     CREATE INDEX IF NOT EXISTS idx_calc_instant ON calc(isk_per_lp_instant DESC, offer_id);
     CREATE INDEX IF NOT EXISTS idx_calc_patient ON calc(isk_per_lp_patient DESC, offer_id);
     CREATE INDEX IF NOT EXISTS idx_calc_roi ON calc(roi_instant DESC, offer_id);
@@ -600,7 +612,6 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_killmails_time ON killmails(killmail_time);
     CREATE INDEX IF NOT EXISTS idx_killmails_fit ON killmails(fit_hash);
     CREATE INDEX IF NOT EXISTS idx_killmails_ship ON killmails(victim_ship_type_id);
-    CREATE INDEX IF NOT EXISTS idx_killmail_items_km ON killmail_items(killmail_id);
     CREATE INDEX IF NOT EXISTS idx_fits_ship ON fits(ship_type_id);
   `);
 
@@ -621,8 +632,8 @@ export function migrate(db: Db): void {
   ensureColumn(db, "missions", "objective_notes", "TEXT");
   ensureColumn(db, "contracts", "fit_hash", "TEXT");
   ensureColumn(db, "contracts", "fit_ship_type_id", "INTEGER");
-  ensureCalcColumns(db, "calc");
-  ensureCalcColumns(db, "calc_prev");
+  ensureCalcColumns(db);
+  dropLegacyCalcFastFiltersIndex(db);
   db.exec(`
     -- Indexes on migrated (ensureColumn) columns must be created AFTER the columns exist on an
     -- already-populated prod DB — hence this second exec, after the contracts fit_* back-fill above.
@@ -632,10 +643,6 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_corporations_earnable_lp_source ON corporations(has_earnable_lp_source, corp_id);
     CREATE INDEX IF NOT EXISTS idx_corporations_level5_agent ON corporations(has_level5_agent, corp_id);
     CREATE INDEX IF NOT EXISTS idx_corporations_l4_l5_security_agent ON corporations(has_l4_l5_security_agent, corp_id);
-    DROP INDEX IF EXISTS idx_calc_default_filter;
-    -- Rebuild without the dropped all_sell_legs_jita44 column: an existing prod index
-    -- created with it would otherwise survive the IF NOT EXISTS below untouched.
-    DROP INDEX IF EXISTS idx_calc_fast_filters;
     CREATE INDEX IF NOT EXISTS idx_calc_fast_filters ON calc(
       access_risk_tier,
       lp_source_tier,
@@ -647,13 +654,18 @@ export function migrate(db: Db): void {
     );
     CREATE INDEX IF NOT EXISTS idx_calc_volume ON calc(avg_daily_volume_28d DESC, offer_id);
   `);
-  db.prepare("UPDATE corporations SET lp_source_tier='STANDARD' WHERE lp_source_tier IS NULL OR lp_source_tier=''").run();
-  if (addedCorpAccessRisk) {
-    db.prepare("UPDATE corporations SET access_risk_tier=risk_tier").run();
-  } else {
-    db.prepare("UPDATE corporations SET access_risk_tier=risk_tier WHERE access_risk_tier IS NULL OR access_risk_tier=''").run();
-  }
-  db.prepare("UPDATE corporations SET lp_source_tier='SPECIAL' WHERE corp_id IN (1000125, 1000137) OR name IN ('CONCORD', 'DED')").run();
+  deleteCachedBulkOrderPages(db);
+  updateCorporationsWhere(db, "lp_source_tier='STANDARD'", "lp_source_tier IS NULL OR lp_source_tier=''");
+  updateCorporationsWhere(
+    db,
+    "access_risk_tier=risk_tier",
+    addedCorpAccessRisk ? "1=1" : "access_risk_tier IS NULL OR access_risk_tier=''"
+  );
+  updateCorporationsWhere(
+    db,
+    "lp_source_tier='SPECIAL'",
+    "(corp_id IN (1000125, 1000137) OR name IN ('CONCORD', 'DED')) AND lp_source_tier != 'SPECIAL'"
+  );
   syncEarnableLpSourceFlags(db);
   // Prefer agent flags derived from imported SDE agent rows; the static reference lists only
   // cover fresh databases that have not imported npc_agents yet. Without this guard a process
@@ -664,13 +676,96 @@ export function migrate(db: Db): void {
   }
 }
 
-function syncEarnableLpSourceFlags(db: Db): void {
-  const rows = db.prepare("SELECT corp_id FROM corporations").all() as Array<{ corp_id: number }>;
-  const update = db.prepare("UPDATE corporations SET has_earnable_lp_source=? WHERE corp_id=?");
+/**
+ * Schema objects this code no longer uses, dropped by the first open that finds them:
+ * - calc_prev: a full daily copy of calc (about 124 MB) that nothing read;
+ * - idx_calc_default_filter: replaced by idx_calc_fast_filters long ago;
+ * - idx_killmail_items_km: duplicated the leading column of killmail_items' primary key,
+ *   which serves every lookup by killmail_id;
+ * - idx_prices_book_type_side_rank: duplicated prices_book's primary key (type_id, side, rank).
+ * On a production copy the four drops took about 0.2 s together.
+ */
+const retiredSchemaObjects: ReadonlyArray<{ type: "table" | "index"; name: string }> = [
+  { type: "table", name: "calc_prev" },
+  { type: "index", name: "idx_calc_default_filter" },
+  { type: "index", name: "idx_killmail_items_km" },
+  { type: "index", name: "idx_prices_book_type_side_rank" }
+];
+
+function schemaObjectExists(db: Db, type: "table" | "index", name: string): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type=? AND name=?").get(type, name) !== undefined;
+}
+
+function dropRetiredSchema(db: Db): void {
+  const present = retiredSchemaObjects.filter((object) => schemaObjectExists(db, object.type, object.name));
+  if (present.length === 0) return;
+  const started = Date.now();
+  for (const object of present) db.exec(`DROP ${object.type.toUpperCase()} ${object.name}`);
+  console.log(
+    JSON.stringify({
+      component: "db",
+      event: "retired_schema_dropped",
+      objects: present.map((object) => object.name),
+      duration_ms: Date.now() - started
+    })
+  );
+}
+
+/**
+ * idx_calc_fast_filters once included the removed all_sell_legs_jita44 column. Such an index
+ * would survive the CREATE INDEX IF NOT EXISTS untouched, so it is dropped here and rebuilt by
+ * the CREATE that follows. The current index is left alone.
+ */
+function dropLegacyCalcFastFiltersIndex(db: Db): void {
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_calc_fast_filters'").pluck().get() as
+    | string
+    | null
+    | undefined;
+  if (sql?.includes("all_sell_legs_jita44")) db.exec("DROP INDEX idx_calc_fast_filters");
+}
+
+/**
+ * The cold price fetch used to cache every bulk order page of The Forge in esi_cache (about
+ * 81 MB per hourly run, never read again). It now keeps only their Expires (esi_expires), so
+ * any bulk page still cached is deleted once. Per-type order pages (…&type_id=…) stay cached.
+ * Must match the URL fetchers/esi-prices.ts builds; server/test/esi-prices.test.ts checks it.
+ */
+export const bulkOrderPageCacheKeyPrefix =
+  "https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=";
+
+function deleteCachedBulkOrderPages(db: Db): void {
+  // Keys from the prefix up to (not including) the prefix with its last character raised by
+  // one ("page>"): exactly the keys that start with the prefix, found through the primary key.
+  const upper = `${bulkOrderPageCacheKeyPrefix.slice(0, -1)}${String.fromCharCode(bulkOrderPageCacheKeyPrefix.charCodeAt(bulkOrderPageCacheKeyPrefix.length - 1) + 1)}`;
+  const range = "cache_key >= ? AND cache_key < ?";
+  if (db.prepare(`SELECT 1 FROM esi_cache WHERE ${range} LIMIT 1`).get(bulkOrderPageCacheKeyPrefix, upper) === undefined) return;
+  const removed = db.prepare(`DELETE FROM esi_cache WHERE ${range}`).run(bulkOrderPageCacheKeyPrefix, upper).changes;
+  console.log(JSON.stringify({ component: "db", event: "bulk_order_pages_uncached", rows: removed }));
+}
+
+/** UPDATE corporations, but only when a row needs it: an UPDATE that matches nothing still takes the write lock. */
+function updateCorporationsWhere(db: Db, set: string, where: string): void {
+  if (db.prepare(`SELECT 1 FROM corporations WHERE ${where} LIMIT 1`).get() === undefined) return;
+  db.prepare(`UPDATE corporations SET ${set} WHERE ${where}`).run();
+}
+
+/** Write `column` = desired value for the corporations whose stored value differs, in one transaction. */
+function syncCorpFlag(db: Db, column: string, desired: (corpId: number) => 0 | 1): void {
+  const rows = db.prepare(`SELECT corp_id, ${column} AS value FROM corporations`).all() as Array<{
+    corp_id: number;
+    value: number | null;
+  }>;
+  const changed = rows.filter((row) => row.value !== desired(row.corp_id));
+  if (changed.length === 0) return;
+  const update = db.prepare(`UPDATE corporations SET ${column}=? WHERE corp_id=?`);
   const tx = db.transaction(() => {
-    for (const row of rows) update.run(hasEarnableLpSource(row.corp_id) ? 1 : 0, row.corp_id);
+    for (const row of changed) update.run(desired(row.corp_id), row.corp_id);
   });
   tx();
+}
+
+function syncEarnableLpSourceFlags(db: Db): void {
+  syncCorpFlag(db, "has_earnable_lp_source", (corpId) => (hasEarnableLpSource(corpId) ? 1 : 0));
 }
 
 /**
@@ -693,12 +788,8 @@ export function syncAgentDerivedCorpFlags(db: Db): boolean {
 }
 
 function syncBooleanCorpFlag(db: Db, column: string, corpIds: Iterable<number>): void {
-  const update = db.prepare(`UPDATE corporations SET ${column}=1 WHERE corp_id=?`);
-  const tx = db.transaction(() => {
-    db.prepare(`UPDATE corporations SET ${column}=0`).run();
-    for (const corpId of corpIds) update.run(corpId);
-  });
-  tx();
+  const flagged = new Set(corpIds);
+  syncCorpFlag(db, column, (corpId) => (flagged.has(corpId) ? 1 : 0));
 }
 
 function tableExists(db: Db, table: string): boolean {
@@ -739,7 +830,6 @@ function migrateHistoryWindowColumns(db: Db): void {
   renameColumnIfExists(db, "history", "median_price_30d", "median_price_28d");
   renameColumnIfExists(db, "history", "max_price_30d", "max_price_28d");
   renameColumnIfExists(db, "calc", "avg_daily_volume_30d", "avg_daily_volume_28d");
-  renameColumnIfExists(db, "calc_prev", "avg_daily_volume_30d", "avg_daily_volume_28d");
 }
 
 function renameColumnIfExists(db: Db, table: string, oldColumn: string, newColumn: string): boolean {
@@ -750,13 +840,13 @@ function renameColumnIfExists(db: Db, table: string, oldColumn: string, newColum
   return true;
 }
 
-function ensureCalcColumns(db: Db, table: "calc" | "calc_prev"): void {
+function ensureCalcColumns(db: Db): void {
   for (const column of calcColumnDefs) {
     if (column.base) continue;
-    const added = ensureColumn(db, table, column.name, column.definition);
+    const added = ensureColumn(db, "calc", column.name, column.definition);
     // access_risk_tier seeds from the older risk_tier column when first added.
     if (added && column.name === "access_risk_tier") {
-      db.prepare(`UPDATE ${table} SET access_risk_tier=risk_tier`).run();
+      db.prepare("UPDATE calc SET access_risk_tier=risk_tier").run();
     }
   }
 }

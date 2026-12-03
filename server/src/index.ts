@@ -33,6 +33,7 @@ import { registerBurnerRoutes } from "./api/burners.js";
 import { startScheduler } from "./jobs/scheduler.js";
 import { reimportSdeIfImporterChanged } from "./fetchers/sde.js";
 import { startEventLoopMonitor } from "./lib/event-loop-monitor.js";
+import { exitAfterClose, exitOnAppLockLost, type RuntimeShutdownDeps, type ShutdownReason } from "./lib/runtime-shutdown.js";
 
 const config = loadConfig({ requireAdminToken: true, requireEsiIdentity: true });
 const siteOrigin = config.appUrl.replace(/\/+$/, "");
@@ -46,8 +47,11 @@ const sitemapUrls = [
   `${siteOrigin}/agents/`
 ];
 let appLock: AppLockHandle;
+// Another runtime owns data/app.lock now (app-lock.ts logged lock_lost): stop instead of running
+// a second scheduler on the same database. Exits at once until the graceful shutdown below exists.
+let onAppLockLost = (): void => process.exit(1);
 try {
-  appLock = await acquireAppLock({ appRoot: rootDir, dbPath: config.dbPath });
+  appLock = await acquireAppLock({ appRoot: rootDir, dbPath: config.dbPath, onLost: () => onAppLockLost() });
 } catch (error) {
   if (error instanceof AppLockBusyError) {
     console.error(
@@ -345,7 +349,6 @@ startEventLoopMonitor();
 const scheduler = startScheduler(db, config.dbPath);
 
 let shuttingDown = false;
-type ShutdownReason = NodeJS.Signals | "unhandledRejection" | "uncaughtException";
 
 const close = async (signal: ShutdownReason): Promise<void> => {
   if (shuttingDown) return;
@@ -361,23 +364,21 @@ const close = async (signal: ShutdownReason): Promise<void> => {
   }
 };
 
-function exitAfterClose(signal: ShutdownReason, exitCode: number): void {
-  void close(signal).then(
-    () => process.exit(exitCode),
-    (error: unknown) => {
-      app.log.error({ err: error, signal }, "shutdown failed");
-      process.exit(1);
-    }
-  );
-}
+const shutdown: RuntimeShutdownDeps = {
+  close,
+  exit: (code) => process.exit(code),
+  logCloseFailure: (error, signal) => app.log.error({ err: error, signal }, "shutdown failed")
+};
 
 function handleSignal(signal: NodeJS.Signals): void {
-  exitAfterClose(signal, 0);
+  void exitAfterClose(shutdown, signal, 0);
 }
+
+onAppLockLost = exitOnAppLockLost(shutdown);
 
 function handleFatal(signal: "unhandledRejection" | "uncaughtException", error: unknown): void {
   app.log.error({ err: error, signal }, "fatal process error");
-  exitAfterClose(signal, 1);
+  void exitAfterClose(shutdown, signal, 1);
 }
 
 process.once("SIGINT", handleSignal);

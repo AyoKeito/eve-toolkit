@@ -312,9 +312,19 @@ function bucketKnownOrders(ordersByType: Map<number, EsiOrder[]>, knownTypeIds: 
   }
 }
 
+/** One page of The Forge's whole order book (no type_id). db.ts bulkOrderPageCacheKeyPrefix matches these URLs. */
+export function regionBulkOrdersPath(page: number): string {
+  return `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=${page}`;
+}
+
+/**
+ * Bulk pages are read once an hour and expire within 5 minutes, so a stored body would never be
+ * read again: only their Expires is kept ("expires-only"), which still stops a second read
+ * before ESI refreshes the book. Per-type pages (fetchAllOrderPages) keep the default cache.
+ */
 async function fetchRegionBulkPage(esi: EsiClient, page: number): Promise<{ rows: EsiOrder[]; xPages: number | null }> {
-  const url = `/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=${page}`;
-  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url);
+  const url = regionBulkOrdersPath(page);
+  const { data: rows, xPages } = await esi.getJsonWithMeta<EsiOrder[] | null>(url, { store: "expires-only" });
   // A null page would silently drop every order on it, so the bulk read fails instead.
   if (rows === null) throw new EsiEmptyBodyError(url);
   return { rows, xPages };
@@ -384,6 +394,7 @@ function logFetchPrices(tier: Tier, result: FetchPricesResult, stats: EsiClientS
       db_ms: result.dbMs,
       net_ms: stats.network_ms,
       backoff_ms: stats.backoff_ms,
+      expires_wait_ms: stats.expires_wait_ms,
       cache_hits: stats.cache_hits,
       network_requests: stats.network_requests,
       retry_count: stats.retry_count,
@@ -436,7 +447,15 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
       logFetchPrices(
         tier,
         { count: 0, dbMs: 0, pagesTotal: 0, strategy: bulk ? "region-bulk" : "per-type", skippedTypeIds: [] },
-        { cache_hits: 0, network_requests: 0, network_ms: 0, backoff_ms: 0, retry_count: 0, transport_retries: 0 },
+        {
+          cache_hits: 0,
+          network_requests: 0,
+          network_ms: 0,
+          backoff_ms: 0,
+          retry_count: 0,
+          transport_retries: 0,
+          expires_wait_ms: 0
+        },
         startedAt
       );
       return 0;

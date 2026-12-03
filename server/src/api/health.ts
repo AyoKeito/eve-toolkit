@@ -1,10 +1,23 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { countRows, type Db } from "../db.js";
 import { loadConfig } from "../config.js";
 import { apiReadRateLimit } from "../lib/cors.js";
 import { setHealthCacheHeaders } from "../lib/api-cache-headers.js";
 import { readLastCloudflarePurge } from "../lib/cloudflare-purge.js";
+import { readBackupStatus } from "../jobs/snapshot.js";
+
+/**
+ * The daily backup runs at 11:51 UTC and the hourly catch-up reruns a missed or failed one, so
+ * the newest successful backup is normally under 25 hours old.
+ */
+export const backupMaxAgeMs = 26 * 60 * 60 * 1000;
+
+/** Absolute paths in an error message reduced to their file name: /api/health is public. */
+function withoutDirectories(message: string | null): string | null {
+  return message === null ? null : message.replace(/(?:\/[^\s/:;,'"()]+)+\/([^\s/:;,'"()]+)/g, "$1");
+}
 
 const requiredFetchers = [
   { name: "esi-lp", maxAgeMs: 48 * 60 * 60 * 1000 },
@@ -74,6 +87,19 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
     const cloudflarePurge = readLastCloudflarePurge(db);
     if (cloudflarePurge?.status === "error") issues.push("cloudflare_purge_failed");
 
+    // null until the first backup attempt (the hourly catch-up makes one within the hour).
+    const backup = readBackupStatus(db);
+    if (backup) {
+      const lastSuccessMs = backup.last_success_at === null ? null : Date.parse(backup.last_success_at);
+      const lastErrorMs = backup.last_error_at === null ? null : Date.parse(backup.last_error_at);
+      if (lastErrorMs !== null && (lastSuccessMs === null || lastErrorMs > lastSuccessMs)) issues.push("backup_failed");
+      if (lastSuccessMs !== null && (!Number.isFinite(lastSuccessMs) || now - lastSuccessMs > backupMaxAgeMs)) {
+        issues.push("stale_backup");
+      }
+      // The backup was written, but old ones could not be deleted: backups/ grows until fixed.
+      if (backup.rotation_error !== null) issues.push("backup_rotation_failed");
+    }
+
     return {
       status: issues.length > 0 ? "degraded" : "ok",
       issues,
@@ -81,6 +107,19 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
       db_size_mb: Number(dbSizeMb.toFixed(2)),
       last_full_compute: lastFullCompute.computed_at,
       cloudflare_purge: cloudflarePurge,
+      // The file name only: the endpoint is public and the directory is an internal detail.
+      backup: backup
+        ? {
+            last_attempt_at: backup.last_attempt_at,
+            last_success_at: backup.last_success_at,
+            last_error_at: backup.last_error_at,
+            last_error: withoutDirectories(backup.last_error),
+            file: backup.path === null ? null : path.basename(backup.path),
+            bytes: backup.bytes,
+            duration_ms: backup.duration_ms,
+            rotation_error: withoutDirectories(backup.rotation_error)
+          }
+        : null,
       sde: sde ?? null
     };
   });

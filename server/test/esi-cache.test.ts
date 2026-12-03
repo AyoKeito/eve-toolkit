@@ -327,3 +327,80 @@ test("cleanupExpiredEsiCache caps rows by removing the earliest expirations firs
     db.close();
   }
 });
+
+test("ESI client with store:'expires-only' keeps no body but waits for the recorded Expires before asking again", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = testAppUrl;
+  const page = "/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=1";
+  // HTTP dates have whole seconds: this Expires is 1-2 s away.
+  const expires = new Date(Math.floor(Date.now() / 1000) * 1000 + 2000);
+  const calls: number[] = [];
+  const fetchImpl: typeof fetch = async () => {
+    calls.push(Date.now());
+    return new Response(
+      JSON.stringify([{ order_id: 6823445932, type_id: 34, is_buy_order: false, price: 4.12, volume_remain: 1_250_000, location_id: 60003760, system_id: 30000142 }]),
+      { status: 200, headers: { expires: expires.toUTCString(), "x-pages": "317" } }
+    );
+  };
+
+  try {
+    const client = createEsiClient(db, { fetchImpl });
+    const first = await client.getJsonWithMeta<unknown[]>(page, { store: "expires-only" });
+    assert.equal(first.data.length, 1);
+    assert.equal(first.xPages, 317);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM esi_cache").pluck().get(), 0, "the page body is not stored");
+    assert.equal(
+      db.prepare("SELECT expires_at FROM esi_expires WHERE cache_key = ?").pluck().get(`https://esi.evetech.net${page}`),
+      expires.toISOString()
+    );
+
+    // Asked again at once (a manual cold fetch right after the scheduled one): ESI would serve the
+    // same cached data, so the request waits for Expires instead of re-downloading it early.
+    await client.getJsonWithMeta<unknown[]>(page, { store: "expires-only" });
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1]! >= expires.getTime(), `second request at ${calls[1]} came before Expires ${expires.getTime()}`);
+    assert.ok(client.getStats().expires_wait_ms > 0);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM esi_cache").pluck().get(), 0);
+  } finally {
+    restoreEnv("CONTACT_EMAIL", originalContactEmail);
+    restoreEnv("APP_URL", originalAppUrl);
+    db.close();
+  }
+});
+
+test("ESI client refuses an expires-only request whose recorded Expires is implausibly far away", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const url = "https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=2";
+  db.prepare("INSERT INTO esi_expires(cache_key, expires_at) VALUES (?, ?)").run(url, new Date(Date.now() + 60 * 60 * 1000).toISOString());
+  let calls = 0;
+  const fetchImpl: typeof fetch = async () => {
+    calls += 1;
+    return new Response("[]", { status: 200 });
+  };
+  try {
+    await assert.rejects(createEsiClient(db, { fetchImpl }).getJsonWithMeta(url, { store: "expires-only" }), /not re-requesting it before then/);
+    assert.equal(calls, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("cleanupExpiredEsiCache also deletes expired Expires records", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const now = new Date("2026-12-03T12:00:00Z");
+  const insert = db.prepare("INSERT INTO esi_expires(cache_key, expires_at) VALUES (?, ?)");
+  insert.run("https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=1", "2026-12-03T11:55:00.000Z");
+  insert.run("https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=2", "2026-12-03T12:04:00.000Z");
+
+  assert.equal(cleanupExpiredEsiCache(db, now), 1);
+  assert.deepEqual(db.prepare("SELECT cache_key FROM esi_expires").pluck().all(), [
+    "https://esi.evetech.net/latest/markets/10000002/orders/?datasource=tranquility&order_type=all&page=2"
+  ]);
+  db.close();
+});

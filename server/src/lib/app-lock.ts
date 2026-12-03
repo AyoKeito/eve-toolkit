@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { dataDir, rootDir } from "../config.js";
 import { writeFileAtomic } from "./fs-atomic.js";
+import { acquireLockDir, createLockDir, lockOwnerFile, ownerlessLockGraceMs, readLockOwner, releaseLockDir } from "./lock-dir.js";
+import { errorMessage } from "./parse.js";
 import { processExists, processStartTime } from "./process-check.js";
 
 const defaultStaleMs = 5 * 60 * 1000;
@@ -20,18 +22,37 @@ export interface AppLockOwner {
   token: string;
 }
 
+export interface AppLockLostEvent {
+  /** taken-over: owner.json now names another process. missing: owner.json stayed unreadable past the grace. */
+  reason: "taken-over" | "missing";
+  current_owner: AppLockOwner | null;
+}
+
 export interface AppLockOptions {
   appRoot?: string;
   dbPath?: string;
   heartbeatMs?: number;
   lockDir?: string;
   staleMs?: number;
+  /**
+   * How long a lock directory without a readable owner.json counts as held, and how long the
+   * heartbeat tolerates its own owner.json missing before reporting the lock lost. Defaults to
+   * ownerlessLockGraceMs; tests shorten it.
+   */
+  ownerlessGraceMs?: number;
+  /**
+   * Called once when the heartbeat finds the lock owned by another process or gone. The process
+   * is then a second runtime on the same data directory and should stop (index.ts exits).
+   */
+  onLost?: (event: AppLockLostEvent) => void;
 }
 
 export interface AppLockHandle {
   owner: AppLockOwner;
   heartbeat(): void;
   release(): void;
+  /** True once the heartbeat has found the lock owned by another process or gone. */
+  readonly lost: boolean;
 }
 
 export type AppLockTryResult =
@@ -49,32 +70,26 @@ function lockPath(lockDir?: string): string {
   return lockDir ?? path.join(dataDir, "app.lock");
 }
 
-function ownerPath(lockDir: string): string {
-  return path.join(lockDir, "owner.json");
-}
-
-function readOwner(lockDir: string): AppLockOwner | null {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(ownerPath(lockDir), "utf8")) as Partial<AppLockOwner>;
-    if (
-      typeof parsed.acquired_at === "string" &&
-      typeof parsed.heartbeat_at === "string" &&
-      typeof parsed.hostname === "string" &&
-      typeof parsed.pid === "number" &&
-      typeof parsed.app_root === "string" &&
-      typeof parsed.db_path === "string" &&
-      typeof parsed.token === "string"
-    ) {
-      return parsed as AppLockOwner;
-    }
-  } catch {
-    return null;
+function parseOwner(parsed: Record<string, unknown>): AppLockOwner | null {
+  if (
+    typeof parsed.acquired_at === "string" &&
+    typeof parsed.heartbeat_at === "string" &&
+    typeof parsed.hostname === "string" &&
+    typeof parsed.pid === "number" &&
+    typeof parsed.app_root === "string" &&
+    typeof parsed.db_path === "string" &&
+    typeof parsed.token === "string"
+  ) {
+    return parsed as unknown as AppLockOwner;
   }
   return null;
 }
 
-function ownerIsStale(owner: AppLockOwner | null, staleMs: number): boolean {
-  if (!owner) return true;
+function readOwner(lockDir: string): AppLockOwner | null {
+  return readLockOwner(lockDir, parseOwner);
+}
+
+function ownerIsStale(owner: AppLockOwner, staleMs: number): boolean {
   const heartbeatMs = Date.parse(owner.heartbeat_at);
   if (!Number.isFinite(heartbeatMs)) return true;
   if (Date.now() - heartbeatMs > staleMs) return true;
@@ -97,22 +112,69 @@ function ownerIsStale(owner: AppLockOwner | null, staleMs: number): boolean {
   return Boolean(owner.process_start_time && currentProcessStartTime && owner.process_start_time !== currentProcessStartTime);
 }
 
-function removeLockDir(lockDir: string): void {
-  fs.rmSync(lockDir, { recursive: true, force: true });
+function serializeOwner(owner: AppLockOwner): string {
+  return `${JSON.stringify(owner, null, 2)}\n`;
 }
 
 function writeOwner(lockDir: string, owner: AppLockOwner): void {
-  writeFileAtomic(ownerPath(lockDir), `${JSON.stringify(owner, null, 2)}\n`);
+  writeFileAtomic(path.join(lockDir, lockOwnerFile), serializeOwner(owner));
 }
 
-function createHandle(lockDir: string, owner: AppLockOwner, heartbeatMs: number): AppLockHandle {
+function createHandle(
+  lockDir: string,
+  owner: AppLockOwner,
+  heartbeatMs: number,
+  graceMs: number,
+  onLost?: AppLockOptions["onLost"]
+): AppLockHandle {
   let heartbeatTimer: NodeJS.Timeout | null = null;
+  let missingSinceMs: number | null = null;
+  let lost = false;
+
+  const stopHeartbeat = (): void => {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    heartbeatTimer = null;
+  };
+
+  const markLost = (reason: AppLockLostEvent["reason"], current: AppLockOwner | null): void => {
+    if (lost) return;
+    lost = true;
+    stopHeartbeat();
+    const { token: _token, ...currentPublic } = current ?? { token: "" };
+    console.error(
+      JSON.stringify({
+        component: "app-lock",
+        event: "lock_lost",
+        reason,
+        lock_dir: lockDir,
+        pid: owner.pid,
+        current_owner: current ? currentPublic : null
+      })
+    );
+    onLost?.({ reason, current_owner: current });
+  };
 
   const heartbeat = (): void => {
+    if (lost) return;
     const current = readOwner(lockDir);
-    if (current?.token !== owner.token) {
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
+    if (current === null) {
+      // The whole directory removed (by hand, or by an older version's stale cleanup) while this
+      // process still runs: publish it again. mkdir is exclusive, so a process that created it
+      // first keeps it, and the next heartbeat reports the lock as taken over.
+      if (!fs.existsSync(lockDir) && createLockDir(lockDir, serializeOwner(owner))) {
+        console.error(JSON.stringify({ component: "app-lock", event: "lock_restored", lock_dir: lockDir, pid: owner.pid }));
+        missingSinceMs = null;
+        return;
+      }
+      // A process checking a stale-looking lock moves owner.json aside for an instant and puts
+      // a live owner back (lock-dir.ts), so a lock is only lost once it has been missing for the grace.
+      missingSinceMs ??= Date.now();
+      if (Date.now() - missingSinceMs >= graceMs) markLost("missing", null);
+      return;
+    }
+    missingSinceMs = null;
+    if (current.token !== owner.token) {
+      markLost("taken-over", current);
       return;
     }
     owner.heartbeat_at = new Date().toISOString();
@@ -120,18 +182,38 @@ function createHandle(lockDir: string, owner: AppLockOwner, heartbeatMs: number)
   };
 
   if (heartbeatMs > 0) {
-    heartbeatTimer = setInterval(heartbeat, heartbeatMs);
+    heartbeatTimer = setInterval(() => {
+      try {
+        heartbeat();
+      } catch (error) {
+        // Not fatal by itself: if the heartbeat keeps failing it goes stale, another process may
+        // take the lock over, and the next heartbeat that can read the lock reports it lost.
+        console.error(JSON.stringify({ component: "app-lock", event: "heartbeat_failed", lock_dir: lockDir, error: errorMessage(error) }));
+      }
+    }, heartbeatMs);
     heartbeatTimer.unref();
   }
 
   return {
     owner,
     heartbeat,
+    get lost() {
+      return lost;
+    },
     release() {
-      if (heartbeatTimer) clearInterval(heartbeatTimer);
-      heartbeatTimer = null;
+      stopHeartbeat();
+      // A lock that names another process is left alone; releaseLockDir checks the token again
+      // on the moved owner.json in case it changed hands since this read. A missing owner.json is
+      // no reason to skip: a takeover check may have it aside for an instant, and releaseLockDir
+      // waits for it.
       const current = readOwner(lockDir);
-      if (current?.token === owner.token) removeLockDir(lockDir);
+      if (current !== null && current.token !== owner.token) return;
+      if (releaseLockDir(lockDir, owner.token, graceMs) === "owner-missing") {
+        // The lock stays until this process has exited or its heartbeat is older than staleMs.
+        console.error(
+          JSON.stringify({ component: "app-lock", event: "release_failed", reason: "missing", lock_dir: lockDir, pid: owner.pid })
+        );
+      }
     }
   };
 }
@@ -139,19 +221,7 @@ function createHandle(lockDir: string, owner: AppLockOwner, heartbeatMs: number)
 async function acquireOnce(options: AppLockOptions): Promise<AppLockTryResult> {
   const resolvedLockDir = lockPath(options.lockDir);
   const staleMs = options.staleMs ?? defaultStaleMs;
-  fs.mkdirSync(path.dirname(resolvedLockDir), { recursive: true });
-
-  try {
-    fs.mkdirSync(resolvedLockDir);
-  } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
-    const owner = readOwner(resolvedLockDir);
-    if (ownerIsStale(owner, staleMs)) {
-      removeLockDir(resolvedLockDir);
-      return acquireOnce(options);
-    }
-    return { acquired: false, owner };
-  }
+  const graceMs = options.ownerlessGraceMs ?? ownerlessLockGraceMs;
 
   const now = new Date().toISOString();
   const owner: AppLockOwner = {
@@ -165,14 +235,15 @@ async function acquireOnce(options: AppLockOptions): Promise<AppLockTryResult> {
     token: crypto.randomUUID()
   };
 
-  try {
-    writeOwner(resolvedLockDir, owner);
-  } catch (error) {
-    removeLockDir(resolvedLockDir);
-    throw error;
-  }
-
-  const lock = createHandle(resolvedLockDir, owner, Math.max(0, options.heartbeatMs ?? defaultHeartbeatMs));
+  const result = acquireLockDir({
+    lockDir: resolvedLockDir,
+    ownerJson: serializeOwner(owner),
+    parse: parseOwner,
+    isStale: (current) => ownerIsStale(current, staleMs),
+    graceMs
+  });
+  if (!result.acquired) return result;
+  const lock = createHandle(resolvedLockDir, owner, Math.max(0, options.heartbeatMs ?? defaultHeartbeatMs), graceMs, options.onLost);
   return { acquired: true, lock, owner };
 }
 

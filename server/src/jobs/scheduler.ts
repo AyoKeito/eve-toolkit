@@ -10,7 +10,8 @@ import { countOutstandingKillmailDays, fetchKillmails } from "../fetchers/killma
 import { fetchLpOffers } from "../fetchers/esi-lp.js";
 import { fetchPrices } from "../fetchers/esi-prices.js";
 import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty } from "../lib/compute-generation.js";
-import { tryAcquireRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
+import { RefreshLockLostError, tryAcquireRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
+import { errorMessage } from "../lib/parse.js";
 import { importSde, refreshSde } from "../fetchers/sde.js";
 import { purgeMissionsAgentsEdge } from "../lib/cloudflare-purge.js";
 import { createSchedulerLogger, runLoggedJob, type SchedulerLogger } from "./scheduler-log.js";
@@ -20,11 +21,13 @@ import {
   fetcherSchedule,
   lateStartLogThresholdMs,
   maintenanceSchedule,
+  snapshotCatchUp,
   type CatchUpDecision,
   type MaintenanceJob,
   type ScheduledFetcher
 } from "./schedule.js";
-import { runSnapshot } from "./snapshot.js";
+import { pruneOldKillmails } from "./killmail-retention.js";
+import { readBackupStatus, runSnapshot } from "./snapshot.js";
 
 interface ScheduledTask {
   stop(): void;
@@ -39,6 +42,8 @@ interface SchedulerHandle {
 interface SafeCronOptions {
   lock?: {
     lockDir?: string;
+    /** Heartbeat interval of the job's lock (refresh-lock.ts default 30 s); tests shorten it. */
+    heartbeatMs?: number;
   };
 }
 
@@ -63,6 +68,8 @@ interface StartupWarmupOptions {
   deps?: StartupWarmupDeps;
   nowMs?: number;
   logger?: SchedulerLogger;
+  /** Heartbeat interval of the fetcher locks (refresh-lock.ts default 30 s); tests shorten it. */
+  lockHeartbeatMs?: number;
 }
 
 interface StartupWarmupResult {
@@ -76,7 +83,10 @@ interface DebouncedComputeOptions {
   debounceMs?: number;
   lockDir?: string;
   nowMs?: number;
-  recomputeAndPersist?: (db: Db) => number;
+  /** Replaces the real recompute (tests); a test's may be async so the lock heartbeat can run meanwhile. */
+  recomputeAndPersist?: (db: Db) => number | Promise<number>;
+  /** Heartbeat interval of the compute lock (refresh-lock.ts default 30 s); tests shorten it. */
+  lockHeartbeatMs?: number;
 }
 
 const fetcherFreshnessMs = {
@@ -154,6 +164,8 @@ export interface FetcherCatchUpOptions {
   /** Replaces the real fetchers (tests). A due fetcher without a runner here uses the real one. */
   runners?: Partial<Record<ScheduledFetcher, (db: Db) => Promise<unknown>>>;
   logger?: SchedulerLogger;
+  /** Heartbeat interval of the fetcher locks (refresh-lock.ts default 30 s); tests shorten it. */
+  lockHeartbeatMs?: number;
 }
 
 export interface FetcherCatchUpRun {
@@ -180,7 +192,8 @@ export async function runFetcherCatchUp(db: Db, options: FetcherCatchUpOptions):
 
     const lock = await tryAcquireRefreshLock({
       job: `scheduler:fetcher-catch-up:${entry.job}`,
-      lockDir: jobLockDir(options.lockRoot, entry.job)
+      lockDir: jobLockDir(options.lockRoot, entry.job),
+      ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
     });
     if (!lock.acquired) {
       options.logger?.write({
@@ -207,6 +220,9 @@ export async function runFetcherCatchUp(db: Db, options: FetcherCatchUpOptions):
     try {
       await (options.runners?.[entry.job] ?? fetcherRunners[entry.job])(db);
       if (entry.marksComputeDirty) markComputeDirty(db, entry.job);
+      // Another process took the fetcher's lock while it ran (refresh-lock.ts logged lock_lost):
+      // the run was not exclusive, so it counts as failed, as in runScheduledJob.
+      if (lock.lock.lost) throw new RefreshLockLostError(`scheduler:fetcher-catch-up:${entry.job}`);
       runs.push({ fetcher: entry.job, decision, outcome: "ran" });
     } catch (error) {
       errors.push(error);
@@ -236,7 +252,8 @@ interface WarmupStep {
 async function runWarmupFetch(options: StartupWarmupOptions, name: ScheduledFetcher, run: () => Promise<unknown>): Promise<boolean> {
   const lock = await tryAcquireRefreshLock({
     job: `scheduler:startup-warmup:${name}`,
-    lockDir: jobLockDir(options.lockRoot, name)
+    lockDir: jobLockDir(options.lockRoot, name),
+    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
   });
   if (!lock.acquired) {
     options.logger?.write({
@@ -251,6 +268,8 @@ async function runWarmupFetch(options: StartupWarmupOptions, name: ScheduledFetc
   }
   try {
     await run();
+    // A lock taken over while the fetch ran fails the warmup, as in runScheduledJob.
+    if (lock.lock.lost) throw new RefreshLockLostError(`scheduler:startup-warmup:${name}`);
     return true;
   } finally {
     lock.lock.release();
@@ -356,7 +375,11 @@ async function runScheduledJob(
   if (!options.lock) return runLoggedJob(logger, job, action);
 
   const lockDir = perJobLockDir(job, options.lock.lockDir);
-  const result = await tryAcquireRefreshLock({ job: `scheduler:${job}`, lockDir });
+  const result = await tryAcquireRefreshLock({
+    job: `scheduler:${job}`,
+    lockDir,
+    ...(options.lock.heartbeatMs === undefined ? {} : { heartbeatMs: options.lock.heartbeatMs })
+  });
   if (!result.acquired) {
     logger.write({
       component: "scheduler",
@@ -369,7 +392,13 @@ async function runScheduledJob(
   }
 
   try {
-    return await runLoggedJob(logger, job, action);
+    return await runLoggedJob(logger, job, async () => {
+      const value = await action();
+      // Another process took the job's lock while it ran (refresh-lock.ts logged lock_lost):
+      // the run was not exclusive, so it is logged as failed.
+      if (result.lock.lost) throw new RefreshLockLostError(`scheduler:${job}`);
+      return value;
+    });
   } finally {
     result.lock.release();
   }
@@ -391,7 +420,8 @@ export async function runDebouncedCompute(db: Db, options: DebouncedComputeOptio
 
   const result = await tryAcquireRefreshLock({
     job: "scheduler:compute-debounced",
-    lockDir: options.lockDir ?? perJobLockDir("compute-debounced")
+    lockDir: options.lockDir ?? perJobLockDir("compute-debounced"),
+    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
   });
   if (!result.acquired) return null;
 
@@ -400,7 +430,10 @@ export async function runDebouncedCompute(db: Db, options: DebouncedComputeOptio
     if (!observed) return null;
     const observedSinceMs = Date.parse(observed.since);
     if (!Number.isFinite(observedSinceMs) || nowMs - observedSinceMs < debounce) return null;
-    const count = (options.recomputeAndPersist ?? recomputeAndPersist)(db);
+    const count = await (options.recomputeAndPersist ?? recomputeAndPersist)(db);
+    // A lock taken over while the compute ran fails the run, as in runScheduledJob, and leaves
+    // compute marked dirty so the next run computes again under its own lock.
+    if (result.lock.lost) throw new RefreshLockLostError("scheduler:compute-debounced");
     clearComputeDirtyIfUnchanged(db, observed.seq);
     return count;
   } finally {
@@ -408,8 +441,135 @@ export async function runDebouncedCompute(db: Db, options: DebouncedComputeOptio
   }
 }
 
-export function vacuumDatabase(db: Pick<Db, "prepare">): void {
-  db.prepare("VACUUM").run();
+export interface SnapshotCatchUpOptions {
+  /** Directory holding the per-job scheduler locks (dataDir in production). */
+  lockRoot: string;
+  nowMs?: number;
+  logger?: SchedulerLogger;
+  /** Replaces the real backup (tests). */
+  run?: () => Promise<unknown>;
+  /** Heartbeat interval of the snapshot lock (refresh-lock.ts default 30 s); tests shorten it. */
+  lockHeartbeatMs?: number;
+}
+
+export interface SnapshotCatchUpOutcome {
+  decision: CatchUpDecision;
+  outcome: "not-due" | "ran" | "skipped-lock-busy";
+}
+
+function parseStatusTimestampMs(value: string | null, field: string): number | null {
+  if (value === null) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw new Error(`backup_status.${field} is not a timestamp: ${value}`);
+  return ms;
+}
+
+/**
+ * Rerun the daily backup when its last attempt failed, no backup was ever recorded, or the 11:51
+ * slot passed without a successful one (app down or restarting then). Runs inside the hourly
+ * fetcher-catch-up under the snapshot job's own lock, so it never overlaps the scheduled run.
+ * A failing backup is retried every hour and stays reported by /api/health until one succeeds.
+ */
+export async function runSnapshotCatchUp(db: Db, dbPath: string, options: SnapshotCatchUpOptions): Promise<SnapshotCatchUpOutcome> {
+  const nowMs = options.nowMs ?? Date.now();
+  const status = readBackupStatus(db);
+  const decision = catchUpDecision(
+    snapshotCatchUp,
+    {
+      lastSuccessMs: parseStatusTimestampMs(status?.last_success_at ?? null, "last_success_at"),
+      lastErrorMs: parseStatusTimestampMs(status?.last_error_at ?? null, "last_error_at"),
+      outstandingWork: 0
+    },
+    nowMs
+  );
+  if (!decision.due) return { decision, outcome: "not-due" };
+
+  const lock = await tryAcquireRefreshLock({
+    job: "scheduler:snapshot-catch-up",
+    lockDir: jobLockDir(options.lockRoot, "snapshot"),
+    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
+  });
+  if (!lock.acquired) {
+    options.logger?.write({
+      component: "scheduler",
+      job: "fetcher-catch-up",
+      event: "catch_up_skip",
+      fetcher: "snapshot",
+      reason: "refresh_lock_busy",
+      due: decision.reason,
+      lock_owner: publicLockOwner(lock.owner)
+    });
+    return { decision, outcome: "skipped-lock-busy" };
+  }
+  options.logger?.write({
+    component: "scheduler",
+    job: "fetcher-catch-up",
+    event: "catch_up_run",
+    fetcher: "snapshot",
+    due: decision.reason,
+    ...(decision.slot ? { slot: decision.slot } : {})
+  });
+  try {
+    await (options.run ?? (() => runSnapshot(db, dbPath)))();
+    if (lock.lock.lost) throw new RefreshLockLostError("scheduler:snapshot-catch-up");
+    return { decision, outcome: "ran" };
+  } finally {
+    lock.lock.release();
+  }
+}
+
+export interface HourlyCatchUpOptions {
+  /** Directory holding the per-job scheduler locks (dataDir in production). */
+  lockRoot: string;
+  logger?: SchedulerLogger;
+  nowMs?: number;
+  /** Replace the real fetchers (tests); see FetcherCatchUpOptions.runners. */
+  fetcherRunners?: FetcherCatchUpOptions["runners"];
+  /** Replaces the real backup (tests). */
+  snapshotRun?: SnapshotCatchUpOptions["run"];
+}
+
+export interface HourlyCatchUpResult {
+  fetchers: FetcherCatchUpRun[];
+  snapshot: SnapshotCatchUpOutcome;
+}
+
+/**
+ * The hourly fetcher-catch-up job: the daily fetchers, then the daily backup. The backup
+ * catch-up runs even when a fetcher catch-up threw (ESI down must not also stop backups); the
+ * first error is rethrown once both have run, so scheduler.log records the run as failed.
+ */
+export async function runHourlyCatchUp(db: Db, dbPath: string, options: HourlyCatchUpOptions): Promise<HourlyCatchUpResult> {
+  const shared = {
+    lockRoot: options.lockRoot,
+    ...(options.logger ? { logger: options.logger } : {}),
+    ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs })
+  };
+  let fetcherError: { error: unknown } | null = null;
+  let fetchers: FetcherCatchUpRun[] = [];
+  try {
+    fetchers = await runFetcherCatchUp(db, { ...shared, ...(options.fetcherRunners ? { runners: options.fetcherRunners } : {}) });
+  } catch (error) {
+    fetcherError = { error };
+  }
+  let snapshot: SnapshotCatchUpOutcome;
+  try {
+    snapshot = await runSnapshotCatchUp(db, dbPath, { ...shared, ...(options.snapshotRun ? { run: options.snapshotRun } : {}) });
+  } catch (error) {
+    if (!fetcherError) throw error;
+    // Only the first error reaches scheduler.log as the run's failure; this one is logged here so
+    // a backup catch-up that failed for a reason backup_status does not record is not lost.
+    options.logger?.write({
+      component: "scheduler",
+      job: "fetcher-catch-up",
+      event: "catch_up_failed",
+      fetcher: "snapshot",
+      error: errorMessage(error)
+    });
+    throw fetcherError.error;
+  }
+  if (fetcherError) throw fetcherError.error;
+  return { fetchers, snapshot };
 }
 
 /** node-cron's schedule(); a parameter of scheduleCron so tests can see the options a task gets. */
@@ -455,6 +615,8 @@ export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
   const tasks: ScheduledTask[] = [];
   const logger = createSchedulerLogger();
   const inFlight = new Set<Promise<void>>();
+  // Aborted by stop(): long batched jobs (killmail-retention) finish their current batch and return.
+  const stopping = new AbortController();
 
   for (const { cron: expression, job, marksComputeDirty } of fetcherSchedule) {
     tasks.push(
@@ -472,7 +634,15 @@ export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
 
   const maintenanceActions: Record<MaintenanceJob, { action: () => Promise<unknown> | unknown; locked: boolean }> = {
     "compute-debounced": { action: () => runDebouncedCompute(db), locked: false },
-    "fetcher-catch-up": { action: () => runFetcherCatchUp(db, { lockRoot: dataDir, logger }), locked: true },
+    "fetcher-catch-up": { action: () => runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger }), locked: true },
+    "killmail-retention": {
+      action: async () => {
+        const result = await pruneOldKillmails(db, { signal: stopping.signal });
+        logger.write({ component: "scheduler", job: "killmail-retention", event: "pruned", ...result });
+        return result;
+      },
+      locked: true
+    },
     // On import, mark the compute generation dirty so the debounced recompute picks up new
     // types/blueprints/corp data, and purge the missions/agents edge (best-effort) so SDE-driven
     // agent/mission changes go live without waiting on the 24h backstop TTL. A cheap HEAD gates
@@ -489,14 +659,10 @@ export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
       locked: true
     },
     snapshot: {
-      action: () => {
-        runSnapshot(db, dbPath);
-      },
-      locked: true
-    },
-    vacuum: {
-      action: () => {
-        vacuumDatabase(db);
+      action: async () => {
+        const result = await runSnapshot(db, dbPath);
+        logger.write({ component: "scheduler", job: "snapshot", event: "backup", ...result });
+        return result;
       },
       locked: true
     }
@@ -511,6 +677,7 @@ export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
 
   return {
     stop() {
+      stopping.abort();
       for (const task of tasks) {
         task.stop();
         task.destroy?.();

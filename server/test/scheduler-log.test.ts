@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import * as scheduler from "../src/jobs/scheduler.js";
-import { runFetcherCatchUp } from "../src/jobs/scheduler.js";
+import { runFetcherCatchUp, runHourlyCatchUp, runSnapshotCatchUp } from "../src/jobs/scheduler.js";
+import { RefreshLockLostError } from "../src/lib/refresh-lock.js";
 import { killmailsWindowDays } from "../src/config.js";
 import { killmailWindowDays } from "../src/fetchers/killmails.js";
 import { migrate } from "../src/db.js";
@@ -233,27 +234,75 @@ test("safeCron skips locked refresh jobs instead of running concurrent writers",
   }
 });
 
-test("vacuumDatabase runs SQLite VACUUM through the scheduler helper", () => {
-  const calls: string[] = [];
-  const maybeVacuumDatabase = (scheduler as { vacuumDatabase?: unknown }).vacuumDatabase;
-
-  if (typeof maybeVacuumDatabase !== "function") {
-    assert.fail("vacuumDatabase export is missing");
-  }
-
-  const vacuumDatabase = maybeVacuumDatabase as (db: { prepare(sql: string): { run(): unknown } }) => void;
-  vacuumDatabase({
-    prepare(sql: string) {
-      calls.push(sql);
-      return {
-        run() {
-          calls.push("run");
-        }
-      };
+/**
+ * Run `body` with console.error captured, and give it a helper that waits until a lock heartbeat
+ * has logged lock_lost (another process took the lock over while the job ran).
+ */
+async function withLockLossCapture<T>(body: (waitForLockLost: () => Promise<void>) => Promise<T>): Promise<{ result: T; errors: string[] }> {
+  const errors: string[] = [];
+  const originalError = console.error;
+  console.error = (line: string) => errors.push(line);
+  const waitForLockLost = async (): Promise<void> => {
+    const deadline = Date.now() + 10_000;
+    while (!errors.some((line) => line.includes('"event":"lock_lost"'))) {
+      if (Date.now() > deadline) assert.fail("the lock heartbeat never reported lock_lost");
+      await new Promise((resolve) => setTimeout(resolve, 10));
     }
-  });
+  };
+  try {
+    return { result: await body(waitForLockLost), errors };
+  } finally {
+    console.error = originalError;
+  }
+}
 
-  assert.deepEqual(calls, ["VACUUM", "run"]);
+/** Overwrite a held lock's owner.json the way another process taking it over would. */
+function takeOverLockAsAnotherProcess(lockDir: string, job: string): void {
+  const ownerFile = path.join(lockDir, "owner.json");
+  const owner = JSON.parse(fs.readFileSync(ownerFile, "utf8")) as Record<string, unknown>;
+  fs.writeFileSync(ownerFile, JSON.stringify({ ...owner, job, pid: 4242, token: "other-process" }), "utf8");
+}
+
+test("safeCron logs a locked job as failed when another process took its lock while it ran", async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-lock-lost-"));
+  const logger = createSchedulerLogger({ logDir: tempDir, echo: false });
+  const lockDir = path.join(tempDir, "scheduler-esi-history.lock");
+  const inFlight = new Set<Promise<void>>();
+  try {
+    const { errors } = await withLockLossCapture(async (waitForLockLost) => {
+      const handler = scheduler.safeCron(
+        logger,
+        inFlight,
+        "esi-history",
+        async () => {
+          takeOverLockAsAnotherProcess(lockDir, "manual:fetch-history");
+          await waitForLockLost();
+        },
+        { lock: { lockDir, heartbeatMs: 10 } }
+      );
+      await handler();
+    });
+
+    const events = fs
+      .readFileSync(path.join(tempDir, "scheduler.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { job: string; event: string; error?: string });
+    assert.deepEqual(
+      events.map((event) => [event.job, event.event]),
+      [
+        ["esi-history", "start"],
+        ["esi-history", "failure"]
+      ]
+    );
+    assert.match(events[1]?.error ?? "", /scheduler:esi-history was taken over or removed while the job ran/);
+    assert.ok(errors.some((line) => line.includes('"event":"lock_lost"') && line.includes('"reason":"taken-over"')));
+    assert.equal(inFlight.size, 0);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(lockDir, "owner.json"), "utf8")) as { token: string };
+    assert.equal(onDisk.token, "other-process", "the other process's lock is left in place");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test("startup warmup bootstraps empty leaderboard data in dependency order", async () => {
@@ -646,6 +695,264 @@ test("fetcher catch-up skips a due fetcher whose scheduled run holds its lock, a
     } finally {
       held.release();
     }
+  });
+});
+
+function setBackupStatus(db: Database.Database, lastSuccessAt: string | null, lastErrorAt: string | null): void {
+  db.prepare("INSERT INTO kv(key, value) VALUES('backup_status', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
+    JSON.stringify({
+      last_attempt_at: lastErrorAt ?? lastSuccessAt,
+      last_success_at: lastSuccessAt,
+      last_error_at: lastErrorAt,
+      last_error: lastErrorAt ? "database or disk is full (SQLITE_FULL)" : null,
+      path: lastSuccessAt ? "/app/backups/lp-2026-12-02.db" : null,
+      bytes: lastSuccessAt ? 698_351_616 : null,
+      duration_ms: lastSuccessAt ? 2650 : null,
+      rotation_error: null
+    })
+  );
+}
+
+test("snapshot catch-up reruns a failed, missed or never-taken backup and leaves a current one alone", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    let backups = 0;
+    const run = async (): Promise<void> => {
+      backups += 1;
+    };
+    const catchUp = () => runSnapshotCatchUp(db, "/unused/lp.db", { lockRoot, nowMs: catchUpNow, logger: catchUpLogger(events), run });
+
+    // No backup recorded yet (first start after the upgrade): take one within the hour.
+    assert.deepEqual([(await catchUp()).decision.reason, backups], ["never-succeeded", 1]);
+
+    // Today's 11:51 backup succeeded: nothing to do.
+    setBackupStatus(db, "2026-12-03T11:51:03.000Z", null);
+    assert.deepEqual([(await catchUp()).outcome, backups], ["not-due", 1]);
+
+    // The app was down at 11:51: yesterday's backup is the newest.
+    setBackupStatus(db, "2026-12-02T11:51:03.000Z", null);
+    const missed = await catchUp();
+    assert.deepEqual([missed.decision.reason, missed.outcome, backups], ["missed-slot", "ran", 2]);
+
+    // Today's backup failed (disk full): retried every hour until one succeeds.
+    setBackupStatus(db, "2026-12-02T11:51:03.000Z", "2026-12-03T11:51:04.000Z");
+    assert.deepEqual([(await catchUp()).decision.reason, backups], ["last-run-failed", 3]);
+
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher, event.due]),
+      [
+        ["catch_up_run", "snapshot", "never-succeeded"],
+        ["catch_up_run", "snapshot", "missed-slot"],
+        ["catch_up_run", "snapshot", "last-run-failed"]
+      ]
+    );
+  });
+});
+
+test("snapshot catch-up waits for a scheduled snapshot that holds the lock, and a failed rerun throws", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const refreshLock = await import("../src/lib/refresh-lock.js");
+    const held = await refreshLock.acquireRefreshLock({
+      job: "scheduler:snapshot",
+      lockDir: path.join(lockRoot, "scheduler-snapshot.lock"),
+      heartbeatMs: 0
+    });
+    let backups = 0;
+    try {
+      const skipped = await runSnapshotCatchUp(db, "/unused/lp.db", {
+        lockRoot,
+        nowMs: catchUpNow,
+        logger: catchUpLogger(events),
+        run: async () => {
+          backups += 1;
+        }
+      });
+      assert.equal(skipped.outcome, "skipped-lock-busy");
+      assert.equal(backups, 0);
+      assert.equal(events[0]?.event, "catch_up_skip");
+      assert.equal((events[0]?.lock_owner as { job?: string } | undefined)?.job, "scheduler:snapshot");
+    } finally {
+      held.release();
+    }
+
+    await assert.rejects(
+      runSnapshotCatchUp(db, "/unused/lp.db", {
+        lockRoot,
+        nowMs: catchUpNow,
+        run: async () => {
+          throw new Error("backup of /app/data/lp.db failed: database or disk is full (SQLITE_FULL)");
+        }
+      }),
+      /SQLITE_FULL/
+    );
+    assert.equal(fs.existsSync(path.join(lockRoot, "scheduler-snapshot.lock")), false, "the lock is released after a failure");
+  });
+});
+
+test("snapshot catch-up reports a backup whose lock another process took over while it ran as failed", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const lockDir = path.join(lockRoot, "scheduler-snapshot.lock");
+    let backups = 0;
+    await withLockLossCapture(async (waitForLockLost) => {
+      await assert.rejects(
+        runSnapshotCatchUp(db, "/unused/lp.db", {
+          lockRoot,
+          nowMs: catchUpNow,
+          lockHeartbeatMs: 10,
+          run: async () => {
+            backups += 1;
+            takeOverLockAsAnotherProcess(lockDir, "manual:snapshot");
+            await waitForLockLost();
+          }
+        }),
+        RefreshLockLostError
+      );
+    });
+    assert.equal(backups, 1);
+    const onDisk = JSON.parse(fs.readFileSync(path.join(lockDir, "owner.json"), "utf8")) as { token: string };
+    assert.equal(onDisk.token, "other-process");
+  });
+});
+
+test("fetcher catch-up, startup warmup and debounced compute report a run whose lock another process took over as failed", async () => {
+  // Before, only safeCron and the snapshot catch-up checked lock.lost: these three logged the
+  // loss on stderr and scheduler.log recorded the run as a success.
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-lp", "2026-12-02T12:10:00.000Z", "2026-12-03T12:09:40.000Z");
+    setFetcherStatus(db, "esi-history", "2026-12-01T12:30:00.000Z", "2026-12-03T12:17:30.000Z");
+    const lpLock = path.join(lockRoot, "scheduler-esi-lp.lock");
+    await withLockLossCapture(async (waitForLockLost) => {
+      await assert.rejects(
+        runFetcherCatchUp(db, {
+          lockRoot,
+          nowMs: catchUpNow,
+          lockHeartbeatMs: 10,
+          runners: {
+            ...recordingRunners(calls),
+            "esi-lp": async () => {
+              calls.push("esi-lp");
+              takeOverLockAsAnotherProcess(lpLock, "manual:fetch-lp");
+              await waitForLockLost();
+              return 1;
+            }
+          }
+        }),
+        /scheduler:fetcher-catch-up:esi-lp was taken over or removed while the job ran/
+      );
+    });
+    assert.deepEqual(calls, ["esi-lp", "esi-history"], "the other due fetchers still run");
+    assert.equal((JSON.parse(fs.readFileSync(path.join(lpLock, "owner.json"), "utf8")) as { token: string }).token, "other-process");
+  });
+
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const now = "2026-12-03T14:25:30.000Z";
+    insertSdeReadyRows(db, now);
+    insertPriceReadyRows(db, now);
+    insertHistoryReadyRows(db, now);
+    insertAdjustedPriceReadyRows(db, now);
+    insertCalcReadyRows(db, now);
+    for (const name of ["esi-prices-cold", "esi-prices-hot", "esi-adjusted-prices", "esi-history"]) insertFetcherSuccess(db, name, now);
+    const lpLock = path.join(lockRoot, "scheduler-esi-lp.lock");
+    let computes = 0;
+    await withLockLossCapture(async (waitForLockLost) => {
+      await assert.rejects(
+        scheduler.runStartupWarmup(db, {
+          lockRoot,
+          nowMs: Date.parse(now),
+          lockHeartbeatMs: 10,
+          deps: {
+            importSde: async () => ({}),
+            fetchLpOffers: async () => {
+              takeOverLockAsAnotherProcess(lpLock, "scheduler:esi-lp");
+              await waitForLockLost();
+              return 1;
+            },
+            fetchPrices: async () => 0,
+            fetchAdjustedPrices: async () => 0,
+            fetchHistory: async () => 0,
+            recomputeAndPersist: () => {
+              computes += 1;
+              return 1;
+            }
+          }
+        }),
+        /scheduler:startup-warmup:esi-lp was taken over or removed while the job ran/
+      );
+    });
+    assert.equal(computes, 0, "the warmup stops at the failed fetch");
+  });
+
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const lockDir = path.join(lockRoot, "scheduler-compute-debounced.lock");
+    markComputeDirty(db, "esi-lp", new Date("2026-12-03T14:00:00.000Z"));
+    await withLockLossCapture(async (waitForLockLost) => {
+      await assert.rejects(
+        scheduler.runDebouncedCompute(db, {
+          debounceMs: 30_000,
+          lockDir,
+          nowMs: catchUpNow,
+          lockHeartbeatMs: 10,
+          recomputeAndPersist: async () => {
+            takeOverLockAsAnotherProcess(lockDir, "manual:compute");
+            await waitForLockLost();
+            return 7;
+          }
+        }),
+        /scheduler:compute-debounced was taken over or removed while the job ran/
+      );
+    });
+    assert.ok(readComputeDirty(db), "compute stays marked dirty, so the next run computes again");
+  });
+});
+
+test("hourly catch-up still takes a due backup when a fetcher catch-up throws, and reports the first error", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    let backupAttempts = 0;
+    insertHealthyDailyFetchers(db);
+    // esi-lp failed at 12:09 and ESI still answers 504; no backup has been recorded yet.
+    setFetcherStatus(db, "esi-lp", "2026-12-02T12:10:00.000Z", "2026-12-03T12:09:30.000Z");
+    const failingLp = recordingRunners(calls, { "esi-lp": new Error("ESI 504") });
+    const okBackup = async (): Promise<void> => {
+      backupAttempts += 1;
+    };
+    const failingBackup = async (): Promise<void> => {
+      backupAttempts += 1;
+      throw new Error("backup of lp.db failed: database or disk is full (SQLITE_FULL)");
+    };
+    const catchUp = (runners: ReturnType<typeof recordingRunners>, snapshotRun: () => Promise<void>) =>
+      runHourlyCatchUp(db, "/unused/lp.db", { lockRoot, nowMs: catchUpNow, logger: catchUpLogger(events), fetcherRunners: runners, snapshotRun });
+
+    await assert.rejects(catchUp(failingLp, okBackup), /ESI 504/);
+    assert.deepEqual(calls, ["esi-lp"]);
+    assert.equal(backupAttempts, 1, "the backup catch-up ran after the fetcher catch-up threw");
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher]),
+      [
+        ["catch_up_run", "esi-lp"],
+        ["catch_up_run", "snapshot"]
+      ]
+    );
+
+    // Both fail: the fetcher's error, the first one, is the one reported; the backup's is logged.
+    await assert.rejects(catchUp(failingLp, failingBackup), /ESI 504/);
+    assert.equal(backupAttempts, 2);
+    const backupFailure = events.find((event) => event.event === "catch_up_failed");
+    assert.equal(backupFailure?.fetcher, "snapshot");
+    assert.match(String(backupFailure?.error), /SQLITE_FULL/);
+
+    // Only the backup fails: its error is reported.
+    setFetcherStatus(db, "esi-lp", "2026-12-03T13:25:10.000Z", null);
+    await assert.rejects(catchUp(recordingRunners(calls), failingBackup), /SQLITE_FULL/);
+    assert.equal(backupAttempts, 3);
+
+    // Nothing due: both results come back.
+    setBackupStatus(db, "2026-12-03T11:51:03.000Z", null);
+    const quiet = await catchUp(recordingRunners(calls), okBackup);
+    assert.deepEqual(quiet.fetchers, []);
+    assert.equal(quiet.snapshot.outcome, "not-due");
+    assert.equal(backupAttempts, 3);
   });
 });
 

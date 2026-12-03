@@ -12,14 +12,22 @@
  * | esi-prices-cold     | hourly at :53               | own cadence                               |
  * | compute-debounced   | every 2 min (even minutes)  | -                                         |
  * | fetcher-catch-up    | hourly at :25, not 11:25    | -                                         |
- * | snapshot            | 11:51                       | -                                         |
+ * | killmail-retention  | 04:41                       | next day's run                            |
+ * | snapshot            | 11:51                       | daily slot                                |
  * | sde-refresh         | 12:03                       | next day's run                            |
  * | esi-lp              | 12:09                       | daily slot                                |
  * | esi-adjusted-prices | 12:13                       | daily slot                                |
  * | esi-history         | 12:17                       | daily slot                                |
  * | killmails           | 12:37                       | daily slot, plus outstanding archive days |
  * | esi-contracts       | 13:07                       | daily slot                                |
- * | vacuum              | 03:13 on the 1st            | -                                         |
+ *
+ * "daily slot": the hourly fetcher-catch-up reruns the job when its last run failed, it never
+ * succeeded, or its most recent slot passed without a success. For the snapshot (the daily
+ * backup) "success" is kv backup_status.last_success_at. killmail-retention needs no catch-up:
+ * each run deletes everything before the cutoff, so a missed run only keeps one more day of
+ * killmails until the next one. There is no VACUUM: freed pages are reused by later writes and
+ * the backup (VACUUM INTO) leaves them out, while an in-place VACUUM blocked the HTTP thread for
+ * 40-70 s on production.
  *
  * EVE's daily downtime starts at 11:00 UTC. ESI answers 5xx through it and is unreliable until
  * about 11:45 (scheduler.log: hot runs at 11:00 and 11:15 failed ~11% of the time, at 11:30 and
@@ -43,7 +51,7 @@ export const scheduledFetchers = [
 ] as const;
 export type ScheduledFetcher = (typeof scheduledFetchers)[number];
 
-export const maintenanceJobs = ["compute-debounced", "fetcher-catch-up", "snapshot", "sde-refresh", "vacuum"] as const;
+export const maintenanceJobs = ["compute-debounced", "fetcher-catch-up", "killmail-retention", "snapshot", "sde-refresh"] as const;
 export type MaintenanceJob = (typeof maintenanceJobs)[number];
 
 export type ScheduledJob = ScheduledFetcher | MaintenanceJob;
@@ -76,6 +84,8 @@ export interface MaintenanceScheduleEntry {
   job: MaintenanceJob;
   /** node-cron expression, UTC. */
   cron: string;
+  /** Rerun by the hourly catch-up under this rule; absent when the job's next run covers a missed one. */
+  catchUp?: CatchUpRule;
 }
 
 function dailyCron(slot: DailySlot): string {
@@ -100,14 +110,22 @@ export const fetcherSchedule: readonly FetcherScheduleEntry[] = [
   daily("esi-contracts", 13, 7, true)
 ];
 
+const snapshotSlot: DailySlot = { hour: 11, minute: 51 };
+
+/** The daily backup's catch-up rule (scheduler.ts runSnapshotCatchUp). */
+export const snapshotCatchUp: CatchUpRule = { kind: "daily", slot: snapshotSlot };
+
 export const maintenanceSchedule: readonly MaintenanceScheduleEntry[] = [
   { job: "compute-debounced", cron: "*/2 * * * *" },
   // Not during downtime: a daily fetcher that failed yesterday would be retried while ESI is down.
+  // It also reruns a failed or missed snapshot (snapshotCatchUp).
   { job: "fetcher-catch-up", cron: "25 0-10,12-23 * * *" },
-  { job: "snapshot", cron: "51 11 * * *" },
+  // Deletes killmails older than 90 days in small batches, at a quiet hour far from the 12:30
+  // UTC moment the killmail window moves on (killmails.ts newestFinalKillmailDay).
+  { job: "killmail-retention", cron: "41 4 * * *" },
+  { job: "snapshot", cron: dailyCron(snapshotSlot), catchUp: snapshotCatchUp },
   // CCP publishes a new SDE most weekdays after downtime, landing by about 11:25.
-  { job: "sde-refresh", cron: "3 12 * * *" },
-  { job: "vacuum", cron: "13 3 1 * *" }
+  { job: "sde-refresh", cron: "3 12 * * *" }
 ];
 
 /** Most recent occurrence of `slot` at or before `nowMs`. */
@@ -146,7 +164,8 @@ export function catchUpDecision(rule: CatchUpRule, state: FetcherRunState, nowMs
 /**
  * node-cron runs a slot whose timer fires late only within this tolerance and otherwise drops
  * it. Its default is 1 second, and this process blocks the event loop for seconds at a time
- * (recompute, snapshot, VACUUM), so slots were dropped without a trace. Ten minutes covers any
+ * (recompute; the snapshot and VACUUM did too before the backup moved to a worker thread and
+ * the VACUUM was removed), so slots were dropped without a trace. Ten minutes covers any
  * of those; the late start is logged (event "late"), and a slot dropped beyond it is logged
  * (event "missed") and left to the catch-up.
  */

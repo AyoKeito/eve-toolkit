@@ -59,12 +59,25 @@ export interface EsiClient {
 
 export interface EsiRequestOptions {
   /**
-   * false = bypass esi_cache entirely (no read, no write). For one-shot bulk
-   * endpoints (e.g. contract items, fetched once per contract ever) whose bodies
-   * would otherwise evict the hot market pages out of the bounded cache.
+   * How the response is cached.
+   * - true (default): body and Expires go to esi_cache; a request before Expires is answered
+   *   from the stored body.
+   * - "expires-only": only Expires is kept (esi_expires). A request for the same URL before it
+   *   waits until it has passed and then asks ESI, so Expires is still honoured without storing
+   *   a body nothing reads again. For large pages read far less often than they expire: the
+   *   hourly bulk order book (about 350 pages, 81 MB, Expires 5 minutes).
+   * - false: bypass the cache entirely (no read, no write). For one-shot endpoints (e.g.
+   *   contract items, fetched once per contract ever) whose bodies would otherwise evict the
+   *   hot market pages out of the bounded cache.
    */
-  store?: boolean;
+  store?: boolean | "expires-only";
 }
+
+/**
+ * Longest an "expires-only" request waits for a recorded Expires. ESI market orders expire
+ * within 5 minutes; an expiry further away than this is not waited out but fails the request.
+ */
+export const maxExpiresWaitMs = 15 * 60 * 1000;
 
 export interface EsiResponse<T> {
   data: T;
@@ -80,6 +93,8 @@ export interface EsiClientStats {
   retry_count: number;
   /** Retries after a transport failure or request timeout, which got no ESI answer at all. */
   transport_retries: number;
+  /** Time spent waiting for a recorded Expires before re-requesting an "expires-only" URL. */
+  expires_wait_ms: number;
 }
 
 export interface EsiClientOptions {
@@ -124,6 +139,7 @@ export function isEsiClientError(error: unknown, ...statuses: number[]): boolean
 
 export function cleanupExpiredEsiCache(db: Db, now = new Date()): number {
   let removed = db.prepare("DELETE FROM esi_cache WHERE expires_at<=?").run(now.toISOString()).changes;
+  removed += db.prepare("DELETE FROM esi_expires WHERE expires_at<=?").run(now.toISOString()).changes;
   const count = (db.prepare("SELECT COUNT(*) AS n FROM esi_cache").get() as { n: number }).n;
   const maxRows = esiCacheMaxRows();
   if (count > maxRows) {
@@ -183,7 +199,8 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
     network_ms: 0,
     backoff_ms: 0,
     retry_count: 0,
-    transport_retries: 0
+    transport_retries: 0,
+    expires_wait_ms: 0
   };
 
   function timeoutError(url: string, cause: unknown): Error {
@@ -275,6 +292,31 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
     return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : new Date(Date.now() + fallbackCacheTtlMs).toISOString();
   }
 
+  /**
+   * "expires-only" URLs: ESI's last Expires for the URL is recorded, not its body. Before it has
+   * passed ESI would answer with the same data, so wait for it (a manual cold fetch right after
+   * the scheduled one waits at most 5 minutes). An expiry further away than maxExpiresWaitMs
+   * throws instead of stalling the run.
+   */
+  async function waitForRecordedExpires(url: string): Promise<void> {
+    const row = db.prepare("SELECT expires_at FROM esi_expires WHERE cache_key=?").get(url) as
+      | { expires_at: string }
+      | undefined;
+    if (!row) return;
+    const expiresMs = Date.parse(row.expires_at);
+    if (!Number.isFinite(expiresMs)) throw new Error(`esi_expires.expires_at for ${url} is not a timestamp: ${row.expires_at}`);
+    const waitMs = expiresMs - Date.now();
+    if (waitMs <= 0) return;
+    if (waitMs > maxExpiresWaitMs) {
+      throw new Error(
+        `ESI Expires for ${url} is ${Math.round(waitMs / 1000)} s away (${row.expires_at}); not re-requesting it before then`
+      );
+    }
+    const start = Date.now();
+    await sleep(waitMs);
+    stats.expires_wait_ms += Date.now() - start;
+  }
+
   function parseEsiJson<T>(text: string, url: string): T {
     try {
       return JSON.parse(text) as T;
@@ -290,7 +332,9 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
   ): Promise<EsiResponse<T>> {
     const transportAttempt = retries.transport;
     const url = absoluteUrl(pathOrUrl);
-    const store = options.store !== false;
+    const expiresOnly = options.store === "expires-only";
+    const store = options.store === undefined || options.store === true;
+    if (expiresOnly) await waitForRecordedExpires(url);
     if (store) {
       const cached = db.prepare("SELECT expires_at, body, headers_json FROM esi_cache WHERE cache_key=?").get(url) as
         | { expires_at: string; body: string; headers_json?: string | null }
@@ -400,6 +444,11 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
           headers_json=excluded.headers_json,
           updated_at=excluded.updated_at
       `).run(url, expiresAt, text, JSON.stringify(metadata), nowIso());
+    } else if (expiresOnly) {
+      db.prepare(`
+        INSERT INTO esi_expires(cache_key, expires_at) VALUES (?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET expires_at=excluded.expires_at
+      `).run(url, expiresAtIso(response.headers.get("expires")));
     }
 
     if (errorBudgetLow) {
