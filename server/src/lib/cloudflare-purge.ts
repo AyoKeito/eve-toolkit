@@ -210,12 +210,31 @@ export async function purgeCloudflareWithRetries(
   return result;
 }
 
+/**
+ * True inside the Node test runner (`tsx --test` sets NODE_TEST_CONTEXT in every test process)
+ * or when a *.test.* file is run directly.
+ */
+function runningUnderTests(): boolean {
+  return process.env.NODE_TEST_CONTEXT !== undefined || process.argv.some((arg) => /\.test\.[cm]?[jt]s$/.test(arg));
+}
+
+/**
+ * A Cloudflare credential from the environment, or "" under tests. config.ts loads .env, so in a
+ * checkout whose .env holds the production zone's credentials every test that reached
+ * recomputeAndPersist used to send a real purge to production. Tests that exercise purging pass
+ * zoneId and apiToken explicitly; the environment is never a source of credentials for them.
+ */
+function envCredential(name: "CF_ZONE_ID" | "CF_API_TOKEN"): string {
+  if (runningUnderTests()) return "";
+  return process.env[name]?.trim() ?? "";
+}
+
 export async function purgeCloudflare(
   purge: string[] | CloudflarePurgeBody,
   options: CloudflarePurgeOptions = {}
 ): Promise<CloudflarePurgeResult> {
-  const zoneId = options.zoneId ?? process.env.CF_ZONE_ID?.trim() ?? "";
-  const apiToken = options.apiToken ?? process.env.CF_API_TOKEN?.trim() ?? "";
+  const zoneId = options.zoneId ?? envCredential("CF_ZONE_ID");
+  const apiToken = options.apiToken ?? envCredential("CF_API_TOKEN");
   const bodies: CloudflarePurgeBody[] = Array.isArray(purge)
     ? chunkFiles(purge, purgeFilesPerRequest).map((files) => ({ files }))
     : [purge];

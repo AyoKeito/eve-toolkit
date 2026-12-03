@@ -469,3 +469,25 @@ test("Cloudflare purge can use prefix payloads", async () => {
     prefixes: [`${lpApi.host}${lpApi.pathname}`]
   });
 });
+
+test("purgeCloudflare never takes credentials from the environment under the test runner", async () => {
+  const saved = { zone: process.env.CF_ZONE_ID, token: process.env.CF_API_TOKEN };
+  process.env.CF_ZONE_ID = "zone-from-env";
+  process.env.CF_API_TOKEN = "token-from-env";
+  let calls = 0;
+  try {
+    const result = await purgeCloudflare(["https://example.test/a"], {
+      fetchImpl: async () => {
+        calls += 1;
+        return new Response("{}", { status: 200 });
+      }
+    });
+    assert.deepEqual(result, { status: "skipped", reason: "missing_zone_id" });
+    assert.equal(calls, 0);
+  } finally {
+    if (saved.zone === undefined) delete process.env.CF_ZONE_ID;
+    else process.env.CF_ZONE_ID = saved.zone;
+    if (saved.token === undefined) delete process.env.CF_API_TOKEN;
+    else process.env.CF_API_TOKEN = saved.token;
+  }
+});
