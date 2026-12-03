@@ -247,7 +247,7 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
   assert.equal(manufacture.build_cost, 500); // 100x Tritanium at 5 ISK
   assert.equal(manufacture.capital_required, 500); // BPC contract value excluded
   const expectedNet = 60_000_000 * (1 - 0.075 - 0.03) - 500;
-  assert.ok(Math.abs(manufacture.net_profit_patient - expectedNet) < 1e-6);
+  assert.ok(Math.abs((manufacture.net_profit_patient ?? NaN) - expectedNet) < 1e-6);
   assert.equal(manufacture.flags.some((flag) => flag.code === "CONTRACT_PRICED"), false);
 
   // The consumed copy does not appear in the build-materials drawer: it is not a

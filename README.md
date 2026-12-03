@@ -210,8 +210,11 @@ show all risk tiers, standard LP only, `minVolume=0`, suspicious/vanity/blueprin
 hidden, faction warfare hidden, and Jita-4-4-only disabled unless requested. Selecting a specific
 corporation or faction relaxes the discovery guardrails and returns that owner's full catalog.
 Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
-warning flag. Every row carries a queue-aware estimated fill time (`days_to_fill`); the opt-in
-realistic-patient mode discounts sell-order valuations by fill time and relist fees.
+warning flag. A row whose required input or build material has no Jita sell orders gets the strong
+`UNPRICED_INPUT` flag, shows its cost and profit as unknown instead of pricing that leg at 0, and
+is hidden with the other suspicious rows. Every row carries a queue-aware estimated fill time
+(`days_to_fill`); the opt-in realistic-patient mode discounts sell-order valuations by fill time
+and relist fees. The quality flags are defined on the methodology page (`web/lp/about.html`).
 
 ## Docker And Portainer
 

@@ -119,18 +119,23 @@ export interface OfferCalc {
   build_lines: BreakdownLine[];
   product_value_instant: number;
   product_value_patient: number;
-  input_cost: number;
-  build_cost: number;
+  /** Null when a required input has no sell orders (its cost is unknown, not 0). */
+  input_cost: number | null;
+  /** Null when a build material has no sell orders. */
+  build_cost: number | null;
   /** Manufacturing job installation fee (EIV-based). 0 for non-manufacture rows.
    * Real ISK the builder fronts, so it deducts from net profit AND adds to capital. */
   job_cost: number;
-  /** Null when no instant channel exists (contract-priced outputs have no bid book). */
+  /** Null when no instant channel exists (contract-priced outputs have no bid book) or
+   * when a cost leg has no sell orders. */
   net_profit_instant: number | null;
-  net_profit_patient: number;
+  /** Null when a cost leg has no sell orders. */
+  net_profit_patient: number | null;
   isk_per_lp: number | null;
   isk_per_lp_instant: number | null;
   isk_per_lp_patient: number | null;
-  capital_required: number;
+  /** Null when a cost leg has no sell orders. */
+  capital_required: number | null;
   roi_instant: number | null;
   roi_patient: number | null;
   days_of_supply: number | null;
@@ -145,7 +150,13 @@ export interface OfferCalc {
    * contract price by LP/hour would invent income the market cannot absorb. */
   contract_priced: boolean;
   isk_per_hour: number | null;
+  /** Market fee rates from the fee skills and standings: what the instant channel pays
+   * (selling into buy orders always pays salesTaxRate; brokerFeeRate does not apply to it). */
   fees: ReturnType<typeof feeRates>;
+  /** Rates the patient listing of a market-priced output pays: equal to `fees`, or 0 and 0
+   * under noMarketFees, where the listing is an item-exchange contract. Contract-priced
+   * outputs pay no percentage fee whatever these say. */
+  patient_fees: ReturnType<typeof feeRates>;
   flags: QualityFlag[];
   fetched_at: string;
   computed_at: string;
@@ -174,6 +185,8 @@ export interface SummaryLine {
   avgPrice: number | null;
   locationId?: number | null;
   insufficientDepth: boolean;
+  /** Required input or build material with no sell orders: value and price unknown. */
+  unpriced?: true;
 }
 
 export interface SummaryGroup {
@@ -181,7 +194,10 @@ export interface SummaryGroup {
   remaining: number;
   total: number;
   names: string;
-  totalCost: number;
+  /** Null when a line in the group is unpriced. */
+  totalCost: number | null;
+  /** Set when a line in the group (shown or not) is unpriced: the total is unknown, not absent. */
+  unpriced?: true;
 }
 
 export interface OfferDetailSummary {
@@ -191,8 +207,8 @@ export interface OfferDetailSummary {
     system: string;
     security: number | null;
     runs: number;
-    capitalRequired: number;
-    buildCost: number;
+    capitalRequired: number | null;
+    buildCost: number | null;
     jobCost: number;
     storeCount: number;
     storeNames: string;
@@ -212,6 +228,7 @@ export type OfferSummary = Omit<
   | "input_lines"
   | "build_lines"
   | "fees"
+  | "patient_fees"
   | "computed_at"
 > & {
   detail_summary: OfferDetailSummary;

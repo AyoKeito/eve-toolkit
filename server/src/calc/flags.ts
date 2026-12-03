@@ -13,6 +13,7 @@ export interface QualityFlag {
     | "OFF_HUB"
     | "NO_HISTORY"
     | "INSUFFICIENT_DEPTH"
+    | "UNPRICED_INPUT"
     | "CONTRACT_PRICED"
     | "NICHE_DEMAND";
   severity: FlagSeverity;
@@ -29,7 +30,6 @@ export interface FlagInputs {
   sellOrderCount: number;
   sellTopQtyShare: number | null;
   sellMinAtJita44: boolean;
-  insufficientDepth: boolean;
   /**
    * Sell-book units listed at or below the leg's walked list price. Set only
    * for the output leg, where SLOW_FILL becomes queue-aware: the queue plus
@@ -134,15 +134,36 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     });
   }
 
-  if (inputs.insufficientDepth) {
-    flags.push({
-      code: "INSUFFICIENT_DEPTH",
-      severity: "strong",
-      message: "Persisted order-book depth does not cover the requested fill."
-    });
-  }
-
   return flags;
+}
+
+/**
+ * Row-level depth flag. `shortLegs` names every priced leg whose walk ran past the
+ * persisted levels (output buy or sell walk, required input, build material). It is a
+ * row flag, not an output-leg flag, so a short cost leg or patient walk raises it even
+ * when the output's buy-order walk is deep enough, and on contract-priced rows too.
+ */
+export function insufficientDepthFlag(shortLegs: string[]): QualityFlag | null {
+  if (shortLegs.length === 0) return null;
+  return {
+    code: "INSUFFICIENT_DEPTH",
+    severity: "strong",
+    message: `Persisted order-book depth does not cover the requested fill for ${shortLegs.join(", ")}; the missing quantity is extrapolated from the listed orders.`
+  };
+}
+
+/**
+ * A required input or build material with no sell orders at all cannot be bought, so the
+ * row's cost is unknown (the calculator shows it as unknown instead of guessing). Strong,
+ * so such rows are hidden with the other suspicious rows.
+ */
+export function unpricedInputFlag(unpricedLegs: string[]): QualityFlag | null {
+  if (unpricedLegs.length === 0) return null;
+  return {
+    code: "UNPRICED_INPUT",
+    severity: "strong",
+    message: `No sell orders for ${unpricedLegs.join(", ")}: the row's cost and profit are unknown.`
+  };
 }
 
 export function countFlags(flags: QualityFlag[]): { warn: number; strong: number } {

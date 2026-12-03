@@ -83,7 +83,7 @@
       </button>
       <div id="mfgRibbonBody" class="ribbon-body">
         <div class="ribbon-field">
-          <span class="field-label" title="Sell faction items through item-exchange contracts (a flat ~10k ISK fee) instead of the market, which zeroes sales tax and broker fees.">Sale channel</span>
+          <span class="field-label" title="List items on item-exchange contracts (a flat ~10k ISK fee) instead of sell orders: the sell-order basis pays no sales tax or broker fee. Selling into buy orders is still a market sale and pays sales tax.">Sale channel</span>
           <input id="noMarketFees" name="noMarketFees" type="checkbox" hidden />
           <button type="button" data-ribbon-toggle="noMarketFees" class="ribbon-pill" aria-pressed="false">No market fees (contract sale)</button>
         </div>
@@ -202,11 +202,11 @@
           <div class="grid-two">
             <label>
               LP budget
-              <input id="lpBudget" name="lpBudget" type="number" min="0" step="1000" placeholder="Any" title="Optional LP cap for max-feasible-runs calculations." />
+              <input id="lpBudget" name="lpBudget" type="number" min="0" step="1000" placeholder="Any" title="Optional LP cap: each row uses the most runs (up to 10,000) whose LP cost fits. Offers that cost no LP are not limited by it." />
             </label>
             <label>
               ISK budget
-              <input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any" title="Optional ISK capital cap for max-feasible-runs calculations." />
+              <input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any" title="Optional ISK cap: each row uses the most runs (up to 10,000) whose full capital, priced by walking the order books, fits. Rows with an input nobody sells are left out. A run count that needs more than the saved top 50 orders of any leg gets the Insufficient depth flag, and Hide suspicious then hides the row, so a large budget shortens the list." />
             </label>
           </div>
           <div class="grid-two ranking-limits">

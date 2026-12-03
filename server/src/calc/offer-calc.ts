@@ -2,7 +2,7 @@ import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { effectiveRuns } from "./budget.js";
 import { freshContractPrice, getContractPrice } from "./contract-prices.js";
-import { walkOrders, type OrderLevel } from "./depth.js";
+import { walkCost, walkOrders, type OrderLevel } from "./depth.js";
 import type { MarketSnapshot } from "./market-snapshot.js";
 import { feeRates } from "./fees.js";
 import {
@@ -13,7 +13,7 @@ import {
   relistDiscount,
   type FillEstimate
 } from "./fill.js";
-import { qualityFlags, type QualityFlag } from "./flags.js";
+import { insufficientDepthFlag, qualityFlags, unpricedInputFlag, type QualityFlag } from "./flags.js";
 import { jobInstallationCost, resolveFacility, type Facility } from "./job-cost.js";
 import { getBlueprintRecipe, type BlueprintRecipe, type MaterialLine } from "./manufacture.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "./risk.js";
@@ -410,12 +410,27 @@ function lineCost(
 
 const costLegFlagShareThreshold = 0.05;
 
+/** A required input or build material with no sell orders to buy it from: the walk filled
+ * nothing, so its cost is unknown, not zero. */
+export function unpricedCostLeg(line: BreakdownLine): boolean {
+  return line.quantity > 0 && line.walk.filled_qty === 0;
+}
+
+/** Sum of the legs' walked cost, or null when any leg is unpriced. */
+function legsCost(lines: BreakdownLine[]): number | null {
+  let total = 0;
+  for (const line of lines) {
+    if (unpricedCostLeg(line)) return null;
+    total += line.walk.total_value;
+  }
+  return total;
+}
+
 function lineQualityFlags(
   db: Db,
   line: BreakdownLine,
   label: string,
   memo: OfferCalcMemo,
-  includeInsufficientDepth = false,
   queueAheadQty: number | null = null
 ): QualityFlag[] {
   const price = getPrice(db, line.type_id, memo);
@@ -430,25 +445,27 @@ function lineQualityFlags(
     sellOrderCount: price?.sell_order_count ?? 0,
     sellTopQtyShare: price?.sell_top_qty_share ?? null,
     sellMinAtJita44: price?.sell_min_at_jita_44 === 1,
-    insufficientDepth: includeInsufficientDepth && line.walk.insufficient_depth,
     queueAheadQty
   }).map((flag) => ({ ...flag, message: `${label} ${line.name}: ${flag.message}` }));
 }
 
+/** Market-quality flags for the cost legs that make up a meaningful share of the priced
+ * capital. Unpriced legs are skipped here: UNPRICED_INPUT covers them. */
 function materialCostLineFlags(
   db: Db,
   lines: BreakdownLine[],
   label: string,
-  capitalRequired: number,
+  pricedCapital: number,
   memo: OfferCalcMemo
 ): QualityFlag[] {
-  if (capitalRequired <= 0) return [];
+  if (pricedCapital <= 0) return [];
   const flags: QualityFlag[] = [];
   const offHubNames: string[] = [];
 
   for (const line of lines) {
-    if (line.walk.total_value / capitalRequired < costLegFlagShareThreshold) continue;
-    for (const flag of lineQualityFlags(db, line, label, memo, false)) {
+    if (unpricedCostLeg(line)) continue;
+    if (line.walk.total_value / pricedCapital < costLegFlagShareThreshold) continue;
+    for (const flag of lineQualityFlags(db, line, label, memo)) {
       if (flag.code === "OFF_HUB") {
         offHubNames.push(line.name);
       } else if (flag.code === "BUY_SPIKE") {
@@ -491,8 +508,11 @@ function directBpcSellable(db: Db, typeId: number, memo: OfferCalcMemo): boolean
   return lacksMarketPrice(db, typeId, memo) && getContractPriceMemo(db, typeId, memo) !== null;
 }
 
-interface TargetsAndMaterials {
-  targets: SalesTarget[];
+/** A sales target before its buy-order walk. */
+type PlannedTarget = Omit<SalesTarget, "walk">;
+
+interface TargetsAndMaterials<T = SalesTarget> {
+  targets: T[];
   /** Material-efficiency–reduced quantities — what the builder actually consumes
    * and pays for (drives build_cost). Equals baseMaterials when meMult is 1. */
   materials: MaterialLine[];
@@ -509,15 +529,16 @@ function applyMaterialEfficiency(baseQty: number, runs: number, meMult: number):
   return Math.max(runs, Math.ceil(Math.round(baseQty * meMult * 100) / 100));
 }
 
-function buildTargetsAndMaterials(
+/** What the row sells and what it builds from at `runs` runs, without walking any book. */
+function planTargetsAndMaterials(
   db: Db,
   products: OfferItem[],
   runs: number,
   memo: OfferCalcMemo,
   variant: OfferVariant,
   meMult = 1
-): TargetsAndMaterials {
-  const targets: SalesTarget[] = [];
+): TargetsAndMaterials<PlannedTarget> {
+  const targets: PlannedTarget[] = [];
   const materialMap = new Map<number, number>();
   const baseMaterialMap = new Map<number, number>();
   let sellableRecipeProducts = 0;
@@ -534,13 +555,10 @@ function buildTargetsAndMaterials(
 
     if (!recipe || (variant === "sell" && directSellable)) {
       if (directSellable) sellableRecipeProducts += 1;
-      const quantity = product.quantity * runs;
-      const walk = walkOrders(getBook(db, product.type_id, "buy", memo), quantity);
       targets.push({
         type_id: product.type_id,
         name: product.type_name,
-        quantity,
-        walk,
+        quantity: product.quantity * runs,
         source_type_id: product.type_id,
         source_name: product.type_name,
         is_bpc: false
@@ -548,14 +566,10 @@ function buildTargetsAndMaterials(
       continue;
     }
 
-    const quantity = product.quantity * recipe.runs * runs;
-    const productName = getTypeName(db, recipe.product_type_id, memo);
-    const walk = walkOrders(getBook(db, recipe.product_type_id, "buy", memo), quantity);
     targets.push({
       type_id: recipe.product_type_id,
-      name: productName,
-      quantity,
-      walk,
+      name: getTypeName(db, recipe.product_type_id, memo),
+      quantity: product.quantity * recipe.runs * runs,
       source_type_id: product.type_id,
       source_name: product.type_name,
       is_bpc: true
@@ -585,62 +599,160 @@ function buildTargetsAndMaterials(
   };
 }
 
-function capitalPerRun(
+function buildTargetsAndMaterials(
   db: Db,
-  offer: OfferBase,
   products: OfferItem[],
-  required: OfferItem[],
+  runs: number,
+  memo: OfferCalcMemo,
+  variant: OfferVariant,
+  meMult = 1
+): TargetsAndMaterials {
+  const plan = planTargetsAndMaterials(db, products, runs, memo, variant, meMult);
+  return {
+    ...plan,
+    // Field order as before the plan/walk split, so serialized rows do not change.
+    targets: plan.targets.map((target) => ({
+      type_id: target.type_id,
+      name: target.name,
+      quantity: target.quantity,
+      walk: walkOrders(getBook(db, target.type_id, "buy", memo), target.quantity),
+      source_type_id: target.source_type_id,
+      source_name: target.source_name,
+      is_bpc: target.is_bpc
+    }))
+  };
+}
+
+/** Manufacturing job installation fee, manufacture rows only (the (sell) variant runs no
+ * job, and non-BPC rows have no materials). EIV uses the ME-0 base quantities (job fees
+ * ignore material efficiency) against CCP adjusted prices; materials CCP does not price
+ * are skipped, so job cost is understated, never wrong. */
+function manufactureJobCost(
+  db: Db,
+  targets: PlannedTarget[],
+  baseMaterials: MaterialLine[],
   memo: OfferCalcMemo,
   facility: Facility,
   variant: OfferVariant
 ): number {
-  // Budget capital uses the ME-reduced materials (matching displayed build_cost); the BPC
-  // opportunity cost is not ISK the player fronts, so it stays out of the affordable-runs math.
-  // Build for the row's actual variant: a (sell) row never buys build materials, so capping
-  // its affordable runs against the base variant's build cost would hide affordable rows.
-  const { targets, materials, baseMaterials } = buildTargetsAndMaterials(db, products, 1, memo, variant, facility.meMult);
+  const isManufacture = variant === "base" && targets.some((target) => target.is_bpc);
+  if (!isManufacture) return 0;
+  const eiv = baseMaterials.reduce((sum, material) => {
+    const adjusted = getAdjustedPrice(db, material.type_id, memo);
+    return adjusted !== null ? sum + material.quantity * adjusted : sum;
+  }, 0);
+  return jobInstallationCost(eiv, facility.cost);
+}
+
+interface CostLegs {
+  targets: SalesTarget[];
+  inputLines: BreakdownLine[];
+  buildLines: BreakdownLine[];
+  iskCost: number;
+  /** Null when a required input has no sell orders. */
+  inputCost: number | null;
+  /** Null when a build material has no sell orders. */
+  buildCost: number | null;
+  jobCost: number;
+  /** iskCost + inputCost + buildCost + jobCost; null when any cost leg is unpriced. */
+  capitalRequired: number | null;
+  /** False when a requested sell variant does not exist for this offer. */
+  valid: boolean;
+}
+
+/**
+ * Everything the row pays for at `runs` runs, with the breakdown lines. Built for the
+ * row's own variant: a (sell) row never buys build materials. The consumed BPC is paid in
+ * LP, not ISK, so it is not capital. capitalAtRuns must give the same capital.
+ */
+function costLegsForRuns(
+  db: Db,
+  offer: OfferBase,
+  products: OfferItem[],
+  requiredItems: OfferItem[],
+  memo: OfferCalcMemo,
+  facility: Facility,
+  variant: OfferVariant,
+  runs: number
+): CostLegs {
+  const { targets, materials, baseMaterials, valid } = buildTargetsAndMaterials(
+    db,
+    products,
+    runs,
+    memo,
+    variant,
+    facility.meMult
+  );
+  const inputLines = requiredItems.map((item) =>
+    lineCost(db, item.type_id, item.type_name, item.quantity * runs, "sell", memo)
+  );
+  const buildLines = materials.map((material) =>
+    lineCost(db, material.type_id, getTypeName(db, material.type_id, memo), material.quantity, "sell", memo)
+  );
+  const iskCost = offer.isk_cost * runs;
+  const inputCost = legsCost(inputLines);
+  const buildCost = legsCost(buildLines);
+  const jobCost = manufactureJobCost(db, targets, baseMaterials, memo, facility, variant);
+  return {
+    targets,
+    inputLines,
+    buildLines,
+    iskCost,
+    inputCost,
+    buildCost,
+    jobCost,
+    capitalRequired: inputCost === null || buildCost === null ? null : iskCost + inputCost + buildCost + jobCost,
+    valid
+  };
+}
+
+/**
+ * costLegsForRuns(...).capitalRequired, priced with the same walks and additions in the
+ * same order (so the two are equal to the last bit) but without walking the outputs or
+ * building any breakdown. The ISK-budget search evaluates it several times per row.
+ * Null when the variant does not exist or a cost leg has no sell orders.
+ */
+function capitalAtRuns(
+  db: Db,
+  offer: OfferBase,
+  products: OfferItem[],
+  requiredItems: OfferItem[],
+  memo: OfferCalcMemo,
+  facility: Facility,
+  variant: OfferVariant,
+  runs: number
+): number | null {
+  const { targets, materials, baseMaterials, valid } = planTargetsAndMaterials(
+    db,
+    products,
+    runs,
+    memo,
+    variant,
+    facility.meMult
+  );
+  if (!valid) return null;
   let inputCost = 0;
-  for (const item of required) {
-    inputCost += lineCost(db, item.type_id, item.type_name, item.quantity, "sell", memo).walk.total_value;
+  for (const item of requiredItems) {
+    const quantity = item.quantity * runs;
+    const walk = walkCost(getBook(db, item.type_id, "sell", memo), quantity);
+    if (quantity > 0 && walk.filled === 0) return null;
+    inputCost += walk.total;
   }
   let buildCost = 0;
   for (const material of materials) {
-    buildCost += lineCost(
-      db,
-      material.type_id,
-      getTypeName(db, material.type_id, memo),
-      material.quantity,
-      "sell",
-      memo
-    ).walk.total_value;
+    const walk = walkCost(getBook(db, material.type_id, "sell", memo), material.quantity);
+    if (material.quantity > 0 && walk.filled === 0) return null;
+    buildCost += walk.total;
   }
-  // The manufacturing job installation fee is real ISK the builder fronts, so it must be part of
-  // the per-run capital the affordable-runs cap divides the budget by — otherwise runs*perRunCapital
-  // sits under the budget while capital_required (which DOES include the fee) comes out over it, and
-  // a 1,000 ISK budget could return a 1,081 ISK requirement. Manufacture rows only; mirrors the
-  // isManufacture / eiv / jobCost path in calculateOffer.
-  const isManufacture = variant === "base" && targets.some((target) => target.is_bpc);
-  const eiv = isManufacture
-    ? baseMaterials.reduce((sum, material) => {
-        const adjusted = getAdjustedPrice(db, material.type_id, memo);
-        return adjusted !== null ? sum + material.quantity * adjusted : sum;
-      }, 0)
-    : 0;
-  const jobCost = isManufacture ? jobInstallationCost(eiv, facility.cost) : 0;
-  return offer.isk_cost + inputCost + buildCost + jobCost;
+  const jobCost = manufactureJobCost(db, targets, baseMaterials, memo, facility, variant);
+  return offer.isk_cost * runs + inputCost + buildCost + jobCost;
 }
 
-function capitalRequiredForRuns(
-  db: Db,
-  offer: OfferBase,
-  products: OfferItem[],
-  required: OfferItem[],
-  query: OfferQuery,
-  memo: OfferCalcMemo,
-  facility: Facility,
-  variant: OfferVariant
-): number {
-  return query.iskBudget === undefined ? 0 : capitalPerRun(db, offer, products, required, memo, facility, variant);
+/** Walked cost of the legs, unpriced legs counting 0 (their walk filled nothing). */
+function walkedCost(lines: BreakdownLine[]): number {
+  let total = 0;
+  for (const line of lines) total += line.walk.total_value;
+  return total;
 }
 
 function offerHasVanityTarget(db: Db, products: OfferItem[], targets: SalesTarget[], memo: OfferCalcMemo): boolean {
@@ -676,14 +788,22 @@ function summaryLine(line: BreakdownLine): SummaryLine {
   };
 }
 
+/** A required input or build material line: an unpriced leg shows no value instead of 0. */
+function costSummaryLine(line: BreakdownLine): SummaryLine {
+  if (!unpricedCostLeg(line)) return summaryLine(line);
+  return { name: line.name, quantity: line.quantity, totalValue: null, avgPrice: null, insufficientDepth: false, unpriced: true };
+}
+
 function summaryGroup(lines: SummaryLine[], limit: number): SummaryGroup {
-  const totalCost = lines.reduce((sum, line) => sum + (line.totalValue ?? 0), 0);
+  // An unpriced line makes the group's total unknown rather than understated.
+  const unpriced = lines.some((line) => line.unpriced);
   return {
     items: lines.slice(0, limit),
     remaining: Math.max(0, lines.length - limit),
     total: lines.length,
     names: lines.map((line) => line.name).join(", "),
-    totalCost
+    totalCost: unpriced ? null : lines.reduce((sum, line) => sum + (line.totalValue ?? 0), 0),
+    ...(unpriced ? { unpriced: true as const } : {})
   };
 }
 
@@ -716,6 +836,7 @@ export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell")
     input_lines: _inputLines,
     build_lines: _buildLines,
     fees: _fees,
+    patient_fees: _patientFees,
     computed_at: _computedAt,
     ...summary
   } = row;
@@ -736,8 +857,8 @@ export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell")
         storeNames: (row.store_options ?? [storeOption(row)]).map((store) => store.corp_name).join(", ")
       },
       products: summaryGroup(displayTargets.map(summaryLine), 2),
-      requiredItems: summaryGroup(row.input_lines.map(summaryLine), 3),
-      buildMaterials: summaryGroup(row.build_lines.map(summaryLine), row.build_lines.length),
+      requiredItems: summaryGroup(row.input_lines.map(costSummaryLine), 3),
+      buildMaterials: summaryGroup(row.build_lines.map(costSummaryLine), row.build_lines.length),
       sourceOrders: summaryGroup(sourceOrders, 4)
     }
   };
@@ -760,69 +881,52 @@ export function calculateOffer(
   // Default/absent resolves to the NPC, ME-0, house-default-index facility, so the
   // default-view rows are identical to the persisted calc table (no recompute needed).
   const facility = resolveFacility(query);
-  const perRunCapital = capitalRequiredForRuns(db, offer, products, requiredItems, query, memo, facility, variant);
-  const runs = effectiveRuns(offer.lp_cost, perRunCapital, query);
+  // The ISK-budget search prices capital with capitalAtRuns, which equals the
+  // capital_required costLegsForRuns gives at the same run count, so the runs it settles
+  // on always yield a capital_required inside the budget.
+  const capitalForRuns = (probeRuns: number): number | null =>
+    capitalAtRuns(db, offer, products, requiredItems, memo, facility, variant, probeRuns);
+  const runs = effectiveRuns(offer.lp_cost, query.iskBudget === undefined ? null : capitalForRuns, query);
   if (runs <= 0) return null;
 
-  const { targets, materials, baseMaterials, valid } = buildTargetsAndMaterials(
-    db,
-    products,
-    runs,
-    memo,
-    variant,
-    facility.meMult
-  );
+  const { targets, inputLines, buildLines, iskCost, inputCost, buildCost, jobCost, capitalRequired, valid } =
+    costLegsForRuns(db, offer, products, requiredItems, memo, facility, variant, runs);
   if (!valid) return null;
+  // A seller lists against the ask book: the quantity past its listed depth is priced at
+  // the cheapest listed ask, not at the deepest (possibly troll) one.
   const patientTargets: SalesTarget[] = targets.map((target) => ({
     ...target,
-    walk: walkOrders(getBook(db, target.type_id, "sell", memo), target.quantity)
+    walk: walkOrders(getBook(db, target.type_id, "sell", memo), target.quantity, "lowest")
   }));
-
-  const inputLines = requiredItems.map((item) =>
-    lineCost(db, item.type_id, item.type_name, item.quantity * runs, "sell", memo)
-  );
-  const buildLines = materials.map((material) =>
-    lineCost(db, material.type_id, getTypeName(db, material.type_id, memo), material.quantity, "sell", memo)
-  );
 
   const productValueInstant = targets.reduce((sum, target) => sum + target.walk.total_value, 0);
   const productValuePatient = patientTargets.reduce((sum, target) => sum + target.walk.total_value, 0);
-  const inputCost = inputLines.reduce((sum, line) => sum + line.walk.total_value, 0);
-  const buildCost = buildLines.reduce((sum, line) => sum + line.walk.total_value, 0);
-  const iskCost = offer.isk_cost * runs;
   const lpCost = offer.lp_cost * runs;
 
-  // Manufacturing job installation fee, manufacture rows only (the (sell) variant
-  // runs no job, and non-BPC rows have no materials). EIV uses the ME-0 base
-  // quantities (job fees ignore material efficiency) against CCP adjusted prices;
-  // materials CCP does not price are skipped, so job cost is understated, never wrong.
-  const isManufacture = variant === "base" && targets.some((target) => target.is_bpc);
-  const eiv = isManufacture
-    ? baseMaterials.reduce((sum, material) => {
-        const adjusted = getAdjustedPrice(db, material.type_id, memo);
-        return adjusted !== null ? sum + material.quantity * adjusted : sum;
-      }, 0)
-    : 0;
-  const jobCost = isManufacture ? jobInstallationCost(eiv, facility.cost) : 0;
-  // Contract-sale channel: zero market fees. The skill-driven feeRates() floor at
-  // ~3.375% tax / 1% broker, so this is the only way to model the ~0-fee item-exchange
-  // contract path that high-value faction LP items are actually sold through.
-  const fees = query.noMarketFees ? { salesTaxRate: 0, brokerFeeRate: 0 } : feeRates(query);
+  // Selling into buy orders is always a market transaction and pays sales tax.
+  const fees = feeRates(query);
+  // Contract-sale channel (noMarketFees): the patient listing goes on an item-exchange
+  // contract instead of the market, which pays neither sales tax nor broker fee. The
+  // skill-driven feeRates() floor at ~3.375% tax / 1% broker, so this is the only way to
+  // model the ~0-fee contract path high-value faction LP items are actually sold through.
+  // A contract cannot fill a buy order, so the instant channel keeps the market fees.
+  const patientFees = query.noMarketFees ? { salesTaxRate: 0, brokerFeeRate: 0 } : fees;
 
   // Contract-priced targets have no bid book — public contracts are ask-only.
   // When every output is contract-priced the instant channel does not exist,
   // and pretending it nets -isk_cost would just rank honest rows as losses.
   const contractPriced = (target: SalesTarget): boolean => memo.contractPricedBooks.has(target.type_id);
   const hasInstantChannel = targets.length === 0 || targets.some((target) => !contractPriced(target));
-  const netInstant = hasInstantChannel
-    ? productValueInstant * (1 - fees.salesTaxRate) - iskCost - inputCost - buildCost - jobCost
-    : null;
   // The consumed BPC was paid for in LP, not ISK: it is neither deducted from net
   // profit nor counted as deployed capital. The alternative of selling it instead
   // of building is represented by the separate (sell) variant row, not here. The job
   // installation fee, by contrast, IS real ISK the builder fronts — it deducts from
-  // net (above and below) and counts toward deployed capital.
-  const capitalRequired = iskCost + inputCost + buildCost + jobCost;
+  // net (above and below) and counts toward deployed capital. A cost leg with no sell
+  // orders leaves the cost unknown, and so every profit figure built on it.
+  const netInstant =
+    hasInstantChannel && inputCost !== null && buildCost !== null
+      ? productValueInstant * (1 - fees.salesTaxRate) - iskCost - inputCost - buildCost - jobCost
+      : null;
   const primaryTarget = targets[0];
   const primaryPatient = patientTargets[0];
   const primaryHistory = primaryTarget ? getHistory(db, primaryTarget.type_id, memo) : null;
@@ -845,17 +949,19 @@ export function calculateOffer(
   );
   const marketValuePatient = productValuePatient - contractValuePatient;
   let netPatient =
-    marketValuePatient * (1 - fees.salesTaxRate - fees.brokerFeeRate) +
-    contractValuePatient -
-    iskCost -
-    inputCost -
-    buildCost -
-    jobCost;
-  if (query.realisticPatient && fill.daysToFill !== null && netInstant !== null) {
+    inputCost !== null && buildCost !== null
+      ? marketValuePatient * (1 - patientFees.salesTaxRate - patientFees.brokerFeeRate) +
+        contractValuePatient -
+        iskCost -
+        inputCost -
+        buildCost -
+        jobCost
+      : null;
+  if (query.realisticPatient && fill.daysToFill !== null && netInstant !== null && netPatient !== null) {
     const relistCost =
       expectedRelists(fill.daysToFill) *
       (1 - relistDiscount(query.advBro ?? 0)) *
-      fees.brokerFeeRate *
+      patientFees.brokerFeeRate *
       marketValuePatient;
     netPatient = effectivePatientNet(netInstant, netPatient - relistCost, fill.daysToFill);
   }
@@ -863,19 +969,40 @@ export function calculateOffer(
   // Contract-priced targets have no order book BY DEFINITION — an empty buy side
   // is not "insufficient depth" and zero orders are not a "thin book". Their one
   // honest signal is the CONTRACT_PRICED flag below; market-microstructure flags
-  // would make every such row suspicious-by-construction and hide it.
-  const insufficientDepth =
-    targets.some((target) => !contractPriced(target) && target.walk.insufficient_depth) ||
-    patientTargets.some((target) => !contractPriced(target) && target.walk.insufficient_depth) ||
-    inputLines.some((line) => line.walk.insufficient_depth) ||
-    buildLines.some((line) => line.walk.insufficient_depth);
+  // would make every such row suspicious-by-construction and hide it. Their cost
+  // legs are ordinary market purchases and are checked like any other row's.
+  // Plain loops, one pass per leg list: this runs for every row of every live listing,
+  // and on the common row nothing is short or unpriced, so nothing is built.
+  const shortLegs: string[] = [];
+  const unpricedLegs: string[] = [];
+  for (const target of targets) {
+    if (target.walk.insufficient_depth && !contractPriced(target)) shortLegs.push(`output ${target.name} (buy orders)`);
+  }
+  for (const target of patientTargets) {
+    if (target.walk.insufficient_depth && !contractPriced(target)) shortLegs.push(`output ${target.name} (sell orders)`);
+  }
+  for (const line of inputLines) {
+    if (unpricedCostLeg(line)) unpricedLegs.push(`required input ${line.name}`);
+    else if (line.walk.insufficient_depth) shortLegs.push(`required input ${line.name}`);
+  }
+  for (const line of buildLines) {
+    if (unpricedCostLeg(line)) unpricedLegs.push(`build material ${line.name}`);
+    else if (line.walk.insufficient_depth) shortLegs.push(`build material ${line.name}`);
+  }
+  const depthFlag = insufficientDepthFlag(shortLegs);
+  const unpricedFlag = unpricedInputFlag(unpricedLegs);
+  // Which cost legs are large enough to flag is judged against the capital that is priced:
+  // with an unpriced leg that is the other legs' cost (never shown as the row's cost).
+  const pricedCapital = capitalRequired ?? iskCost + jobCost + walkedCost(inputLines) + walkedCost(buildLines);
 
   const flags = [
     ...(primaryTarget && !contractPriced(primaryTarget)
-      ? lineQualityFlags(db, primaryTarget, "Output", memo, insufficientDepth, fill.queueAhead)
+      ? lineQualityFlags(db, primaryTarget, "Output", memo, fill.queueAhead)
       : []),
-    ...materialCostLineFlags(db, inputLines, "Required input", capitalRequired, memo),
-    ...materialCostLineFlags(db, buildLines, "Build material", capitalRequired, memo)
+    ...(depthFlag ? [depthFlag] : []),
+    ...(unpricedFlag ? [unpricedFlag] : []),
+    ...materialCostLineFlags(db, inputLines, "Required input", pricedCapital, memo),
+    ...materialCostLineFlags(db, buildLines, "Build material", pricedCapital, memo)
   ];
   const contractPricedRow = patientTargets.some((target) => memo.contractPricedBooks.has(target.type_id));
   for (const target of patientTargets) {
@@ -909,7 +1036,7 @@ export function calculateOffer(
   const cargo = targets.reduce((sum, target) => sum + getPackagedVolume(db, target.type_id, memo) * target.quantity, 0);
   const daysOfSupply = primaryTarget && avgDailyVolume && avgDailyVolume > 0 ? primaryTarget.quantity / avgDailyVolume : null;
   const instantRatio = lpCost > 0 && netInstant !== null ? netInstant / lpCost : null;
-  const patientRatio = lpCost > 0 ? netPatient / lpCost : null;
+  const patientRatio = lpCost > 0 && netPatient !== null ? netPatient / lpCost : null;
   const selectedRatio = ratioForBasis(instantRatio, patientRatio, valuationBasis(query));
   const isVanity = offerHasVanityTarget(db, products, targets, memo);
 
@@ -918,8 +1045,13 @@ export function calculateOffer(
   // thousands of percent and means nothing — the row's real cost is LP, which ROI
   // can't express. Suppress it like isk_per_hour; isk_per_lp carries the signal.
   const roiInstant =
-    variant === "sell" || capitalRequired <= 0 || netInstant === null ? null : netInstant / capitalRequired;
-  const roiPatient = variant === "sell" || capitalRequired <= 0 ? null : netPatient / capitalRequired;
+    variant === "sell" || capitalRequired === null || capitalRequired <= 0 || netInstant === null
+      ? null
+      : netInstant / capitalRequired;
+  const roiPatient =
+    variant === "sell" || capitalRequired === null || capitalRequired <= 0 || netPatient === null
+      ? null
+      : netPatient / capitalRequired;
 
   return {
     offer_id: variant === "sell" ? offer.offer_id + SELL_VARIANT_OFFSET : offer.offer_id,
@@ -976,6 +1108,7 @@ export function calculateOffer(
     // `query.lpPerHour &&` truthiness (undefined/0 rate → null).
     isk_per_hour: iskPerHour(selectedRatio, query.lpPerHour ?? 0, contractPricedRow),
     fees,
+    patient_fees: patientFees,
     flags,
     fetched_at: offer.fetched_at,
     computed_at: nowIso()

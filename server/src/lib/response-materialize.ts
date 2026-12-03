@@ -10,7 +10,7 @@ import { listOfferCalcs } from "../calc/offer-list.js";
 import { SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../calc/offer-calc.js";
 // Value imports from the leaf modules (not the ratio.js barrel — see note above).
 import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis } from "../calc/offer-types.js";
-import { sortExpr } from "../calc/offer-sort.js";
+import { offerOrderBySql } from "../calc/offer-sort.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "../calc/risk.js";
 import { uniqueStoreOptionsByCorpId } from "./offer-grouping.js";
 import { computeGenerationEtag, currentComputeGeneration } from "./compute-generation.js";
@@ -35,10 +35,12 @@ interface BuiltResponseCacheRecord {
 }
 
 type SummaryCacheRow = {
-  summary: string | null;
   offer_id: number;
   corp_id: number;
   corp_name: string;
+  corp_system: string | null;
+  corp_station: string | null;
+  corp_security: number | null;
   risk_tier: string;
   access_risk_tier: string;
   lp_source_tier: string;
@@ -208,15 +210,17 @@ function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSumm
     is_vanity: false,
     product_value_instant: 0,
     product_value_patient: 0,
-    input_cost: 0,
-    build_cost: 0,
+    // No persisted summary means the costs and profits are unknown, not 0. persistCalcs writes a
+    // summary for every row, so this only runs for a calc row inserted some other way.
+    input_cost: null,
+    build_cost: null,
     job_cost: 0,
-    net_profit_instant: 0,
-    net_profit_patient: 0,
+    net_profit_instant: null,
+    net_profit_patient: null,
     isk_per_lp: selectedRatio,
     isk_per_lp_instant: row.isk_per_lp_instant,
     isk_per_lp_patient: row.isk_per_lp_patient,
-    capital_required: 0,
+    capital_required: null,
     roi_instant: row.roi_instant,
     roi_patient: null,
     days_of_supply: null,
@@ -253,12 +257,15 @@ function currentFlags(row: SummaryCacheRow): OfferSummary["flags"] {
   return JSON.parse(row.flags_json || "[]") as OfferSummary["flags"];
 }
 
-function storeOption(row: OfferSummary): NonNullable<OfferSummary["store_options"]>[number] {
+type StoreOptionRow = NonNullable<OfferSummary["store_options"]>[number];
+
+/** The store option the live path builds (offer-types storeOption) from the same corporation row. */
+function storeOptionFromRow(row: SummaryCacheRow): StoreOptionRow {
   return {
     corp_id: row.corp_id,
     corp_name: row.corp_name,
     risk_tier: normalizeRiskTier(row.risk_tier as RiskTier) as OfferSummary["risk_tier"],
-    access_risk_tier: normalizeRiskTier((row.access_risk_tier ?? row.risk_tier) as RiskTier) as OfferSummary["access_risk_tier"],
+    access_risk_tier: normalizeRiskTier(row.access_risk_tier as RiskTier) as OfferSummary["access_risk_tier"],
     corp_system: row.corp_system,
     corp_station: row.corp_station,
     corp_security: row.corp_security
@@ -277,21 +284,26 @@ function groupSignature(row: SummaryCacheRow): string {
   });
 }
 
-function uniqueStoreOptions(options: NonNullable<OfferSummary["store_options"]>): NonNullable<OfferSummary["store_options"]> {
+function uniqueStoreOptions(options: StoreOptionRow[]): StoreOptionRow[] {
   return uniqueStoreOptionsByCorpId(options);
 }
 
 const hotSorts100: SortBy[] = ["iskPerLp", "instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume"];
 const hotSortsDeep: SortBy[] = ["iskPerLp", "instant", "patient", "volume"];
 
-function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", basis: Basis = "best"): OfferSummary[] {
-  const orderExpr = sortExpr(sortBy, basis);
-  const rows = db.prepare(`
+/** Every calc row the canonical default view shows, in list order, without the summary JSON. */
+function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): SummaryCacheRow[] {
+  // No LIMIT: duplicate stores of one economics group can sit anywhere among their tied
+  // rows, and a group can have 100+ stores, so any raw-row cap can cut groups or stores
+  // the live path keeps. The rows are small; only the kept groups' summaries are parsed.
+  return db.prepare(`
     SELECT
-      calc.api_summary_json AS summary,
       calc.offer_id,
       calc.corp_id,
       corp.name AS corp_name,
+      corp.hq_system_name AS corp_system,
+      corp.hq_station_name AS corp_station,
+      corp.hq_security_status AS corp_security,
       calc.risk_tier,
       COALESCE(NULLIF(calc.access_risk_tier, ''), calc.risk_tier) AS access_risk_tier,
       calc.lp_source_tier,
@@ -321,44 +333,40 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
       AND calc.has_manufactured_bpc=0
       AND calc.offer_id < ${SELL_VARIANT_OFFSET}
       AND COALESCE(calc.avg_daily_volume_28d, 0)>=0
-    ORDER BY (${orderExpr}) IS NULL ASC, ${orderExpr} DESC, calc.isk_per_lp_instant DESC, calc.offer_id ASC
-    LIMIT ?
-  `).all(Math.max(250, limit * 20)) as SummaryCacheRow[];
+    ORDER BY ${offerOrderBySql(sortBy, basis)}
+  `).all() as SummaryCacheRow[];
+}
 
-  const groups = new Map<string, { row: SummaryCacheRow; summary: OfferSummary }>();
-  for (const row of rows) {
+function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", basis: Basis = "best"): OfferSummary[] {
+  // Group exactly as the live path does: the first `limit` economics groups in list order,
+  // each with every store that shares its economics, wherever those stores sit in the order.
+  const groups = new Map<string, { head: SummaryCacheRow; stores: StoreOptionRow[] }>();
+  for (const row of canonicalOfferRowsInOrder(db, sortBy, basis)) {
     const key = groupSignature(row);
-    // Once the page is full, keep scanning for extra stores of the groups already kept (they
-    // merge into store_count/store_options) but start no new group. Breaking out the moment the
-    // limit-th group formed dropped that group's remaining stores.
-    if (!groups.has(key) && groups.size >= limit) continue;
-    const parsed = row.summary ? (JSON.parse(row.summary) as OfferSummary) : fallbackSummary(row, basis);
-    const selectedRatio = ratioForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis);
-    parsed.flags = currentFlags(row);
-    parsed.isk_per_lp = selectedRatio;
-    parsed.isk_per_lp_instant = row.isk_per_lp_instant;
-    parsed.isk_per_lp_patient = row.isk_per_lp_patient;
-    parsed.risk_tier = normalizeRiskTier(parsed.risk_tier as RiskTier) as OfferSummary["risk_tier"];
-    parsed.access_risk_tier = normalizeRiskTier(
-      (parsed.access_risk_tier ?? row.access_risk_tier) as RiskTier
-    ) as OfferSummary["access_risk_tier"];
     const existing = groups.get(key);
-    if (!existing) {
-      parsed.store_count = 1;
-      parsed.store_options = [storeOption(parsed)];
-      parsed.isk_per_hour = iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, parsed.contract_priced);
-      groups.set(key, { row, summary: parsed });
-    } else {
-      const storeOptions = uniqueStoreOptions([...(existing.summary.store_options ?? [storeOption(existing.summary)]), storeOption(parsed)]);
-      existing.summary.store_count = storeOptions.length;
-      existing.summary.store_options = storeOptions;
-      existing.summary.access_risk_tier = leastRiskTier(storeOptions.map((option) => option.access_risk_tier));
-      existing.summary.detail_summary.store.storeCount = storeOptions.length;
-      existing.summary.detail_summary.store.storeNames = storeOptions.map((option) => option.corp_name).join(", ");
-    }
+    if (existing) existing.stores.push(storeOptionFromRow(row));
+    else if (groups.size < limit) groups.set(key, { head: row, stores: [storeOptionFromRow(row)] });
   }
 
-  return [...groups.values()].slice(0, limit).map(({ summary }, index) => ({ ...summary, rank: index + 1 }));
+  const summaryStmt = db.prepare("SELECT api_summary_json FROM calc WHERE offer_id=?");
+  return [...groups.values()].map(({ head, stores }, index) => {
+    const json = summaryStmt.pluck().get(head.offer_id) as string | null | undefined;
+    const parsed = json ? (JSON.parse(json) as OfferSummary) : fallbackSummary(head, basis);
+    const selectedRatio = ratioForBasis(head.isk_per_lp_instant, head.isk_per_lp_patient, basis);
+    parsed.flags = currentFlags(head);
+    parsed.isk_per_lp = selectedRatio;
+    parsed.isk_per_lp_instant = head.isk_per_lp_instant;
+    parsed.isk_per_lp_patient = head.isk_per_lp_patient;
+    parsed.isk_per_hour = iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, parsed.contract_priced);
+    parsed.risk_tier = normalizeRiskTier(parsed.risk_tier as RiskTier) as OfferSummary["risk_tier"];
+    const storeOptions = uniqueStoreOptions(stores);
+    parsed.store_count = storeOptions.length;
+    parsed.store_options = storeOptions;
+    parsed.access_risk_tier = leastRiskTier(storeOptions.map((option) => option.access_risk_tier));
+    parsed.detail_summary.store.storeCount = storeOptions.length;
+    parsed.detail_summary.store.storeNames = storeOptions.map((option) => option.corp_name).join(", ");
+    return { ...parsed, rank: index + 1 };
+  });
 }
 
 export function canonicalCorps(db: Db): { rows: unknown[] } {

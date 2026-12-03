@@ -1,12 +1,12 @@
 import type { FastifyRequest } from "fastify";
 import type { Basis, BpcMode, Level5MissionsMode, OfferQuery, SortBy } from "../calc/ratio.js";
+import { MAX_RUNS } from "../calc/budget.js";
 import { DEFAULT_LP_PER_HOUR } from "../calc/offer-types.js";
 import type { RiskTier } from "../calc/risk.js";
 
 /** A raw parsed query-string value (Fastify gives repeated params as arrays). */
 export type QueryValue = string | string[] | undefined;
 export type QueryRecord = Record<string, QueryValue>;
-const maxRuns = 10_000;
 
 /**
  * Escape SQLite LIKE special characters (%, _, and the backslash escape char)
@@ -136,7 +136,7 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     corpStand: num(first(query.corpStand)),
     maxStanding: num(first(query.maxStanding)),
     includeFW: bool(first(query.includeFW)),
-    runs: boundedInt(first(query.runs), 1, maxRuns),
+    runs: boundedInt(first(query.runs), 1, MAX_RUNS),
     lpBudget: num(first(query.lpBudget)),
     iskBudget: num(first(query.iskBudget)),
     lpPerHour: positiveRate(num(first(query.lpPerHour)), DEFAULT_LP_PER_HOUR),

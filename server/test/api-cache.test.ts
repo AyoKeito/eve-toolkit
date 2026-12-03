@@ -27,6 +27,7 @@ import {
 } from "../src/lib/response-materialize.js";
 import type { OfferSummary } from "../src/calc/ratio.js";
 import { ResponseCache } from "../src/lib/response-cache.js";
+import { listOfferCalcs, recomputeAndPersist } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 test("cacheable read endpoints advertise browser and CDN caching aligned to compute cadence", async () => {
@@ -405,7 +406,10 @@ test("materializeCanonicalResponses uses current calc flags over stale embedded 
   const staleSummary = JSON.stringify({
     offer_id: 101,
     offer_name: "Cache Module",
-    flags: [{ code: "PRICE_SPIKE", severity: "strong", message: "stale embedded summary" }]
+    flags: [{ code: "PRICE_SPIKE", severity: "strong", message: "stale embedded summary" }],
+    // Every persisted summary carries the drawer block (summarizeOfferCalc); materialize
+    // rewrites its store count.
+    detail_summary: { store: { corpName: "Cache Corp", storeCount: 1, storeNames: "Cache Corp" } }
   });
   db.prepare(`
     INSERT INTO calc(
@@ -630,6 +634,107 @@ test("materialized response_cache ignores v6 blobs with truncated store counts a
   assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
   assert.equal(readMaterializedResponse(db, "/api/offers/top.csv "), null);
   assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v6"`);
+
+  db.close();
+});
+
+test("materialized response_cache ignores v7 blobs that price unsold inputs at 0 ISK", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  const insert = db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, ?, ?, NULL, ?, 'now')
+  `);
+  // v7 bodies: a Navy hull whose State Military Stockpile Supply Package has no sell orders shows
+  // input_cost 0 and a ratio without UNPRICED_INPUT, and sortBy=lp pages hold fewer than n rows.
+  insert.run(
+    "/api/offers/top ",
+    generation,
+    "application/json; charset=utf-8",
+    Buffer.from(JSON.stringify({ rows: [{ offer_name: "Federation Navy Comet", input_cost: 0, isk_per_lp: 6480, flags: [] }] })),
+    `W/"gen-${generation}-v7"`
+  );
+  insert.run(
+    "/api/offers/top sortBy=lp",
+    generation,
+    "application/json; charset=utf-8",
+    Buffer.from(JSON.stringify({ rows: Array.from({ length: 85 }, (_, index) => ({ rank: index + 1 })) })),
+    `W/"gen-${generation}-v7"`
+  );
+
+  assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
+  assert.equal(readMaterializedResponse(db, "/api/offers/top sortBy=lp"), null);
+  assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v7"`);
+
+  db.close();
+});
+
+test("materialized pages hold n groups with every store when groups have more than 20 stores", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // 21 stores each sell the same 101 offers: 2,121 calc rows. A raw-row cap of n * 20 = 2,000
+  // rows reaches only 96 of the groups, the last with 5 of its 21 stores.
+  const corpIds = Array.from({ length: 21 }, (_, index) => 1_000_100 + index);
+  for (const corpId of corpIds) {
+    db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier) VALUES (?, ?, 'HIGHSEC', 'STANDARD')").run(
+      corpId,
+      `Navy Corp ${corpId}`
+    );
+  }
+  const insertOffer = db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, ?, ?, ?, ?, 'now', '{}')"
+  );
+  const insertProduct = db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)");
+  for (let index = 0; index < 101; index += 1) {
+    const typeId = 40_000 + index;
+    const sell = 5_000_000 + index * 10_000;
+    db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (?, ?, 5)").run(typeId, `Navy Module ${index}`);
+    db.prepare(`
+      INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+      VALUES (?, ?, ?, 30, 30, 0.1, 1)
+    `).run(typeId, sell, sell - 200_000);
+    db.prepare(`
+      INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+      VALUES (?, 'sell', 0, ?, ?, 40, 60003760, 30000142, 1), (?, 'buy', 0, ?, ?, 400, 60003760, 30000142, 1)
+    `).run(typeId, typeId * 10 + 1, sell, typeId, typeId * 10 + 2, sell - 200_000);
+    db.prepare(`
+      INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+      VALUES (?, 500, ?, ?, 28, 'now')
+    `).run(typeId, sell, sell);
+    const esiOfferId = 4_000 + index;
+    for (const corpId of corpIds) {
+      const offerId = corpId * 1_000_000 + esiOfferId;
+      insertOffer.run(offerId, esiOfferId, corpId, 2_000 + index * 10, 1_000_000);
+      insertProduct.run(offerId, typeId);
+    }
+  }
+  recomputeAndPersist(db);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM calc").pluck().get(), 2_121);
+
+  type PageRow = { offer_id: number; offer_name: string; store_count: number; store_options: Array<{ corp_id: number }> };
+  const page = (key: string) => {
+    const body = db.prepare("SELECT body FROM response_cache WHERE cache_key=?").pluck().get(key) as Buffer;
+    return (JSON.parse(body.toString("utf8")) as { rows: PageRow[] }).rows;
+  };
+  for (const sortBy of ["lp", "isk", "iskPerLp", "volume"] as const) {
+    const key = sortBy === "iskPerLp" ? "/api/offers/top " : `/api/offers/top sortBy=${sortBy}`;
+    const rows = page(key);
+    assert.equal(rows.length, 100, sortBy);
+    for (const row of rows) {
+      assert.equal(row.store_count, 21, `${sortBy}: ${row.offer_name}`);
+      assert.deepEqual(row.store_options.map((option) => option.corp_id).sort(), corpIds, `${sortBy}: ${row.offer_name}`);
+    }
+    // The live path lists the same groups in the same order.
+    const live = listOfferCalcs(db, { sortBy, runs: 1, hideSuspicious: true });
+    assert.deepEqual(
+      rows.map((row) => `${row.offer_id} x${row.store_count}`),
+      live.map((row) => `${row.offer_id} x${row.store_count}`),
+      sortBy
+    );
+  }
+  // By LP cost the most expensive module leads; its group keeps all 21 stores.
+  assert.equal(page("/api/offers/top sortBy=lp")[0]?.offer_name, "Navy Module 100");
 
   db.close();
 });

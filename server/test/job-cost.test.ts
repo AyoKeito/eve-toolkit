@@ -57,10 +57,10 @@ test("job installation cost deducts from net and adds to capital on a manufactur
   // Build materials (sell-order walk) are unchanged by the install fee.
   assert.equal(row.build_cost, 500); // 100 × 5 ISK
   // Capital fronts materials + the real ISK install fee.
-  assert.ok(Math.abs(row.capital_required - (500 + expectedJob)) < 1e-6);
+  assert.ok(Math.abs((row.capital_required ?? NaN) - (500 + expectedJob)) < 1e-6);
   // Patient net: 60M after tax+broker, minus materials and the install fee.
   const expectedPatient = 60_000_000 * (1 - 0.075 - 0.03) - 500 - expectedJob;
-  assert.ok(Math.abs(row.net_profit_patient - expectedPatient) < 1e-6);
+  assert.ok(Math.abs((row.net_profit_patient ?? NaN) - expectedPatient) < 1e-6);
   // Instant net: 50M after sales tax only, minus materials and the install fee.
   const expectedInstant = 50_000_000 * (1 - 0.075) - 500 - expectedJob;
   assert.ok(Math.abs((row.net_profit_instant ?? 0) - expectedInstant) < 1e-6);
@@ -79,7 +79,7 @@ test("job cost is zero when CCP publishes no adjusted price for the materials", 
   assert.ok(row);
   assert.equal(row.job_cost, 0);
   assert.equal(row.capital_required, 500); // materials only, no install fee
-  assert.ok(Math.abs(row.net_profit_patient - (60_000_000 * (1 - 0.075 - 0.03) - 500)) < 1e-6);
+  assert.ok(Math.abs((row.net_profit_patient ?? NaN) - (60_000_000 * (1 - 0.075 - 0.03) - 500)) < 1e-6);
 
   db.close();
 });
@@ -270,9 +270,9 @@ test("realistic-patient mode counts the job fee exactly once", () => {
   assert.equal(realistic.job_cost, plain.job_cost);
   assert.ok(realistic.job_cost > 0);
   assert.equal(realistic.capital_required, plain.capital_required);
-  assert.equal(realistic.capital_required, plain.build_cost + plain.job_cost);
+  assert.equal(realistic.capital_required, (plain.build_cost ?? NaN) + plain.job_cost);
   assert.ok(Math.abs((realistic.net_profit_instant ?? 0) - (plain.net_profit_instant ?? 0)) < 1e-6);
-  assert.ok(realistic.net_profit_patient <= plain.net_profit_patient + 1e-6);
+  assert.ok((realistic.net_profit_patient ?? NaN) <= (plain.net_profit_patient ?? NaN) + 1e-6);
 
   db.close();
 });

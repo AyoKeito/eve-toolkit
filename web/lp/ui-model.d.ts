@@ -25,11 +25,11 @@ export interface OfferRow {
   is_vanity?: boolean;
   product_value_instant?: number;
   product_value_patient?: number;
-  input_cost?: number;
-  capital_required?: number;
-  build_cost?: number;
+  input_cost?: number | null;
+  capital_required?: number | null;
+  build_cost?: number | null;
   net_profit_instant?: number | null;
-  net_profit_patient?: number;
+  net_profit_patient?: number | null;
   isk_per_hour?: number | null;
   cargo_m3?: number;
   days_of_supply?: number;
@@ -64,6 +64,7 @@ export interface OfferLine {
   type_name?: string;
   quantity?: number;
   walk?: {
+    filled_qty?: number;
     total_value?: number;
     avg_price?: number;
     insufficient_depth?: boolean;
@@ -154,11 +155,14 @@ export interface DetailLineGroup {
     avgPrice?: number | null;
     locationId?: number | null;
     insufficientDepth?: boolean;
+    unpriced?: boolean;
   }>;
   remaining: number;
   total: number;
   names: string;
   totalCost: number | null;
+  /** A line in the group has no sell orders: totalCost is unknown, not absent. */
+  unpriced?: boolean;
 }
 
 export interface CorpOption {

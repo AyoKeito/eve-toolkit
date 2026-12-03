@@ -5,7 +5,7 @@ import { runFetcher, settleEmptyBodySkips } from "../lib/fetcher.js";
 import { median } from "../lib/stats.js";
 import { referencedTypeIds } from "./esi-prices.js";
 
-interface HistoryDay {
+export interface HistoryDay {
   average: number;
   date: string;
   highest: number;
@@ -15,13 +15,69 @@ interface HistoryDay {
 }
 
 const HISTORY_WINDOW_DAYS = 28;
+const DAY_MS = 86_400_000;
+/**
+ * ESI publishes a day's market history after the next day's downtime: the history
+ * endpoint's Expires header is 11:05 UTC every day. Before then the newest day it can
+ * return is the day before yesterday.
+ */
+const ESI_HISTORY_PUBLISH_UTC_MINUTES = 11 * 60 + 5;
 
 /** ISO calendar date (YYYY-MM-DD) `days` days before `dateStr`, in UTC. */
 function isoDateDaysBefore(dateStr: string, days: number): string {
-  return new Date(Date.parse(`${dateStr}T00:00:00Z`) - days * 86_400_000).toISOString().slice(0, 10);
+  return new Date(Date.parse(`${dateStr}T00:00:00Z`) - days * DAY_MS).toISOString().slice(0, 10);
 }
 
-export async function fetchHistory(db: Db, limit?: number): Promise<number> {
+export interface HistorySummary {
+  avgDailyVolume28d: number;
+  medianPrice28d: number | null;
+  maxPrice28d: number | null;
+  /** Trading days inside the window. */
+  days: number;
+}
+
+/**
+ * Newest UTC day ESI has published history for as of `now`: yesterday from 11:05 UTC,
+ * the day before yesterday until then.
+ */
+export function latestPublishedHistoryDay(now: Date): string {
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())).toISOString().slice(0, 10);
+  const minutes = now.getUTCHours() * 60 + now.getUTCMinutes();
+  return isoDateDaysBefore(today, minutes >= ESI_HISTORY_PUBLISH_UTC_MINUTES ? 1 : 2);
+}
+
+/**
+ * The trailing 28-calendar-day summary of one type's ESI market history as of `now`.
+ *
+ * The window is the 28 UTC days ending at the newest day ESI has published (yesterday
+ * from 11:05 UTC, the day before yesterday until then), fixed by the clock and not by the
+ * newest record: ESI omits zero-volume days, so an item that stopped trading would otherwise keep
+ * describing its last active month as if it were current. Ending the window at a day ESI
+ * has not published yet would count that day as zero for every type. Summed volume is
+ * divided by the full 28 days, so avg_daily_volume_28d is a per-calendar-day rate (days
+ * with no trades count as zero); with no trade in the window it is 0, and the median and
+ * max are null.
+ */
+export function summarizeHistory(history: HistoryDay[], now: Date): HistorySummary {
+  const windowEnd = latestPublishedHistoryDay(now);
+  const windowStart = isoDateDaysBefore(windowEnd, HISTORY_WINDOW_DAYS - 1);
+  const windowed = history.filter((day) => day.date >= windowStart && day.date <= windowEnd);
+  const finiteAverages = windowed.map((day) => day.average).filter((value) => Number.isFinite(value));
+  return {
+    avgDailyVolume28d: windowed.reduce((sum, day) => sum + day.volume, 0) / HISTORY_WINDOW_DAYS,
+    medianPrice28d: median(windowed.map((day) => day.average).filter((value) => value > 0)),
+    maxPrice28d: finiteAverages.length > 0 ? Math.max(...finiteAverages) : null,
+    days: windowed.length
+  };
+}
+
+export interface FetchHistoryOptions {
+  /** Clock for the trailing window; tests pin it. */
+  now?: () => Date;
+}
+
+export async function fetchHistory(db: Db, limit?: number, options: FetchHistoryOptions = {}): Promise<number> {
+  const clock = options.now ?? (() => new Date());
   const esi = createEsiClient(db);
   const typeIds = referencedTypeIds(db).slice(0, limit ?? Number.POSITIVE_INFINITY);
   const upsert = db.prepare(`
@@ -55,22 +111,10 @@ export async function fetchHistory(db: Db, limit?: number): Promise<number> {
         emptyBodyTypeIds.push(typeId);
         continue;
       }
-      // ESI market history omits zero-volume days, so the 28 most recent *records* can span many
-      // months for a thin item. Window by the last 28 CALENDAR days (ending at the newest record)
-      // and divide summed volume by the full 28-day window, so avg_daily_volume_28d is a true
-      // per-calendar-day rate — not volume-per-trading-day, which overstated liquidity by
-      // (span_days / trading_days) and corrupted the minVolume filter, fill estimates, and the
-      // LOW_VOLUME / SLOW_FILL warnings.
-      const sorted = history.slice().sort((a, b) => b.date.localeCompare(a.date));
-      const newest = sorted[0]?.date;
-      const windowStart = newest ? isoDateDaysBefore(newest, HISTORY_WINDOW_DAYS - 1) : null;
-      const windowed = windowStart ? sorted.filter((day) => day.date >= windowStart) : [];
-      const avgVolume =
-        windowed.length > 0 ? windowed.reduce((sum, day) => sum + day.volume, 0) / HISTORY_WINDOW_DAYS : null;
-      const medianPrice = median(windowed.map((day) => day.average).filter((value) => value > 0));
-      const finiteAverages = windowed.map((day) => day.average).filter((value) => Number.isFinite(value));
-      const maxPrice = finiteAverages.length > 0 ? Math.max(...finiteAverages) : null;
-      upsert.run(typeId, avgVolume, medianPrice, maxPrice, windowed.length, nowTs);
+      // Recomputed on every run, also when the body came from esi_cache or is unchanged:
+      // the window moves every day even when the records do not.
+      const summary = summarizeHistory(history, clock());
+      upsert.run(typeId, summary.avgDailyVolume28d, summary.medianPrice28d, summary.maxPrice28d, summary.days, nowTs);
       count += 1;
     }
     settleEmptyBodySkips(run, "market history types", typeIds.length, emptyBodyTypeIds);

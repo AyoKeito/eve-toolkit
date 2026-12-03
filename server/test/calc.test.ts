@@ -100,7 +100,7 @@ test("feeRates applies current Tranquility skill and standing formulas", () => {
   assert.ok(Math.abs(brokerOnly.brokerFeeRate - 0.015) < 1e-12);
 });
 
-test("noMarketFees zeroes sales tax and broker fee for the contract-sale channel", () => {
+test("noMarketFees zeroes sales tax and broker fee on the contract-sale listing only; instant sales still pay tax", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -118,17 +118,30 @@ test("noMarketFees zeroes sales tax and broker fee for the contract-sale channel
   assert.ok(market);
   assert.equal(market.fees.salesTaxRate, 0.075);
   assert.equal(market.fees.brokerFeeRate, 0.03);
-  assert.ok(Math.abs(market.net_profit_patient - 60_000_000 * (1 - 0.075 - 0.03)) < 1e-6); // 53.7M
+  assert.deepEqual(market.patient_fees, market.fees);
+  assert.ok(Math.abs((market.net_profit_patient ?? NaN) - 60_000_000 * (1 - 0.075 - 0.03)) < 1e-6); // 53.7M
   assert.ok(Math.abs((market.net_profit_instant ?? 0) - 50_000_000 * (1 - 0.075)) < 1e-6); // 46.25M
 
-  // Contract-sale channel: both fee rates zeroed, so net = gross with no fee drag.
-  // (Skill sliders floor at 3.375% tax / 1% broker and can never reach this.)
+  // Contract-sale channel: the patient listing goes on an item-exchange contract, so it
+  // pays neither fee and nets the gross. (Skill sliders floor at 3.375% tax / 1% broker and
+  // can never reach this.) A contract cannot fill a buy order: selling into bids is still a
+  // market sale and pays the full sales tax.
   const contract = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, noMarketFees: true });
   assert.ok(contract);
-  assert.equal(contract.fees.salesTaxRate, 0);
-  assert.equal(contract.fees.brokerFeeRate, 0);
   assert.equal(contract.net_profit_patient, 60_000_000);
-  assert.equal(contract.net_profit_instant, 50_000_000);
+  assert.ok(Math.abs((contract.net_profit_instant ?? NaN) - 50_000_000 * (1 - 0.075)) < 1e-6); // 46.25M, not 50M
+  assert.ok(Math.abs((contract.isk_per_lp_instant ?? NaN) - (50_000_000 * (1 - 0.075)) / 1000) < 1e-9);
+  // `fees` reports the market rates the instant channel pays, `patient_fees` the contract
+  // listing's zero rates, so the /api/offers/:id payload says which channel is fee-free.
+  assert.equal(contract.fees.salesTaxRate, 0.075);
+  assert.equal(contract.fees.brokerFeeRate, 0.03);
+  assert.deepEqual(contract.patient_fees, { salesTaxRate: 0, brokerFeeRate: 0 });
+
+  // Accounting V lowers the instant sale's tax to 3.375%; the contract listing stays fee-free.
+  const skilled = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, noMarketFees: true, acc: 5 });
+  assert.ok(skilled);
+  assert.equal(skilled.net_profit_patient, 60_000_000);
+  assert.ok(Math.abs((skilled.net_profit_instant ?? NaN) - 50_000_000 * (1 - 0.03375)) < 1e-6);
 
   db.close();
 });
@@ -153,7 +166,7 @@ test("noMarketFees bypasses the cached calc rows persisted with default fees", (
   const baseQuery = { hideVanity: false, hideSuspicious: false, hideNoSecurity: false, includeSpecial: true } as const;
   const cached = listOfferCalcs(db, baseQuery);
   assert.equal(cached.length, 1);
-  assert.ok(Math.abs(cached[0].net_profit_patient - 60_000_000 * (1 - 0.075 - 0.03)) < 1e-6); // 53.7M, cached
+  assert.ok(Math.abs((cached[0].net_profit_patient ?? NaN) - 60_000_000 * (1 - 0.075 - 0.03)) < 1e-6); // 53.7M, cached
 
   const noFees = listOfferCalcs(db, { ...baseQuery, noMarketFees: true });
   assert.equal(noFees.length, 1);
@@ -203,11 +216,16 @@ test("the insertBlueprintRecipe fixture refuses a recipe without materials, whic
   db.close();
 });
 
+/** Capital that is exactly linear in runs, as for a row with deep order books. */
+function linearCapital(perRun: number): (runs: number) => number {
+  return (runs) => runs * perRun;
+}
+
 test("effectiveRuns honors LP and ISK budgets", () => {
-  assert.equal(effectiveRuns(1000, 2_000_000, { runs: 10 }), 10);
-  assert.equal(effectiveRuns(1000, 2_000_000, { lpBudget: 4500 }), 4);
-  assert.equal(effectiveRuns(1000, 2_000_000, { iskBudget: 5_500_000 }), 2);
-  assert.equal(effectiveRuns(1000, 2_000_000, { lpBudget: 10_000, iskBudget: 5_500_000 }), 2);
+  assert.equal(effectiveRuns(1000, linearCapital(2_000_000), { runs: 10 }), 10);
+  assert.equal(effectiveRuns(1000, linearCapital(2_000_000), { lpBudget: 4500 }), 4);
+  assert.equal(effectiveRuns(1000, linearCapital(2_000_000), { iskBudget: 5_500_000 }), 2);
+  assert.equal(effectiveRuns(1000, linearCapital(2_000_000), { lpBudget: 10_000, iskBudget: 5_500_000 }), 2);
 });
 
 test("risk tier filtering follows highsec to nullsec progression", () => {
@@ -298,8 +316,7 @@ test("quality flags classify suspicious rows", () => {
     buyMax: 100,
     sellOrderCount: 1,
     sellTopQtyShare: 0.9,
-    sellMinAtJita44: false,
-    insufficientDepth: true
+    sellMinAtJita44: false
   });
 
   assert.ok(flags.some((flag) => flag.code === "PRICE_SPIKE"));
@@ -316,8 +333,7 @@ test("quality flags mark sub-100 daily volume as a warning", () => {
     buyMax: 100,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   });
   const enoughVolumeFlags = qualityFlags({
     productQty: 100,
@@ -328,8 +344,7 @@ test("quality flags mark sub-100 daily volume as a warning", () => {
     buyMax: 100,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   });
 
   assert.deepEqual(
@@ -345,8 +360,7 @@ test("low volume is ISK-aware: expensive items moving real ISK on few units pass
     historyDays: 30,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   };
   // 20/day at 500m median = 10b ISK/day of trade
   const expensiveLiquid = qualityFlags({
@@ -378,8 +392,7 @@ test("buy-side spikes flag strongly, normal buy maxima do not", () => {
     sellMin: 120,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   };
   const spiked = qualityFlags({ ...base, buyMax: 200 });
   assert.ok(spiked.some((flag) => flag.code === "BUY_SPIKE" && flag.severity === "strong"));
@@ -398,8 +411,7 @@ test("slow fill warns past 7 days of volume and turns strong past 28", () => {
     buyMax: 900_000,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   };
   const quick = qualityFlags({ ...base, productQty: 1000 });
   assert.equal(quick.some((flag) => flag.code === "SLOW_FILL"), false);
@@ -421,8 +433,7 @@ test("queue-aware slow fill counts the queue against the sell-side share of volu
     buyMax: 900_000,
     sellOrderCount: 10,
     sellTopQtyShare: 0.1,
-    sellMinAtJita44: true,
-    insufficientDepth: false
+    sellMinAtJita44: true
   };
   // (0 + 1000) / (0.5 * 1000) = 2 days
   const front = qualityFlags({ ...base, queueAheadQty: 0 });
@@ -509,14 +520,14 @@ test("realistic patient discounts the patient valuation by fill time and relist 
   const offNetInstant = off.net_profit_instant as number;
   const expected =
     offNetInstant +
-    (off.net_profit_patient - relistCost - offNetInstant) * Math.exp(-(off.days_to_fill as number) / 7);
-  assert.ok(Math.abs(on.net_profit_patient - expected) < 1e-6);
-  assert.ok(on.net_profit_patient < off.net_profit_patient);
+    ((off.net_profit_patient ?? NaN) - relistCost - offNetInstant) * Math.exp(-(off.days_to_fill as number) / 7);
+  assert.ok(Math.abs((on.net_profit_patient ?? NaN) - expected) < 1e-6);
+  assert.ok((on.net_profit_patient ?? NaN) < (off.net_profit_patient ?? NaN));
 
   // untrained Advanced Broker Relations pays bigger relist fees -> worse than at V
   const untrained = calculateOffer(db, 1, { hideVanity: false, realisticPatient: true });
   assert.ok(untrained);
-  assert.ok(untrained.net_profit_patient <= on.net_profit_patient);
+  assert.ok((untrained.net_profit_patient ?? NaN) <= (on.net_profit_patient ?? NaN));
 
   db.close();
 });
@@ -1746,10 +1757,10 @@ test("summarizeOfferCalc uses instant_targets walk when basis is instantSell", (
 
 test("effectiveRuns treats zero capital-per-run as no ISK constraint", () => {
   // When capitalPerRun is 0, ISK budget should not limit runs
-  assert.equal(effectiveRuns(1000, 0, { iskBudget: 5_000_000, runs: 3 }), 3);
-  assert.equal(effectiveRuns(1000, 0, { iskBudget: 5_000_000 }), 1);
+  assert.equal(effectiveRuns(1000, linearCapital(0), { iskBudget: 5_000_000, runs: 3 }), 3);
+  assert.equal(effectiveRuns(1000, linearCapital(0), { iskBudget: 5_000_000 }), 1);
   // Positive capitalPerRun still constrains as before
-  assert.equal(effectiveRuns(1000, 2_000_000, { iskBudget: 5_000_000 }), 2);
+  assert.equal(effectiveRuns(1000, linearCapital(2_000_000), { iskBudget: 5_000_000 }), 2);
 });
 
 test("leastRiskTier returns HIGHSEC for an empty store list rather than NULLSEC", () => {

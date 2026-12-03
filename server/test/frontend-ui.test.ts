@@ -303,3 +303,73 @@ test("summarizeDetailDrawer returns numeric totalCost when items have values", (
   assert.ok(summary);
   assert.equal(summary.products.totalCost, 100);
 });
+
+test("summarizeDetailDrawer shows an input with no sell orders as unpriced, not as 0 ISK", () => {
+  // A live row (no server detail_summary): the Navy hull's supply package has buy orders only,
+  // so its sell-side walk filled nothing.
+  const summary = summarizeDetailDrawer({
+    corp_name: "Federal Defense Union",
+    runs: 1,
+    capital_required: null,
+    input_lines: [
+      { name: "State Military Stockpile Supply Package", quantity: 1, walk: { filled_qty: 0, total_value: 0, avg_price: 0, insufficient_depth: true, orders: [] } },
+      { name: "Imperial Navy Lieutenant Insignia", quantity: 5, walk: { filled_qty: 5, total_value: 5000000, avg_price: 1000000, insufficient_depth: false, orders: [] } }
+    ],
+    build_lines: [
+      { name: "Tritanium", quantity: 540000, walk: { filled_qty: 540000, total_value: 2133000, avg_price: 3.95, insufficient_depth: false, orders: [] } },
+      { name: "Life Support Backup Unit", quantity: 25, walk: { filled_qty: 0, total_value: 0, avg_price: 0, insufficient_depth: true, orders: [] } }
+    ]
+  });
+
+  assert.ok(summary);
+  assert.equal(summary.store.capitalRequired, null);
+  assert.deepEqual(summary.requiredItems.items[0], {
+    name: "State Military Stockpile Supply Package",
+    quantity: 1,
+    totalValue: null,
+    avgPrice: null,
+    locationId: null,
+    insufficientDepth: false,
+    unpriced: true
+  });
+  assert.equal(summary.requiredItems.items[1].totalValue, 5000000);
+  assert.equal(summary.requiredItems.totalCost, null);
+  assert.equal(summary.requiredItems.unpriced, true);
+  // The Backup Unit's empty walk makes the build total unknown, not 2.133M.
+  assert.equal(summary.buildMaterials.items[0].totalValue, 2133000);
+  assert.equal(summary.buildMaterials.items[1].unpriced, true);
+  assert.equal(summary.buildMaterials.totalCost, null);
+  assert.equal(summary.buildMaterials.unpriced, true);
+});
+
+test("summarizeDetailDrawer keeps an absent cost absent, not unknown, when no leg is unpriced", () => {
+  // A row without detail_summary or capital: nothing in it lacks sell orders, so the drawer
+  // keeps "- ISK" for capital and the empty build total instead of saying "unknown".
+  const summary = summarizeDetailDrawer({
+    corp_name: "Federal Defense Union",
+    runs: 1,
+    input_lines: [
+      { name: "Imperial Navy Lieutenant Insignia", quantity: 5, walk: { filled_qty: 5, total_value: 5000000, avg_price: 1000000, insufficient_depth: false, orders: [] } }
+    ],
+    build_lines: []
+  });
+
+  assert.ok(summary);
+  assert.equal(summary.store.capitalRequired, null);
+  assert.equal(summary.requiredItems.unpriced, undefined);
+  assert.equal(summary.requiredItems.totalCost, 5000000);
+  assert.equal(summary.buildMaterials.totalCost, null);
+  assert.equal(summary.buildMaterials.unpriced, undefined);
+});
+
+test("deriveOfferMetrics leaves rows with unknown capital out of the ISK total", () => {
+  const metrics = deriveOfferMetrics(
+    [
+      { offer_id: 1, lp_cost: 1000, isk_cost: 1000000, capital_required: 3000000, isk_per_lp_instant: 900, isk_per_lp_patient: 1000 },
+      { offer_id: 2, lp_cost: 1000, isk_cost: 1000000, capital_required: null, isk_per_lp_instant: null, isk_per_lp_patient: null }
+    ],
+    "30000"
+  );
+  // Before: the unpriced row fell back to its 1M LP-store fee, a total of 4M.
+  assert.equal(metrics.totalIskVolume, 3000000);
+});

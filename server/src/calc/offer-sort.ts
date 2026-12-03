@@ -59,9 +59,8 @@ function roiSortExpr(basis: Basis): string {
 
 /**
  * SQL ordering expression over the persisted `calc` table for a (sortBy, basis)
- * pair. Total over `SortBy` — every sort is cache-eligible. Both the cached
- * candidate scan and the materialization query wrap it as
- * `(<expr>) IS NULL ASC, <expr> <dir>, calc.isk_per_lp_instant DESC, calc.offer_id ASC`.
+ * pair. Total over `SortBy` — every sort is cache-eligible. Both SQL sites order by
+ * `offerOrderBySql`, which wraps it with the null placement and tie-breaks.
  */
 export function sortExpr(sortBy: SortBy, basis: Basis): string {
   switch (sortBy) {
@@ -89,7 +88,21 @@ export function sortExpr(sortBy: SortBy, basis: Basis): string {
   }
 }
 
-export type SortValue = number | string | null;
+/**
+ * The complete SQL ORDER BY body for the offer list: the sort value descending with
+ * NULLs last, then the instant ratio descending with NULLs last, then offer_id
+ * ascending. `compareOfferRows` is its JS twin; both define one total order, so the
+ * live and cached paths can only differ if the persisted values differ.
+ */
+export function offerOrderBySql(sortBy: SortBy, basis: Basis): string {
+  const expr = sortExpr(sortBy, basis);
+  return (
+    `(${expr}) IS NULL ASC, ${expr} DESC, ` +
+    "calc.isk_per_lp_instant IS NULL ASC, calc.isk_per_lp_instant DESC, calc.offer_id ASC"
+  );
+}
+
+export type SortValue = number | null;
 
 /**
  * Row-level JS mirror of `sortExpr`: the value used to order a fully-computed
@@ -116,7 +129,10 @@ export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis): SortVal
       }
       return row.roi_instant;
     case "iskPerHour":
-      return row.isk_per_hour;
+      // isk_per_hour is the basis ratio times a positive LP/hour rate, so it orders
+      // exactly like the ratio; reading the ratio keeps the order independent of
+      // whether the caller supplied a rate (the SQL side never sees one).
+      return row.contract_priced ? null : row.isk_per_lp;
     case "volume":
       return row.avg_daily_volume_28d;
     case "daysOfSupply":
@@ -126,4 +142,19 @@ export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis): SortVal
     default:
       return row.isk_per_lp_instant;
   }
+}
+
+/** Descending with nulls last, the order `X IS NULL ASC, X DESC` gives in SQL. */
+function compareDescNullsLast(a: number | null, b: number | null): number {
+  if (a === null || b === null) return a === b ? 0 : a === null ? 1 : -1;
+  return a === b ? 0 : a > b ? -1 : 1;
+}
+
+/** JS twin of `offerOrderBySql` for the live path. */
+export function compareOfferRows(a: OfferCalc, b: OfferCalc, sortBy: SortBy, basis: Basis): number {
+  return (
+    compareDescNullsLast(sortValue(a, sortBy, basis), sortValue(b, sortBy, basis)) ||
+    compareDescNullsLast(a.isk_per_lp_instant, b.isk_per_lp_instant) ||
+    a.offer_id - b.offer_id
+  );
 }

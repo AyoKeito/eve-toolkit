@@ -2,7 +2,8 @@ import type { Db } from "../db.js";
 import { escapeLike } from "../api/query.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { sqlPlaceholders } from "../lib/sql.js";
-import { sortExpr, sortValue } from "./offer-sort.js";
+import { compareOfferRows, offerOrderBySql, sortExpr } from "./offer-sort.js";
+import { ftsPrefixQuery, offerMatchesSearch } from "./offer-search.js";
 import { suspicious } from "./flags.js";
 import { getMarketSnapshot } from "./market-snapshot.js";
 import { riskAllowed, type RiskTier } from "./risk.js";
@@ -15,8 +16,7 @@ import {
   type Level5MissionsMode,
   type OfferCalc,
   type OfferQuery,
-  type SortBy,
-  type SortDir
+  type SortBy
 } from "./offer-types.js";
 import {
   calculateOffer,
@@ -42,10 +42,8 @@ function hideNoSecurityCorps(query: OfferQuery): boolean {
   return query.hideNoSecurity ?? true;
 }
 
-function defaultSortDir(): SortDir {
-  return "desc";
-}
-
+// The list is always ordered descending (query.sortDir is ignored): offerOrderBySql in
+// SQL and compareOfferRows in JS are the one definition of that order.
 function defaultSortByForBasis(basis: Basis): SortBy {
   switch (basis) {
     case "instantSell":
@@ -55,25 +53,6 @@ function defaultSortByForBasis(basis: Basis): SortBy {
     case "best":
       return "iskPerLp";
   }
-}
-
-function compareRows(a: OfferCalc, b: OfferCalc, sortBy: SortBy, sortDir: SortDir, basis: Basis): number {
-  const av = sortValue(a, sortBy, basis);
-  const bv = sortValue(b, sortBy, basis);
-  const direction = sortDir === "asc" ? 1 : -1;
-
-  if (av === null && bv === null) return (b.isk_per_lp_instant ?? 0) - (a.isk_per_lp_instant ?? 0);
-  if (av === null) return 1;
-  if (bv === null) return -1;
-
-  const primary =
-    typeof av === "string" && typeof bv === "string" ? av.localeCompare(bv) : Number(av) - Number(bv);
-  if (primary !== 0) return primary * direction;
-  // Tie-break: always descending by instant ratio regardless of sortDir.
-  // This is intentional — it provides a canonical, stable ranking for equal
-  // primary values without inverting for ascending sorts (e.g. ascending by LP cost
-  // should still break ties in favour of the better earner, not the worse one).
-  return (b.isk_per_lp_instant ?? 0) - (a.isk_per_lp_instant ?? 0);
 }
 
 function groupDuplicateStores(query: OfferQuery): boolean {
@@ -131,16 +110,6 @@ function customFacility(query: OfferQuery): boolean {
   const facility = query.facility;
   if (facility !== undefined && facility !== "" && facility !== "npc") return true;
   return query.costIndex !== undefined;
-}
-
-function ftsPrefixQuery(value: string): string | null {
-  const terms = value
-    .trim()
-    .split(/\s+/)
-    .map((term) => term.replace(/[^A-Za-z0-9_]/g, ""))
-    .filter(Boolean);
-  if (terms.length === 0) return null;
-  return terms.map((term) => `"${term}"*`).join(" ");
 }
 
 function allowedRiskTiers(maxRiskTier: RiskTier): RiskTier[] {
@@ -303,7 +272,7 @@ function cachedCandidates(
   query: OfferQuery,
   maxRiskTier: RiskTier,
   sortBy: SortBy,
-  sortDir: SortDir,
+  hideVanity: boolean,
   limit: number,
   offset: number
 ): CachedCandidate[] {
@@ -316,6 +285,18 @@ function cachedCandidates(
   if (query.maxM3 !== undefined) {
     clauses.push("COALESCE(calc.cargo_m3, 0)<=?");
     params.push(query.maxM3);
+  }
+  // The next two mirror rowMatchesQuery (still the authoritative check) from the persisted
+  // columns, so a selective filter does not page the whole catalog through calculateOffer.
+  if (hideVanity) {
+    clauses.push("calc.is_vanity=0");
+  }
+  // parseOfferQuery sets minVolume to 0 on every request, and volume is never negative, so
+  // only a positive minimum can drop a row. The always-true clause is not free: it slowed
+  // every cached listing by 10-50 ms.
+  if (query.minVolume !== undefined && query.minVolume > 0) {
+    clauses.push("COALESCE(calc.avg_daily_volume_28d, 0)>=?");
+    params.push(query.minVolume);
   }
   if ((query.bpc ?? "none") === "manufacture") {
     // Blueprints-only manufacturer mode — scan only manufacture rows so the
@@ -335,16 +316,15 @@ function cachedCandidates(
     params.push(`{offer_name product_names} : ${fts}`);
   }
 
-  const orderExpr = sortExpr(sortBy, valuationBasis(query));
-  const direction = sortDir === "asc" ? "ASC" : "DESC";
+  const basis = valuationBasis(query);
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   return prepareCached(db, `
-    SELECT calc.offer_id, (${orderExpr}) AS sort_value, calc.isk_per_lp_instant AS tie_value
+    SELECT calc.offer_id, (${sortExpr(sortBy, basis)}) AS sort_value, calc.isk_per_lp_instant AS tie_value
     FROM calc
     JOIN offers o ON o.offer_id=(CASE WHEN calc.offer_id >= ${SELL_VARIANT_OFFSET} THEN calc.offer_id - ${SELL_VARIANT_OFFSET} ELSE calc.offer_id END)
     JOIN corporations c ON c.corp_id=o.corp_id
     ${where}
-    ORDER BY (${orderExpr}) IS NULL ASC, ${orderExpr} ${direction}, calc.isk_per_lp_instant DESC, calc.offer_id ASC
+    ORDER BY ${offerOrderBySql(sortBy, basis)}
     LIMIT ? OFFSET ?
   `).all(...params, limit, offset) as CachedCandidate[];
 }
@@ -394,8 +374,7 @@ function rowMatchesQuery(
     return false;
   }
 
-  const search = query.search?.trim().toLowerCase();
-  if (search && !row.offer_name.toLowerCase().includes(search)) {
+  if (query.search !== undefined && !offerMatchesSearch(row, query.search)) {
     return false;
   }
 
@@ -428,7 +407,6 @@ function listCachedOfferCalcs(
   query: OfferQuery,
   maxRiskTier: RiskTier,
   sortBy: SortBy,
-  sortDir: SortDir,
   hideVanity: boolean
 ): OfferCalc[] | null {
   if (!cacheEligible(query) || !calcRowsExist(db)) return null;
@@ -451,7 +429,7 @@ function listCachedOfferCalcs(
   let pageFilledAt: CachedCandidate | null = null;
   let done = false;
   while (!done) {
-    const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, sortDir, chunkSize, offset);
+    const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, hideVanity, chunkSize, offset);
     if (candidates.length === 0) break;
     offset += candidates.length;
 
@@ -492,11 +470,11 @@ function listCachedOfferCalcs(
 
 export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
   const maxRiskTier = query.maxRiskTier ?? "NULLSEC";
-  const sortBy = query.sortBy ?? defaultSortByForBasis(valuationBasis(query));
-  const sortDir = defaultSortDir();
+  const basis = valuationBasis(query);
+  const sortBy = query.sortBy ?? defaultSortByForBasis(basis);
   const hideVanity = query.hideVanity ?? true;
 
-  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, sortDir, hideVanity);
+  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, hideVanity);
   if (cachedRows) return cachedRows;
 
   const memo = createOfferCalcMemo(getMarketSnapshot(db));
@@ -511,7 +489,7 @@ export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
     .map((offerId) => calculateOffer(db, offerId, query, memo))
     .filter((row): row is OfferCalc => row !== null)
     .filter((row) => rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo))
-    .sort((a, b) => compareRows(a, b, sortBy, sortDir, valuationBasis(query)));
+    .sort((a, b) => compareOfferRows(a, b, sortBy, basis));
 
   const displayRows = groupDuplicateStores(query) ? groupedRows(rows) : rows;
   const limited = query.all ? displayRows : displayRows.slice(0, Math.max(1, Math.min(query.n ?? 100, 1000)));

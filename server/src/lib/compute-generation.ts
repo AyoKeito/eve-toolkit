@@ -12,7 +12,12 @@ import { prepareCached } from "./prepare-cache.js";
 // Bumped 6 -> 7: v6 bodies show store_count 1 on a page's last grouped row when 2 to 41
 // stores share it, cap (sell) rows under an ISK budget against build costs they never pay,
 // and apostrophe-prefix every negative number in the CSV export.
-const responsePayloadVersion = 7;
+// Bumped 7 -> 8: v7 bodies price a required input or build material with no sell orders at
+// 0 ISK (no UNPRICED_INPUT flag, so such rows were not hidden as suspicious), miss
+// INSUFFICIENT_DEPTH on short cost legs and patient walks, list lp/isk/volume/n=500 pages
+// with rows and stores missing (fixed raw-row LIMIT), and order ties differently from the
+// live path.
+const responsePayloadVersion = 8;
 
 export interface ComputeDirtyMarker {
   seq: number;

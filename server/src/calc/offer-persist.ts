@@ -7,6 +7,7 @@ import { materializeCanonicalResponses } from "../lib/response-materialize.js";
 import { assertSdeImportCurrent } from "../lib/sde-import-record.js";
 import { countFlags, suspicious } from "./flags.js";
 import { lineSignature, targetSignature } from "./offer-types.js";
+import { offerProductNames } from "./offer-search.js";
 import { summarizeOfferCalc } from "./offer-calc.js";
 import { listOfferCalcs } from "./offer-list.js";
 
@@ -141,16 +142,7 @@ export function recomputeAndPersist(db: Db): number {
         row.cargo_m3,
         row.computed_at
       );
-      insertSearch.run(
-        row.offer_id,
-        row.offer_name,
-        row.corp_name,
-        [
-          ...row.products.map((product) => product.type_name),
-          ...row.sales_targets.map((target) => target.name),
-          ...row.sales_targets.map((target) => target.source_name)
-        ].join(" ")
-      );
+      insertSearch.run(row.offer_id, row.offer_name, row.corp_name, offerProductNames(row));
     }
 
     db.prepare("UPDATE prices SET rank_hot=NULL").run();

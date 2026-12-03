@@ -785,6 +785,15 @@ test("detail-drawer.js imports and uses escapeHtml for SDE item names and store 
   assert.match(detailDrawerJs, /escapeHtml\(summary\.store\.system\)/);
 });
 
+test("detail drawer says unknown only for a cost group marked unpriced, and keeps - ISK for an absent value", () => {
+  assert.match(detailDrawerJs, /function costTotal\(value, unpriced\) \{\s*return unpriced \? "unknown" : `\$\{compact\(value\)\} ISK`;\s*\}/);
+  assert.match(detailDrawerJs, /const capitalUnpriced = Boolean\(summary\.requiredItems\.unpriced \|\| summary\.buildMaterials\.unpriced\);/);
+  assert.match(detailDrawerJs, /costTotal\(summary\.store\.capitalRequired, capitalUnpriced\)/);
+  assert.match(detailDrawerJs, /costTotal\(summary\.buildMaterials\.totalCost, summary\.buildMaterials\.unpriced\)/);
+  // No other path prints "unknown" for a null value.
+  assert.equal(detailDrawerJs.match(/"unknown"/g)?.length, 1);
+});
+
 test("corpSearch fires only a single debounced load path, not doubled via controls loop", () => {
   const controlsArrayMatch = appJs.match(/const controls\s*=\s*\[[\s\S]*?\]/);
   assert.ok(controlsArrayMatch, "controls array not found");

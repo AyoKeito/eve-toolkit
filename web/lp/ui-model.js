@@ -45,7 +45,9 @@ export function deriveOfferMetrics(rows, lpPerHourValue, basisValue = "best") {
   // row.lp_cost is already the all-runs total (per-run cost * runs server-side),
   // so no runs multiplier here; mirrors totalIskVolume below.
   const totalLpVolume = sumBy(list, (row) => row.lp_cost);
-  const totalIskVolume = sumBy(list, (row) => row.capital_required ?? row.isk_cost);
+  // A null capital_required is unknown (a cost leg has no sell orders): leave it out of the
+  // total rather than substituting the LP-store ISK fee.
+  const totalIskVolume = sumBy(list, (row) => (row.capital_required === undefined ? row.isk_cost : row.capital_required));
   const flaggedRows = list.filter((row) => Array.isArray(row.flags) && row.flags.length > 0);
   const strongRows = flaggedRows.filter((row) => row.flags.some((flag) => flag.severity === "strong"));
 
@@ -145,8 +147,8 @@ export function summarizeDetailDrawer(row) {
       storeCount: row.store_count ?? row.store_options?.length ?? 1
     },
     products: cappedItems(salesTargets, 2),
-    requiredItems: cappedItems(inputLines, 3),
-    buildMaterials: cappedItems(buildLines, buildLines.length),
+    requiredItems: cappedItems(inputLines, 3, normalizeCostLine),
+    buildMaterials: cappedItems(buildLines, buildLines.length, normalizeCostLine),
     sourceOrders: cappedItems(sourceOrders, 4)
   };
 }
@@ -274,14 +276,18 @@ function medianNumber(values) {
   return round2(value);
 }
 
-function cappedItems(items, limit) {
-  const mapped = items.map((item) => normalizeLine(item));
+function cappedItems(items, limit, normalize = normalizeLine) {
+  const mapped = items.map((item) => normalize(item));
+  // An unpriced line makes the total unknown; the drawer says "unknown" only then and
+  // keeps "-" for a total that is merely absent (no lines, or no values).
+  const unpriced = mapped.some((item) => item.unpriced);
   return {
     items: mapped.slice(0, limit),
     remaining: Math.max(0, mapped.length - limit),
     total: mapped.length,
     names: mapped.map((item) => item.name).join(", "),
-    totalCost: sumBy(mapped, (item) => item.totalValue)
+    totalCost: unpriced ? null : sumBy(mapped, (item) => item.totalValue),
+    ...(unpriced ? { unpriced: true } : {})
   };
 }
 
@@ -294,6 +300,14 @@ function normalizeLine(line) {
     locationId: line.locationId ?? null,
     insufficientDepth: Boolean(line.walk?.insufficient_depth)
   };
+}
+
+// Required inputs and build materials: a leg whose walk filled nothing had no sell orders,
+// so its cost is unknown (mirrors costSummaryLine in server/src/calc/offer-calc.ts).
+function normalizeCostLine(line) {
+  const normalized = normalizeLine(line);
+  if (!(line.quantity > 0 && line.walk?.filled_qty === 0)) return normalized;
+  return { ...normalized, totalValue: null, avgPrice: null, insufficientDepth: false, unpriced: true };
 }
 
 function sumBy(rows, getValue) {

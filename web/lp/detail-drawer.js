@@ -13,7 +13,8 @@ function renderDetailList(group, renderItem, options = {}) {
   for (const item of group.items) {
     const li = document.createElement("li");
     li.innerHTML = renderItem(item);
-    if (item.insufficientDepth) li.append(iconChip({ code: "INSUFFICIENT_DEPTH", severity: "strong" }));
+    if (item.unpriced) li.append(iconChip({ code: "UNPRICED_INPUT", severity: "strong", message: "No sell orders: cost unknown" }));
+    else if (item.insufficientDepth) li.append(iconChip({ code: "INSUFFICIENT_DEPTH", severity: "strong" }));
     list.append(li);
   }
   if (options.showRemaining !== false && group.remaining > 0) {
@@ -23,6 +24,17 @@ function renderDetailList(group, renderItem, options = {}) {
     list.append(li);
   }
   return list;
+}
+
+// Required inputs / build materials with no sell orders have no price: say so instead of "0".
+function costLine(item) {
+  return item.unpriced ? "no sell orders" : `avg ${ratio(item.avgPrice)}`;
+}
+
+// Prints unknown only when a cost leg has no sell orders (the group is marked unpriced); a
+// value that is merely absent keeps the usual "- ISK".
+function costTotal(value, unpriced) {
+  return unpriced ? "unknown" : `${compact(value)} ISK`;
 }
 
 function detailSectionTitle(title, countLabel) {
@@ -44,6 +56,7 @@ function detailSummaryBlock(summary, row) {
   const detail = document.createElement("div");
   detail.className = "detail-grid";
   const storeCountValue = summary.store.storeCount ?? 1;
+  const capitalUnpriced = Boolean(summary.requiredItems.unpriced || summary.buildMaterials.unpriced);
 
   const store = document.createElement("section");
   store.innerHTML = `
@@ -54,7 +67,7 @@ function detailSummaryBlock(summary, row) {
       <div><dt>System</dt><dd>${escapeHtml(summary.store.system)} ${summary.store.security === null ? "" : ratio(summary.store.security)}</dd></div>
       <div><dt>Stores</dt><dd>${numericFormat.format(storeCountValue)}</dd></div>
       <div><dt>Runs</dt><dd>${summary.store.runs ?? "-"}</dd></div>
-      <div><dt>Capital</dt><dd>${compact(summary.store.capitalRequired)} ISK</dd></div>
+      <div><dt>Capital</dt><dd>${costTotal(summary.store.capitalRequired, capitalUnpriced)}</dd></div>
       ${summary.store.jobCost > 0 ? `<div><dt>Job install</dt><dd>${compact(summary.store.jobCost)} ISK</dd></div>` : ""}
       <div><dt>Materials</dt><dd>${numericFormat.format(summary.buildMaterials.total)} lines</dd></div>
       <div><dt>Agents</dt><dd><a href="/agents/?corp=${Number(row?.corp_id) || ""}" title="Systems ranked by this corporation's mission agent density.">Find mission hubs</a></dd></div>
@@ -74,7 +87,7 @@ function detailSummaryBlock(summary, row) {
 
   const required = document.createElement("section");
   required.innerHTML = detailSectionTitle("Required items", `${numericFormat.format(summary.requiredItems.total)} total`);
-  required.append(renderDetailList(summary.requiredItems, (item) => `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / avg ${ratio(item.avgPrice)}</span>`));
+  required.append(renderDetailList(summary.requiredItems, (item) => `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / ${costLine(item)}</span>`));
   detail.append(required);
 
   const build = document.createElement("section");
@@ -84,7 +97,7 @@ function detailSummaryBlock(summary, row) {
   materialNames.textContent = summary.buildMaterials.names || "No build materials";
   const materialCost = document.createElement("p");
   materialCost.className = "material-summary-cost";
-  materialCost.textContent = `${numericFormat.format(summary.buildMaterials.total)} materials / ${compact(summary.buildMaterials.totalCost)} ISK total`;
+  materialCost.textContent = `${numericFormat.format(summary.buildMaterials.total)} materials / ${costTotal(summary.buildMaterials.totalCost, summary.buildMaterials.unpriced)} total`;
   build.append(materialNames, materialCost);
   detail.append(build);
 
