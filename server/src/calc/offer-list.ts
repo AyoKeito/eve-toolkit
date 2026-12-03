@@ -2,17 +2,18 @@ import type { Db } from "../db.js";
 import { escapeLike } from "../api/query.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { sqlPlaceholders } from "../lib/sql.js";
-import { compareOfferRows, offerOrderBySql, sortExpr } from "./offer-sort.js";
-import { ftsPrefixQuery, offerMatchesSearch } from "./offer-search.js";
+import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortExpr } from "./offer-sort.js";
+import { ftsPrefixQuery, searchMatcher, type SearchableOffer } from "./offer-search.js";
 import { suspicious } from "./flags.js";
 import { getMarketSnapshot } from "./market-snapshot.js";
 import { riskAllowed, type RiskTier } from "./risk.js";
 import {
+  DEFAULT_OFFER_LIST_SIZE,
+  MAX_OFFER_LIST_SIZE,
   lineSignature,
   targetSignature,
   storeOption,
   valuationBasis,
-  type Basis,
   type Level5MissionsMode,
   type OfferCalc,
   type OfferQuery,
@@ -44,15 +45,10 @@ function hideNoSecurityCorps(query: OfferQuery): boolean {
 
 // The list is always ordered descending (query.sortDir is ignored): offerOrderBySql in
 // SQL and compareOfferRows in JS are the one definition of that order.
-function defaultSortByForBasis(basis: Basis): SortBy {
-  switch (basis) {
-    case "instantSell":
-      return "instant";
-    case "patientSell":
-      return "patient";
-    case "best":
-      return "iskPerLp";
-  }
+
+/** Rows the list returns: `n`, clamped to 1..MAX_OFFER_LIST_SIZE (canonicalOfferQuery clamps the same way). */
+function listSize(query: OfferQuery): number {
+  return Math.max(1, Math.min(query.n ?? DEFAULT_OFFER_LIST_SIZE, MAX_OFFER_LIST_SIZE));
 }
 
 function groupDuplicateStores(query: OfferQuery): boolean {
@@ -267,12 +263,14 @@ interface CachedCandidate {
   tie_value: number | null;
 }
 
+/** `fts` is ftsPrefixQuery of the search, built once per list (null when there is no search). */
 function cachedCandidates(
   db: Db,
   query: OfferQuery,
   maxRiskTier: RiskTier,
   sortBy: SortBy,
   hideVanity: boolean,
+  fts: string | null,
   limit: number,
   offset: number
 ): CachedCandidate[] {
@@ -309,8 +307,6 @@ function cachedCandidates(
   clauses.push(`COALESCE(NULLIF(calc.access_risk_tier, ''), calc.risk_tier) IN (${sqlPlaceholders(riskTiers.length)})`);
   params.push(...riskTiers);
 
-  const search = query.search?.trim();
-  const fts = search ? ftsPrefixQuery(search) : null;
   if (fts) {
     clauses.push("calc.offer_id IN (SELECT rowid FROM offer_search_fts WHERE offer_search_fts MATCH ?)");
     params.push(`{offer_name product_names} : ${fts}`);
@@ -333,12 +329,14 @@ function sameSortPosition(a: CachedCandidate, b: CachedCandidate): boolean {
   return a.sort_value === b.sort_value && a.tie_value === b.tie_value;
 }
 
+/** `matchesSearch` is searchMatcher of query.search, built once per list. */
 function rowMatchesQuery(
   db: Db,
   row: OfferCalc,
   query: OfferQuery,
   maxRiskTier: RiskTier,
   hideVanity: boolean,
+  matchesSearch: (row: SearchableOffer) => boolean,
   memo: OfferCalcMemo
 ): boolean {
   if (!riskAllowed(row.access_risk_tier, maxRiskTier)) return false;
@@ -374,7 +372,7 @@ function rowMatchesQuery(
     return false;
   }
 
-  if (query.search !== undefined && !offerMatchesSearch(row, query.search)) {
+  if (!matchesSearch(row)) {
     return false;
   }
 
@@ -407,11 +405,13 @@ function listCachedOfferCalcs(
   query: OfferQuery,
   maxRiskTier: RiskTier,
   sortBy: SortBy,
-  hideVanity: boolean
+  hideVanity: boolean,
+  matchesSearch: (row: SearchableOffer) => boolean
 ): OfferCalc[] | null {
   if (!cacheEligible(query) || !calcRowsExist(db)) return null;
 
-  const wanted = Math.max(1, Math.min(query.n ?? 100, 1000));
+  const fts = query.search === undefined ? null : ftsPrefixQuery(query.search);
+  const wanted = listSize(query);
   const rows: OfferCalc[] = [];
   const groups = new Map<string, OfferCalc>();
   const shouldGroup = groupDuplicateStores(query);
@@ -429,7 +429,7 @@ function listCachedOfferCalcs(
   let pageFilledAt: CachedCandidate | null = null;
   let done = false;
   while (!done) {
-    const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, hideVanity, chunkSize, offset);
+    const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, hideVanity, fts, chunkSize, offset);
     if (candidates.length === 0) break;
     offset += candidates.length;
 
@@ -443,7 +443,7 @@ function listCachedOfferCalcs(
       if (seen.has(candidate.offer_id)) continue;
       seen.add(candidate.offer_id);
       const row = calculateOffer(db, candidate.offer_id, query, memo);
-      if (!row || !rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo)) continue;
+      if (!row || !rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, matchesSearch, memo)) continue;
       if (!shouldGroup) {
         rows.push(row);
         if (rows.length >= wanted) {
@@ -473,8 +473,10 @@ export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
   const basis = valuationBasis(query);
   const sortBy = query.sortBy ?? defaultSortByForBasis(basis);
   const hideVanity = query.hideVanity ?? true;
+  // Tokenizes the search once for every row this list checks.
+  const matchesSearch = query.search === undefined ? () => true : searchMatcher(query.search);
 
-  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, hideVanity);
+  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch);
   if (cachedRows) return cachedRows;
 
   const memo = createOfferCalcMemo(getMarketSnapshot(db));
@@ -488,10 +490,10 @@ export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
     )
     .map((offerId) => calculateOffer(db, offerId, query, memo))
     .filter((row): row is OfferCalc => row !== null)
-    .filter((row) => rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, memo))
+    .filter((row) => rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, matchesSearch, memo))
     .sort((a, b) => compareOfferRows(a, b, sortBy, basis));
 
   const displayRows = groupDuplicateStores(query) ? groupedRows(rows) : rows;
-  const limited = query.all ? displayRows : displayRows.slice(0, Math.max(1, Math.min(query.n ?? 100, 1000)));
+  const limited = query.all ? displayRows : displayRows.slice(0, listSize(query));
   return rankRows(limited);
 }

@@ -1,8 +1,7 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { countRows, type Db } from "../db.js";
-import { apiReadRateLimit } from "../lib/cors.js";
 import { sendCachedResponse, setAgentsCacheHeaders } from "../lib/api-cache-headers.js";
-import { ResponseCache, jsonCachedResponse } from "../lib/response-cache.js";
+import { ResponseCache, jsonCachedResponse, reportResponseCache } from "../lib/response-cache.js";
 import { responseEtag } from "../lib/compute-generation.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { parseInteger } from "../lib/parse.js";
@@ -78,9 +77,14 @@ export async function registerAgentRoutes(app: FastifyInstance, db: Db): Promise
   // the process; each test gets its own isolated cache. The all-corporations view is a
   // ~5.6MB / ~100ms build+serialize+compress; caching it (keyed by SDE import version)
   // turns every origin cache-miss from a full event-loop stall into a sub-ms hit.
-  const agentsCache = new ResponseCache<string>({ maxEntries: 64, ttlMs: 6 * 60 * 60 * 1000 });
+  // The all-corporations view is about 5.1 MB of JSON plus 0.3 MB of brotli (2026-12-03), and
+  // each combination of agent types is its own key: 32 MiB keeps about six such views (64 of
+  // them, about 410 MB, before the byte cap).
+  const agentsCache = new ResponseCache<string>({ name: "agents", maxEntries: 64, maxBytes: 32 * 1024 * 1024, ttlMs: 6 * 60 * 60 * 1000 });
+  const unreportCache = reportResponseCache(agentsCache);
+  app.addHook("onClose", async () => unreportCache());
 
-  app.get("/api/agents", apiReadRateLimit, async (request, reply) => {
+  app.get("/api/agents", async (request, reply) => {
     const query = request.query as QueryRecord;
 
     // The corp param is optional. Present → corp-scoped view (validated). Absent → the
@@ -177,7 +181,7 @@ export async function registerAgentRoutes(app: FastifyInstance, db: Db): Promise
   // a superset of the LP-store list at /api/corps (which filters has_lp_store=1), so every
   // corporation the /api/agents view can surface is selectable. Keyed by SDE import version like
   // the agents view above, and cheap (~a couple hundred rows).
-  app.get("/api/agents/corps", apiReadRateLimit, async (request, reply) => {
+  app.get("/api/agents/corps", async (request, reply) => {
     const cacheKey = `corps|${sdeImportVersion(db)}`;
     const cached = await agentsCache.getOrCreate(cacheKey, () => {
       const rows = prepareCached(

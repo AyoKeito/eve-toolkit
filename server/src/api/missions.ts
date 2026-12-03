@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { countRows, type Db } from "../db.js";
-import { apiReadRateLimit } from "../lib/cors.js";
 import { setHealthCacheHeaders, setMissionsCacheHeaders } from "../lib/api-cache-headers.js";
 import { missionShipClass } from "../missions/ship-class.js";
 import { parseInteger } from "../lib/parse.js";
@@ -447,12 +446,12 @@ function arcDetail(db: Db, arcId: number): Record<string, unknown> | null {
 }
 
 export async function registerMissionRoutes(app: FastifyInstance, db: Db): Promise<void> {
-  app.get("/api/missions", apiReadRateLimit, async (request, reply) => {
+  app.get("/api/missions", async (request, reply) => {
     setMissionsCacheHeaders(reply);
     return { rows: missionListRows(db, request) };
   });
 
-  app.get("/api/missions/health", apiReadRateLimit, async (_request, reply) => {
+  app.get("/api/missions/health", async (_request, reply) => {
     // Health stays origin-fresh like /api/health — never edge-cached for 900 s.
     setHealthCacheHeaders(reply);
     const source = db
@@ -465,7 +464,7 @@ export async function registerMissionRoutes(app: FastifyInstance, db: Db): Promi
     };
   });
 
-  app.get<{ Params: { id: string } }>("/api/missions/:id", apiReadRateLimit, async (request, reply) => {
+  app.get<{ Params: { id: string } }>("/api/missions/:id", async (request, reply) => {
     setMissionsCacheHeaders(reply);
     const missionId = parseInteger(request.params.id);
     if (missionId === null) {
@@ -480,7 +479,7 @@ export async function registerMissionRoutes(app: FastifyInstance, db: Db): Promi
     return row;
   });
 
-  app.get("/api/arcs", apiReadRateLimit, async (_request, reply) => {
+  app.get("/api/arcs", async (_request, reply) => {
     setMissionsCacheHeaders(reply);
     const rows = db
       .prepare(
@@ -499,7 +498,7 @@ export async function registerMissionRoutes(app: FastifyInstance, db: Db): Promi
     return { rows };
   });
 
-  app.get<{ Params: { id: string } }>("/api/arcs/:id", apiReadRateLimit, async (request, reply) => {
+  app.get<{ Params: { id: string } }>("/api/arcs/:id", async (request, reply) => {
     setMissionsCacheHeaders(reply);
     const arcId = parseInteger(request.params.id);
     if (arcId === null) {

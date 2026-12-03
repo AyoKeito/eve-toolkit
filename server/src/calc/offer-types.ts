@@ -242,6 +242,11 @@ export function valuationBasis(query: OfferQuery): Basis {
   return query.basis ?? "best";
 }
 
+/** Rows (economics groups) a list returns when the request names no `n`. */
+export const DEFAULT_OFFER_LIST_SIZE = 100;
+/** Most rows a list returns; a larger `n` is read as this. */
+export const MAX_OFFER_LIST_SIZE = 1000;
+
 /** Default LP/hour rate assumed when a request supplies none. The isk_per_hour
  * rewrite treats an absent or exactly-default rate as "no rewrite", so this value
  * is load-bearing for the response cache key / ETag (see api/offers, query). */

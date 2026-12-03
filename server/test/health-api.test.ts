@@ -4,7 +4,9 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { migrate, recordFetcherFailure, recordFetcherSuccess } from "../src/db.js";
-import { registerHealthRoutes } from "../src/api/health.js";
+import { fitsTrendingMissingGraceS, registerHealthRoutes } from "../src/api/health.js";
+import { trendingWindowKeys } from "../src/calc/trending-fits.js";
+import { storeTrendingWindows } from "../src/jobs/fits-trending.js";
 
 test("health reports degraded before required data and fetchers are ready", async () => {
   const db = new Database(":memory:");
@@ -189,6 +191,91 @@ test("health reports the daily backup and flags a failed or stale one", async ()
   assert.ok(!rotation.issues.includes("backup_failed") && !rotation.issues.includes("stale_backup"));
   assert.equal(rotation.backup?.rotation_error, "EACCES: permission denied, unlink 'lp-2026-11-03.db'");
   assert.equal(ok.backup?.rotation_error, null);
+
+  await app.close();
+  db.close();
+});
+
+test("health flags missing trending fits windows once the process has run past the grace period", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  let uptimeS = 0;
+  const app = Fastify();
+  await registerHealthRoutes(app, db, { uptimeS: () => uptimeS });
+  type FitsPayload = { issues: string[]; fits_trending: { windows_stored: number; windows_expected: number } };
+  const health = async (): Promise<FitsPayload> => (await app.inject("/api/health")).json() as FitsPayload;
+
+  // No window stored and no refresh attempt recorded: a startup refresh that never finished.
+  // Inside the grace period the refresh may still be running.
+  uptimeS = fitsTrendingMissingGraceS - 1;
+  const starting = await health();
+  assert.equal(starting.fits_trending.windows_stored, 0);
+  assert.ok(!starting.issues.includes("fits_trending_missing"));
+  assert.ok(!starting.issues.includes("fits_trending_failed"));
+
+  // Before: still no issue here, while /api/fits/trending answered 503 fits_trending_not_ready.
+  uptimeS = fitsTrendingMissingGraceS + 1;
+  assert.ok((await health()).issues.includes("fits_trending_missing"));
+
+  // One window short is still missing.
+  const windows = trendingWindowKeys.map((key) => ({ key, body: "{\"fits\":[]}" }));
+  storeTrendingWindows(db, windows, "2026-12-03T12:40:00.000Z");
+  db.prepare("DELETE FROM fits_trending WHERE window_key = 'all'").run();
+  assert.ok((await health()).issues.includes("fits_trending_missing"));
+
+  storeTrendingWindows(db, windows, "2026-12-03T12:40:00.000Z");
+  const stored = await health();
+  assert.equal(stored.fits_trending.windows_stored, stored.fits_trending.windows_expected);
+  assert.ok(!stored.issues.includes("fits_trending_missing"));
+
+  await app.close();
+  db.close();
+});
+
+/**
+ * Tables /api/health may read whole: one row per fetcher name, one per stored trending window.
+ * Everything else (calc, prices, history, killmails, ...) grows with the data.
+ */
+const boundedTables = new Set(["fetcher_status", "fits_trending"]);
+
+test("health scans no table that grows with the data: every statement finds its rows through an index or stops at one row", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const app = Fastify();
+  await registerHealthRoutes(app, db);
+  const prepared: string[] = [];
+  const original = db.prepare;
+  db.prepare = ((sql: string) => {
+    prepared.push(sql);
+    return original.call(db, sql);
+  }) as typeof db.prepare;
+
+  try {
+    assert.equal((await app.inject("/api/health")).statusCode, 200);
+  } finally {
+    db.prepare = original;
+  }
+
+  assert.ok(prepared.some((sql) => /\bcalc\b/.test(sql)), "health reads calc (MAX(computed_at) and the empty-table probe)");
+  for (const sql of prepared) {
+    // COUNT(*) reads every row (66 ms warm on a production copy when health counted six tables).
+    assert.doesNotMatch(sql, /\bCOUNT\s*\(/i, sql);
+    const parameters = sql.match(/\?/g)?.length ?? 0;
+    const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array.from({ length: parameters }, () => null)) as Array<{
+      detail: string;
+    }>).map((row) => row.detail);
+    for (const detail of plan) {
+      const scanned = /^SCAN (\w+)/.exec(detail)?.[1];
+      if (scanned === undefined || boundedTables.has(scanned)) continue;
+      // A probe for any row at all (tableHasRows) reads at most one.
+      assert.match(sql, /\bLIMIT 1$/, `${sql}: ${detail}`);
+      assert.doesNotMatch(sql, /\b(?:MAX|MIN|SUM|AVG|GROUP BY|ORDER BY)\b/i, `${sql}: ${detail}`);
+    }
+  }
+  const lastCompute = prepared.find((sql) => /MAX\(computed_at\)/.test(sql));
+  assert.ok(lastCompute, "health reads the last compute time");
+  const lastComputePlan = (db.prepare(`EXPLAIN QUERY PLAN ${lastCompute}`).all() as Array<{ detail: string }>).map((row) => row.detail);
+  assert.deepEqual(lastComputePlan, ["SEARCH calc USING COVERING INDEX idx_calc_computed_at"]);
 
   await app.close();
   db.close();

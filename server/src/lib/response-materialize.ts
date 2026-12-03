@@ -60,6 +60,11 @@ type SummaryCacheRow = {
   flags_json: string;
 };
 
+/**
+ * The response cache key fields of an offer query: every value that equals its default left out.
+ * Pass a canonical query (api/query.ts: canonicalOfferQuery for a list, canonicalOfferDetailQuery
+ * for one offer), so equivalent requests share a key; the routes do.
+ */
 export function normalizeOfferQuery(query: OfferQuery): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {};
   if (query.n !== undefined && query.n !== 100) out.n = query.n;

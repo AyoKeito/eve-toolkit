@@ -2,9 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { dataDir } from "../config.js";
-import { apiReadRateLimit } from "../lib/cors.js";
 import { sendCachedResponse, setBurnersCacheHeaders } from "../lib/api-cache-headers.js";
-import { ResponseCache, jsonCachedResponse, type CachedResponse } from "../lib/response-cache.js";
+import { ResponseCache, jsonCachedResponse, reportResponseCache, type CachedResponse } from "../lib/response-cache.js";
 import { responseEtag } from "../lib/compute-generation.js";
 
 // Deliberately NOT under data/missions/seed/ — the arc importer (scripts/run-cli.mjs
@@ -37,9 +36,12 @@ export async function registerBurnerRoutes(app: FastifyInstance): Promise<void> 
   // (effectively "for the process lifetime") rather than reusing agents'/fits' multi-hour TTLs,
   // since there is no import job that could ever change this file out from under a running
   // process — only a deploy (new image, new process) does, and that clears the cache for free.
-  const burnersCache = new ResponseCache<string>({ maxEntries: 1, ttlMs: 365 * 24 * 60 * 60 * 1000 });
+  // One entry: the 84 KB guide plus its brotli copy.
+  const burnersCache = new ResponseCache<string>({ name: "burners", maxEntries: 1, maxBytes: 1024 * 1024, ttlMs: 365 * 24 * 60 * 60 * 1000 });
+  const unreportCache = reportResponseCache(burnersCache);
+  app.addHook("onClose", async () => unreportCache());
 
-  app.get("/api/burners", apiReadRateLimit, async (request, reply) => {
+  app.get("/api/burners", async (request, reply) => {
     let cached: CachedResponse;
     try {
       cached = await burnersCache.getOrCreate(burnersCacheKey, async () => {

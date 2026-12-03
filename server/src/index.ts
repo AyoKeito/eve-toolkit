@@ -31,6 +31,8 @@ import { registerContractPriceRoutes } from "./api/contract-prices.js";
 import { registerFitRoutes } from "./api/fits.js";
 import { registerBurnerRoutes } from "./api/burners.js";
 import { startScheduler } from "./jobs/scheduler.js";
+import { FitsTrendingRefresher } from "./jobs/fits-trending.js";
+import { createLiveComputeBudget } from "./lib/client-budget.js";
 import { reimportSdeIfImporterChanged } from "./fetchers/sde.js";
 import { startEventLoopMonitor } from "./lib/event-loop-monitor.js";
 import { exitAfterClose, exitOnAppLockLost, type RuntimeShutdownDeps, type ShutdownReason } from "./lib/runtime-shutdown.js";
@@ -113,9 +115,12 @@ const missionAssetFiles = new Set([
   "arc.js"
 ]);
 
+// One budget of uncached leaderboard computation time per client, shared by the / and /lp mounts.
+const liveComputes = createLiveComputeBudget();
+
 async function registerLpApiRoutes(target: FastifyInstance): Promise<void> {
-  await registerOfferRoutes(target, db);
-  await registerCorpRoutes(target, db);
+  await registerOfferRoutes(target, db, liveComputes);
+  await registerCorpRoutes(target, db, liveComputes);
   await registerHealthRoutes(target, db);
 }
 
@@ -346,7 +351,16 @@ await app.register(fastifyStatic, {
 });
 
 startEventLoopMonitor();
-const scheduler = startScheduler(db, config.dbPath);
+// /api/fits/trending serves stored results; this recomputes them on a worker thread.
+const fitsTrending = new FitsTrendingRefresher({ db, dbPath: config.dbPath, logger: app.log.child({ component: "fits-trending" }) });
+const scheduler = startScheduler(db, config.dbPath, {
+  fitsTrendingInputsChanged: (source) => void fitsTrending.refresh(source)
+});
+// A missing window (first start, or a new payload version) is computed now; until then the
+// route answers 503. A failure is logged and reported by /api/health, and startup goes on.
+fitsTrending.refreshIfMissing().catch((error: unknown) => {
+  app.log.error({ err: error }, "could not check the stored trending fits at startup");
+});
 
 let shuttingDown = false;
 
@@ -357,6 +371,7 @@ const close = async (signal: ShutdownReason): Promise<void> => {
   try {
     scheduler.stop();
     await scheduler.waitForIdle();
+    await fitsTrending.close();
     await app.close();
     db.close();
   } finally {

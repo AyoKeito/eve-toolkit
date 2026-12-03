@@ -441,6 +441,18 @@ export function migrate(db: Db): void {
       computed_at TEXT NOT NULL
     );
 
+    -- /api/fits/trending results, one row per window (jobs/fits-trending.ts), rewritten by the
+    -- precompute after the killmail, contract and cold price runs and the killmail retention
+    -- job. body is the TrendingResponse JSON at the route's widest parameters; rows of another
+    -- payload_version are not served and are recomputed at startup. body stays the last column:
+    -- reading computed_at then never walks its overflow pages.
+    CREATE TABLE IF NOT EXISTS fits_trending(
+      window_key TEXT PRIMARY KEY,
+      payload_version INTEGER NOT NULL,
+      computed_at TEXT NOT NULL,
+      body TEXT NOT NULL
+    );
+
     -- last_warning_msg: what the last successful run skipped (kept the previous rows for);
     -- NULL after a clean run.
     CREATE TABLE IF NOT EXISTS fetcher_status(
@@ -595,6 +607,9 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_calc_roi ON calc(roi_instant DESC, offer_id);
     CREATE INDEX IF NOT EXISTS idx_calc_days ON calc(days_of_supply ASC, offer_id);
     CREATE INDEX IF NOT EXISTS idx_calc_corp_instant ON calc(corp_id, isk_per_lp_instant DESC, offer_id);
+    -- /api/health reads MAX(computed_at) on every request; without this it scanned all of calc
+    -- (77 ms warm on a production copy, 2026-12-03).
+    CREATE INDEX IF NOT EXISTS idx_calc_computed_at ON calc(computed_at);
     CREATE INDEX IF NOT EXISTS idx_offer_meta_offer ON offer_meta(offer_id);
     CREATE INDEX IF NOT EXISTS idx_esi_cache_expires ON esi_cache(expires_at);
     CREATE INDEX IF NOT EXISTS idx_missions_arc_position ON missions(arc_id, arc_position, mission_id);
@@ -862,6 +877,11 @@ function ensureColumn(db: Db, table: string, column: string, definition: string)
 export function countRows(db: Db, table: string): number {
   const row = db.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number };
   return row.count;
+}
+
+/** Whether `table` has a row: reads at most one, where COUNT(*) reads them all. */
+export function tableHasRows(db: Db, table: string): boolean {
+  return db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined;
 }
 
 /**

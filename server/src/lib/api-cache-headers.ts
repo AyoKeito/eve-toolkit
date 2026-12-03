@@ -3,7 +3,16 @@ import { applyLpPerHour } from "./response-materialize.js";
 import { DEFAULT_LP_PER_HOUR, type Basis } from "../calc/ratio.js";
 import type { CachedResponse } from "./response-cache.js";
 
-export const apiCacheControl = "public, max-age=60, stale-while-revalidate=1800";
+// LP offer, CSV and corporation responses. The browser keeps the body but asks again before
+// every use (max-age=0, must-revalidate) with its ETag; Cloudflare answers that from the edge
+// copy, and the origin answers a 304 without building the body (offers.ts). The edge holds the
+// body for up to 15 minutes and serves it stale for up to 30 more while it refetches, but every
+// compute purges the /lp/api/ prefix, so the edge copy changes with each compute generation.
+// A browser therefore never shows rows from an older generation than the edge has. The old
+// browser policy (max-age=60, stale-while-revalidate=1800) let a reload show the rows the tab
+// had fetched up to 31 minutes earlier, two compute generations back, and no purge reaches a
+// browser cache.
+export const apiCacheControl = "public, max-age=0, must-revalidate";
 export const cdnCacheControl = "public, s-maxage=900, stale-while-revalidate=1800";
 export const healthCacheControl = "public, max-age=5, stale-while-revalidate=10";
 const missionsCacheControl = "public, max-age=30, stale-while-revalidate=120";
@@ -76,6 +85,21 @@ export function setFitsCacheHeaders(reply: FastifyReply): void {
 export function isNotModified(request: FastifyRequest, etag: string): boolean {
   const header = request.headers["if-none-match"];
   return typeof header === "string" && header.split(",").map((part) => part.trim()).includes(etag);
+}
+
+/**
+ * Answer 304 when the request already holds the body `etag` names, before the body is read or
+ * computed. Returns null when the body has to be sent.
+ */
+export function sendNotModifiedIfFresh(
+  request: FastifyRequest,
+  reply: FastifyReply,
+  etag: string,
+  setHeaders: (reply: FastifyReply, etag: string) => void = setApiCacheHeaders
+): FastifyReply | null {
+  if (!isNotModified(request, etag)) return null;
+  setHeaders(reply, etag);
+  return reply.status(304).send();
 }
 
 export function sendCachedResponse(

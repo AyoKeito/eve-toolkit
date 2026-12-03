@@ -208,11 +208,15 @@ after deploying; the daily run afterwards only touches new contracts.
 
 ## API
 
-- `GET /api/offers/top` — ranked offer rows.
+- `GET /api/offers/top` — ranked offer rows. Equivalent query strings share one cached response
+  (`canonicalOfferQuery` in `server/src/api/query.ts` lists the rules). Uncached computations
+  are charged to the client by the time they take: 10 s a minute per client (an IPv6 client per
+  /64). Past that the answer is `429 live_compute_rate_limited` with `Retry-After`.
 - `GET /api/offers/top.csv` — the same result as CSV.
 - `GET /api/offers/:id` — a full calculation breakdown.
 - `GET /api/corps` — corporation picker options.
-- `GET /api/corp/:id` — one corporation plus its filtered rows.
+- `GET /api/corp/:id` — one corporation plus its filtered rows; computed per request, so each
+  request spends from the same budget (2-7 ms on a production copy).
 - `GET /api/agents` — one corporation's NPC mission agents (requires `corp`) joined to systems,
   stations, constellations, regions, and divisions.
 - `GET /api/contract-prices` — scam-filtered public-contract ask aggregates for contract-only
@@ -224,7 +228,10 @@ after deploying; the daily run afterwards only touches new contracts.
 - `GET /api/arcs/:id` — an ordered mission timeline for one arc.
 - `GET /api/health` — fetcher freshness, fetcher runs that skipped items (`fetcher_partial:<name>`),
   database size, empty-table issues, the last database backup (`backup_failed`, `stale_backup`,
-  `backup_rotation_failed`), and SDE metadata.
+  `backup_rotation_failed`), SDE metadata, the stored trending-fits result and its last refresh
+  (`fits_trending`; issue `fits_trending_failed` when the last refresh failed, `fits_trending_missing`
+  when a window still has no stored result 10 minutes after startup), and the in-memory response
+  caches' entries and bytes (`memory_caches`). It reads a few indexed rows per request and scans no table.
 - `POST /api/refresh` — recomputes `calc`; requires `X-Admin-Token`.
 
 LP surfaces exclude SDE corporations without an earnable LP source. Default leaderboard guardrails

@@ -19,15 +19,17 @@ const fetcherFreshnessMs = {
   pricesCold: 2 * 60 * 60 * 1000
 };
 
-// /api/health bypasses the Cloudflare cache and costs the origin 50-100 ms of synchronous
-// SQLite work (measured 2026-12-03; most of it is the full scan of calc for MAX(computed_at)),
-// and hot prices move every 15 minutes: one request per visible tab every 5 minutes shows a
-// new price run within 5 minutes at 12 requests per tab per hour. In between, a 1-minute tick
-// re-renders the last payload so the ages ("hot 7m") and their tones follow the clock.
+// /api/health bypasses the Cloudflare cache. It reads a few indexed rows and scans no table,
+// about 0.4 ms of origin time warm and 14 ms cold (measured 2026-12-03 on a production copy;
+// it was 66 ms warm before MAX(computed_at) got an index). Hot prices move every 15 minutes:
+// one request per visible tab every 5 minutes shows a new price run within 5 minutes at 12
+// requests per tab per hour. In between, a 1-minute tick re-renders the last payload so the
+// ages ("hot 7m") and their tones follow the clock.
 export const healthRefreshMs = 5 * 60 * 1000;
 export const healthTickMs = 60 * 1000;
 // A request with no answer by then counts as failed (the chips show unavailable), so a
-// hung origin cannot leave the last good state on screen; the handler answers in under 1 s.
+// hung origin cannot leave the last good state on screen; the handler itself answers in
+// milliseconds, so 15 s covers a busy event loop and a slow network, not the query.
 export const healthTimeoutMs = 15 * 1000;
 
 let lastHealth = null;

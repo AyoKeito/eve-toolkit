@@ -381,6 +381,17 @@ test("every query on the tables that lost an index still finds its rows through 
   db.close();
 });
 
+test("the last compute time /api/health reads is one entry of idx_calc_computed_at, not a scan of calc", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT MAX(computed_at) AS computed_at FROM calc").all() as Array<{ detail: string }>).map(
+    (row) => row.detail
+  );
+  // Without the index: SCAN calc, 77 ms warm on a production copy (2026-12-03).
+  assert.deepEqual(plan, ["SEARCH calc USING COVERING INDEX idx_calc_computed_at"]);
+  db.close();
+});
+
 test("migration rebuilds idx_calc_fast_filters only while it still has the removed column", () => {
   const db = new Database(":memory:");
   migrate(db);

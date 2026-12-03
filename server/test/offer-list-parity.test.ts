@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
-import { listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET } from "../src/calc/ratio.js";
+import { listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
+import { canonicalOfferQuery } from "../src/api/query.js";
 import type { Basis, OfferQuery, SortBy } from "../src/calc/offer-types.js";
 import { offerMatchesSearch, searchTokens } from "../src/calc/offer-search.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -259,4 +260,99 @@ test("searchTokens follows the unicode61 tokenizer: diacritics folded, punctuati
     ),
     true
   );
+});
+
+test("a list tokenizes its search a fixed number of times, not once per row it checks", (t) => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCatalog(db);
+  recomputeAndPersist(db);
+
+  // searchTokens starts with String.prototype.normalize, so the normalize calls on the search
+  // string count its tokenizations. Before, every row a list checked tokenized the search again:
+  // an 8 KB search took 1.6 s over the 31,000 rows of the live path on a production copy.
+  const search = "navy";
+  let tokenizations = 0;
+  const normalize = String.prototype.normalize;
+  t.mock.method(String.prototype, "normalize", function (this: string, form?: string) {
+    if (this === search) tokenizations += 1;
+    return normalize.call(this, form);
+  });
+
+  // runs=1 takes the live path, which checks every offer in JS.
+  const live = listing(db, { search, runs: 1, bpc: "all", hideVanity: false });
+  assert.ok(live.length >= 3, live.join("\n"));
+  assert.equal(tokenizations, 1, "the live path builds one row predicate");
+
+  tokenizations = 0;
+  const cached = listing(db, { search, bpc: "all", hideVanity: false });
+  assert.deepEqual(cached, live);
+  assert.equal(tokenizations, 2, "the cached path builds one row predicate and one FTS MATCH expression");
+
+  db.close();
+});
+
+/** Every row with every summary field: the body a list response would carry. */
+function fullListing(db: Db, query: OfferQuery): string {
+  return JSON.stringify(
+    listOfferCalcs(db, { n: 1000, hideNoSecurity: false, ...query }).map((row) => summarizeOfferCalc(row, query.basis))
+  );
+}
+
+test("canonicalOfferQuery rewrites each query to one that lists the same rows with the same numbers", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCatalog(db);
+  // State Protectorate is a militia without level 4/5 security agents: hidden unless asked for
+  // or unless the list is scoped to it.
+  db.prepare("UPDATE corporations SET has_l4_l5_security_agent = 0 WHERE corp_id = 1000180").run();
+  // CCP's adjusted price gives the Co-Processor build a job cost, so the cost index shows.
+  db.prepare("INSERT INTO adjusted_prices(type_id, adjusted_price, average_price, updated_at) VALUES (34, 4.52, 4.61, '2026-12-03T11:02:00Z')").run();
+  recomputeAndPersist(db);
+
+  const cases: Array<[string, OfferQuery]> = [
+    ["acc above V", { acc: 7, bro: -2 }],
+    ["standings past 10", { factionStand: 15, corpStand: -12 }],
+    ["max standing 10 or more", { maxStanding: 12 }],
+    ["advBro without realistic patient", { advBro: 4 }],
+    ["advBro 0 with realistic patient", { advBro: 0, realisticPatient: true }],
+    ["facility while manufacture rows are hidden", { facility: "null-t2", costIndex: 9, bpc: "none" }],
+    ["facility in sell mode", { facility: "highsec-t2", bpc: "sell" }],
+    ["npc facility and the default cost index", { facility: "npc", costIndex: 2.5, bpc: "all" }],
+    ["cost index above 100", { costIndex: 150, bpc: "all" }],
+    ["one run", { runs: 1 }],
+    ["fractional LP budget", { lpBudget: 4_999.9 }],
+    ["negative budgets", { lpBudget: -5, iskBudget: -1 }],
+    ["negative minimums", { minVolume: -3, minLp: -5 }],
+    ["rank sort", { sortBy: "rank" }],
+    ["iskPerLp under instant sell", { sortBy: "iskPerLp", basis: "instantSell" }],
+    ["iskPerLp under patient sell", { sortBy: "iskPerLp", basis: "patientSell" }],
+    ["search with case, repeats and prefixes", { search: "  CRYSTAL mid-Grade crys Mid ", hideVanity: false }],
+    ["search with punctuation only", { search: " -- " }],
+    ["corporation search case and spaces", { corpSearch: "  FEDERATION navy " }],
+    ["corp id with a corporation search", { corp: 1000035, corpSearch: "Federation" }],
+    ["corp id with duplicate stores", { corp: 1000120, showDuplicateStores: true }],
+    ["owner scope with discovery toggles", { corpSearch: "State", hideNoSecurity: true, includeFW: false, includeSpecial: false }],
+    ["list size past the cap", { n: 99_999 }],
+    ["list size below 1", { n: -4 }]
+  ];
+  for (const [label, query] of cases) {
+    const canonical = canonicalOfferQuery(query);
+    assert.equal(fullListing(db, canonical), fullListing(db, query), label);
+  }
+
+  // The fixture sees each value the rules keep or drop, so the equalities above are not vacuous.
+  const differ = (a: OfferQuery, b: OfferQuery, label: string) => assert.notEqual(fullListing(db, a), fullListing(db, b), label);
+  differ({ acc: 5 }, {}, "accounting changes the numbers");
+  differ({ facility: "null-t2", bpc: "all" }, { bpc: "all" }, "the facility changes the manufacture row");
+  differ({ costIndex: 40, bpc: "all" }, { bpc: "all" }, "the cost index changes the manufacture row");
+  differ({ advBro: 5, realisticPatient: true }, { realisticPatient: true }, "advBro counts under realistic patient");
+  differ({ sortBy: "lp" }, { sortBy: "instant" }, "the sort changes the order");
+  differ({ search: "crystal alpha" }, { search: "crystal" }, "each search word filters");
+  differ({ hideNoSecurity: true }, {}, "hideNoSecurity hides the militia outside an owner scope");
+  // The owner-scoped list shows the militia even though hideNoSecurity asked to hide it.
+  assert.ok(fullListing(db, { corpSearch: "State", hideNoSecurity: true }).includes("Shaqil"));
+  assert.ok(!fullListing(db, { hideNoSecurity: true }).includes("Shaqil"));
+
+  db.close();
 });

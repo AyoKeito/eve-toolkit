@@ -67,6 +67,22 @@ data source actually changes, not cargo-culted:
 | `/api/burners` | 86400 s (24 h) | Static editorial JSON seed baked into the docker image — changes only on a deploy, which zone-purges (`purge_everything`). Same purge-driven-with-24h-backstop policy as the missions/agents group above. |
 | HTML shells (`/`, `/lp/`, `/lp/about.html`, `/missions/…`, `/agents/`) — set in `static-cache.ts`, not `api-cache-headers.ts` | 86400 s (24 h) | No dynamic data — the navigated app entrypoints change only on a deploy (`purge_everything`). Caching them turns the `DYNAMIC` origin round trip that gated every navigation's TTFB into an edge HIT. Browser stays `max-age=0, must-revalidate` (ETag) so a deploy's new shell is picked up on the next navigation. Requires the `eve-html-shell-cache` rule. A stale shell is low-severity (it references stable, purge-on-deploy asset URLs), so no tighter bound is needed. |
 
+The LP leaderboard responses (`/lp/api/offers/top`, `top.csv`, `corps`, `/lp/api/offers/:id` and
+`/lp/api/corp/:id`) send `Cache-Control: public, max-age=0, must-revalidate` with a body ETag.
+The browser keeps the body but asks before every use. Only `offers/top`, `top.csv` and `corps`
+are in the `eve-public-api-cache` rule: for those the edge answers from its copy, and every
+compute purges `/lp/api/`, so a reload shows the rows of the newest compute the edge has.
+`offers/:id` and `corp/:id` are not edge-cached, so every revalidation of them reaches the
+origin, which answers a 304 before the response is read or computed while the compute
+generation is unchanged. Until December 2026 the browser policy was
+`max-age=60, stale-while-revalidate=1800`: a reload could show rows the tab fetched up to 31
+minutes earlier, two compute generations back, and no purge reaches a browser cache. The edge
+policy (`s-maxage=900, stale-while-revalidate=1800`) did not change, so the origin sees the same
+traffic for the edge-cached paths. For `offers/:id` and `corp/:id` it now gets one conditional
+request per use instead of one a minute, each answered by that early 304. A revalidation of an
+edge-cached path that does reach the origin (an edge miss, or a client that bypasses Cloudflare)
+gets the early 304 too.
+
 The browser TTL for the missions/agents group stays short (`max-age=30`) so a user picks up
 post-purge data near-instantly via a cheap edge-served revalidation — only the *edge* holds them
 for the 24 h backstop window. The standalone import CLIs call `purgeMissionsAgentsEdge()`

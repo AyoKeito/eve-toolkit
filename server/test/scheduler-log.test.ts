@@ -624,6 +624,75 @@ test("fetcher catch-up runs killmails while archive days are outstanding, withou
   });
 });
 
+test("fetcher catch-up reports each fetcher that ran, and only those, to onFetcherRan", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot }) => {
+    const calls: string[] = [];
+    const ran: string[] = [];
+    insertHealthyDailyFetchers(db);
+    db.prepare("UPDATE killmail_days SET status='pending', killmails_kept=NULL WHERE day='2026-12-02'").run();
+    setFetcherStatus(db, "esi-contracts", "2026-12-02T13:08:00.000Z", "2026-12-03T13:07:50.000Z");
+
+    await assert.rejects(
+      runFetcherCatchUp(db, {
+        lockRoot,
+        nowMs: catchUpNow,
+        runners: recordingRunners(calls, { "esi-contracts": new Error("ESI 504") }),
+        onFetcherRan: (fetcher) => ran.push(fetcher)
+      }),
+      /ESI 504/
+    );
+
+    assert.deepEqual(calls.sort(), ["esi-contracts", "killmails"]);
+    assert.deepEqual(ran, ["killmails"], "a failed fetcher changed no data, so it is not reported");
+  });
+});
+
+test("scheduled fetchers report a run to fitsTrendingInputsChanged only when the trending fits read their data", async () => {
+  const db = memoryDb();
+  const changed: string[] = [];
+  const hooks = { fitsTrendingInputsChanged: (source: string) => changed.push(source) };
+  try {
+    for (const job of ["killmails", "esi-contracts", "esi-prices-cold", "esi-prices-hot", "esi-lp", "esi-history", "esi-adjusted-prices"] as const) {
+      await scheduler.runScheduledFetcher(db, { job, marksComputeDirty: false }, hooks, async () => 1);
+    }
+    assert.deepEqual(changed, ["killmails", "esi-contracts", "esi-prices-cold"]);
+    assert.deepEqual([...scheduler.fitsTrendingInputFetchers].sort(), ["esi-contracts", "esi-prices-cold", "killmails"]);
+
+    await assert.rejects(
+      scheduler.runScheduledFetcher(db, { job: "killmails", marksComputeDirty: false }, hooks, async () => {
+        throw new Error("zKillboard archive 503");
+      }),
+      /503/
+    );
+    assert.equal(changed.length, 3, "a failed run is not reported");
+  } finally {
+    db.close();
+  }
+});
+
+test("killmail retention reports a deletion to fitsTrendingInputsChanged, and a run that deleted nothing does not", async () => {
+  const db = memoryDb();
+  const changed: string[] = [];
+  const hooks = { fitsTrendingInputsChanged: (source: string) => changed.push(source) };
+  const logger = { write: () => undefined };
+  try {
+    db.prepare(`
+      INSERT INTO killmails(killmail_id, killmail_time, solar_system_id, region_id, victim_ship_type_id, victim_character_id,
+        victim_corporation_id, attacker_count, fit_hash, ingested_at)
+      VALUES (128000001, '2025-08-01T10:00:00Z', 30002807, 10000033, 12042, 293325234, 1000181, 2, NULL, '2025-08-02T12:37:40.000Z')
+    `).run();
+    const pruned = await scheduler.runKillmailRetentionJob(db, logger, hooks, { pauseMs: 0 });
+    assert.equal(pruned.killmails_deleted, 1);
+    assert.deepEqual(changed, ["killmail-retention"]);
+
+    const again = await scheduler.runKillmailRetentionJob(db, logger, hooks, { pauseMs: 0 });
+    assert.equal(again.killmails_deleted, 0);
+    assert.deepEqual(changed, ["killmail-retention"]);
+  } finally {
+    db.close();
+  }
+});
+
 test("fetcher catch-up does nothing when the daily fetchers are healthy", async () => {
   await withCatchUpFixture(async ({ db, lockRoot, events }) => {
     const calls: string[] = [];

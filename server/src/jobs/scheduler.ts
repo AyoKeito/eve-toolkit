@@ -26,7 +26,7 @@ import {
   type MaintenanceJob,
   type ScheduledFetcher
 } from "./schedule.js";
-import { pruneOldKillmails } from "./killmail-retention.js";
+import { pruneOldKillmails, type KillmailRetentionOptions, type KillmailRetentionResult } from "./killmail-retention.js";
 import { readBackupStatus, runSnapshot } from "./snapshot.js";
 
 interface ScheduledTask {
@@ -166,6 +166,8 @@ export interface FetcherCatchUpOptions {
   logger?: SchedulerLogger;
   /** Heartbeat interval of the fetcher locks (refresh-lock.ts default 30 s); tests shorten it. */
   lockHeartbeatMs?: number;
+  /** Called after each fetcher that ran successfully (startScheduler: refresh trending fits). */
+  onFetcherRan?: (fetcher: ScheduledFetcher) => void;
 }
 
 export interface FetcherCatchUpRun {
@@ -224,6 +226,7 @@ export async function runFetcherCatchUp(db: Db, options: FetcherCatchUpOptions):
       // the run was not exclusive, so it counts as failed, as in runScheduledJob.
       if (lock.lock.lost) throw new RefreshLockLostError(`scheduler:fetcher-catch-up:${entry.job}`);
       runs.push({ fetcher: entry.job, decision, outcome: "ran" });
+      options.onFetcherRan?.(entry.job);
     } catch (error) {
       errors.push(error);
       runs.push({ fetcher: entry.job, decision, outcome: "failed" });
@@ -527,6 +530,8 @@ export interface HourlyCatchUpOptions {
   fetcherRunners?: FetcherCatchUpOptions["runners"];
   /** Replaces the real backup (tests). */
   snapshotRun?: SnapshotCatchUpOptions["run"];
+  /** See FetcherCatchUpOptions.onFetcherRan. */
+  onFetcherRan?: FetcherCatchUpOptions["onFetcherRan"];
 }
 
 export interface HourlyCatchUpResult {
@@ -548,7 +553,11 @@ export async function runHourlyCatchUp(db: Db, dbPath: string, options: HourlyCa
   let fetcherError: { error: unknown } | null = null;
   let fetchers: FetcherCatchUpRun[] = [];
   try {
-    fetchers = await runFetcherCatchUp(db, { ...shared, ...(options.fetcherRunners ? { runners: options.fetcherRunners } : {}) });
+    fetchers = await runFetcherCatchUp(db, {
+      ...shared,
+      ...(options.fetcherRunners ? { runners: options.fetcherRunners } : {}),
+      ...(options.onFetcherRan ? { onFetcherRan: options.onFetcherRan } : {})
+    });
   } catch (error) {
     fetcherError = { error };
   }
@@ -611,12 +620,62 @@ export function scheduleCron(
   return task;
 }
 
-export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
+/**
+ * Fetchers whose data the trending fits read (calc/trending-fits.ts): killmails, contracts, and
+ * the cold price tier, which prices every fitted module (esi-prices fitMarketTypeIds) hourly.
+ */
+export const fitsTrendingInputFetchers: ReadonlySet<ScheduledFetcher> = new Set<ScheduledFetcher>([
+  "killmails",
+  "esi-contracts",
+  "esi-prices-cold"
+]);
+
+export interface SchedulerHooks {
+  /**
+   * The data the trending fits read changed: `source` is the fetcher that ran, or
+   * killmail-retention when it deleted killmails. Must not throw (FitsTrendingRefresher.refresh
+   * records its own failures).
+   */
+  fitsTrendingInputsChanged?: (source: string) => void;
+}
+
+/** Tell `hooks` that `fetcher` ran successfully, when the trending fits read its data. */
+function reportFetcherRan(hooks: SchedulerHooks, fetcher: ScheduledFetcher): void {
+  if (fitsTrendingInputFetchers.has(fetcher)) hooks.fitsTrendingInputsChanged?.(fetcher);
+}
+
+/** One scheduled fetcher run: fetch, mark compute dirty when the calc reads its data, report it. */
+export async function runScheduledFetcher(
+  db: Db,
+  entry: { job: ScheduledFetcher; marksComputeDirty: boolean },
+  hooks: SchedulerHooks,
+  runner: (db: Db) => Promise<unknown> = fetcherRunners[entry.job]
+): Promise<void> {
+  await runner(db);
+  if (entry.marksComputeDirty) markComputeDirty(db, entry.job);
+  reportFetcherRan(hooks, entry.job);
+}
+
+/** The killmail-retention job: prune, log the counts, and report a deletion (trending fits change). */
+export async function runKillmailRetentionJob(
+  db: Db,
+  logger: SchedulerLogger,
+  hooks: SchedulerHooks,
+  options: KillmailRetentionOptions = {}
+): Promise<KillmailRetentionResult> {
+  const result = await pruneOldKillmails(db, options);
+  logger.write({ component: "scheduler", job: "killmail-retention", event: "pruned", ...result });
+  if (result.killmails_deleted > 0) hooks.fitsTrendingInputsChanged?.("killmail-retention");
+  return result;
+}
+
+export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {}): SchedulerHandle {
   const tasks: ScheduledTask[] = [];
   const logger = createSchedulerLogger();
   const inFlight = new Set<Promise<void>>();
   // Aborted by stop(): long batched jobs (killmail-retention) finish their current batch and return.
   const stopping = new AbortController();
+  const onFetcherRan = (fetcher: ScheduledFetcher): void => reportFetcherRan(hooks, fetcher);
 
   for (const { cron: expression, job, marksComputeDirty } of fetcherSchedule) {
     tasks.push(
@@ -624,23 +683,16 @@ export function startScheduler(db: Db, dbPath: string): SchedulerHandle {
         logger,
         job,
         expression,
-        safeCron(logger, inFlight, job, async () => {
-          await fetcherRunners[job](db);
-          if (marksComputeDirty) markComputeDirty(db, job);
-        }, { lock: {} })
+        safeCron(logger, inFlight, job, () => runScheduledFetcher(db, { job, marksComputeDirty }, hooks), { lock: {} })
       )
     );
   }
 
   const maintenanceActions: Record<MaintenanceJob, { action: () => Promise<unknown> | unknown; locked: boolean }> = {
     "compute-debounced": { action: () => runDebouncedCompute(db), locked: false },
-    "fetcher-catch-up": { action: () => runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger }), locked: true },
+    "fetcher-catch-up": { action: () => runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan }), locked: true },
     "killmail-retention": {
-      action: async () => {
-        const result = await pruneOldKillmails(db, { signal: stopping.signal });
-        logger.write({ component: "scheduler", job: "killmail-retention", event: "pruned", ...result });
-        return result;
-      },
+      action: () => runKillmailRetentionJob(db, logger, hooks, { signal: stopping.signal }),
       locked: true
     },
     // On import, mark the compute generation dirty so the debounced recompute picks up new

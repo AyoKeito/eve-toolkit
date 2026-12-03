@@ -1,7 +1,10 @@
 import type { FastifyRequest } from "fastify";
 import type { Basis, BpcMode, Level5MissionsMode, OfferQuery, SortBy } from "../calc/ratio.js";
 import { MAX_RUNS } from "../calc/budget.js";
-import { DEFAULT_LP_PER_HOUR } from "../calc/offer-types.js";
+import { DEFAULT_SYSTEM_COST_INDEX_PCT } from "../calc/job-cost.js";
+import { searchTokens } from "../calc/offer-search.js";
+import { canonicalSortBy } from "../calc/offer-sort.js";
+import { DEFAULT_LP_PER_HOUR, MAX_OFFER_LIST_SIZE } from "../calc/offer-types.js";
 import type { RiskTier } from "../calc/risk.js";
 
 /** A raw parsed query-string value (Fastify gives repeated params as arrays). */
@@ -144,4 +147,157 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     search: first(query.search),
     corpSearch: first(query.corpSearch)
   };
+}
+
+/**
+ * The offer list query the routes compute and key on: parseOfferQuery, then canonicalOfferQuery.
+ * Equivalent query strings give the same OfferQuery, so they share one response cache key
+ * (responseCacheKey), one ETag and one computation.
+ */
+export function offerQueryFromRequest(request: FastifyRequest): OfferQuery {
+  return canonicalOfferQuery(parseOfferQuery(request));
+}
+
+/** The single-offer query /api/offers/:id computes and keys on (canonicalOfferDetailQuery). */
+export function offerDetailQueryFromRequest(request: FastifyRequest): OfferQuery {
+  return canonicalOfferDetailQuery(parseOfferQuery(request));
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+/**
+ * The corporation scope that relaxes the discovery filters (offer-list buildCoreFilterClauses
+ * corpScoped): a corp id, or a corporation name search. A new owner filter that also relaxes
+ * them belongs here.
+ */
+function ownerScoped(query: OfferQuery): boolean {
+  return query.corp !== undefined || query.corpSearch !== undefined;
+}
+
+/**
+ * A search string reduced to what offerMatchesSearch and the FTS query read: its tokens
+ * (searchTokens: case and diacritics folded, punctuation splits), each once, without a token
+ * that is a prefix of another (every token must prefix some word of the offer, so the longer
+ * one implies the shorter), sorted. No tokens means no search.
+ *
+ * This runs on every list request, cache hits included, so it must stay O(n log n) in the
+ * number of tokens: in sorted order every token that starts with `token` comes directly after
+ * it, so comparing each token with the next one finds every prefix. (Comparing every pair took
+ * 49 ms for an 8 KB search of 2,000 tokens.)
+ */
+export function canonicalSearch(search: string | undefined): string | undefined {
+  if (search === undefined) return undefined;
+  const sorted = [...new Set(searchTokens(search))].sort();
+  const kept = sorted.filter((token, index) => !(sorted[index + 1]?.startsWith(token) ?? false));
+  return kept.length === 0 ? undefined : kept.join(" ");
+}
+
+/**
+ * The economics rules shared by lists and single offers: the fields calculateOffer reads
+ * (fees feeRates, job-cost resolveFacility, budget effectiveRuns, the relist discount), each
+ * rewritten to the value the calc would use anyway. `facilityRead` is false when no row the
+ * response can contain reads the facility.
+ */
+function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
+  if (out.acc !== undefined) out.acc = clamp(out.acc, 0, 5);
+  if (out.bro !== undefined) out.bro = clamp(out.bro, 0, 5);
+  if (out.factionStand !== undefined) out.factionStand = clamp(out.factionStand, -10, 10);
+  if (out.corpStand !== undefined) out.corpStand = clamp(out.corpStand, -10, 10);
+  if (!out.realisticPatient || out.advBro === 0) out.advBro = undefined;
+  if (facilityRead) {
+    if (out.facility === "npc") out.facility = undefined;
+    if (out.costIndex !== undefined) {
+      const costIndex = clamp(out.costIndex, 0, 100);
+      out.costIndex = costIndex === DEFAULT_SYSTEM_COST_INDEX_PCT ? undefined : costIndex;
+    }
+  } else {
+    out.facility = undefined;
+    out.costIndex = undefined;
+  }
+  if (out.runs === 1) out.runs = undefined;
+  if (out.lpBudget !== undefined) out.lpBudget = Math.floor(Math.max(0, out.lpBudget));
+  if (out.iskBudget !== undefined) out.iskBudget = Math.max(0, out.iskBudget);
+}
+
+/**
+ * Rewrite an offer list query to the one canonical form of every query that returns the same
+ * list. Each rule mirrors how the calc reads the value, so the rewritten query computes the same
+ * rows (offer-list-parity.test.ts and api-cache.test.ts check the cases):
+ *
+ * | value                         | rule                                                                  |
+ * |-------------------------------|-----------------------------------------------------------------------|
+ * | n                             | clamped to 1..1000 (offer-list listSize)                              |
+ * | acc, bro                      | clamped to 0..5 (fees feeRates)                                       |
+ * | factionStand, corpStand       | clamped to -10..10 (feeRates)                                         |
+ * | maxStanding                   | 10 or more dropped: no required standing is above 10                  |
+ * | advBro                        | dropped unless realisticPatient (only the relist discount reads it)   |
+ * | facility, costIndex           | dropped unless bpc is manufacture or all: only manufacture rows read  |
+ * |                               | them, and the other modes hide those rows. facility npc and           |
+ * |                               | costIndex 2.5 are the defaults; costIndex is clamped to 0..100        |
+ * | runs                          | 1 dropped (the default)                                               |
+ * | lpBudget                      | floored at 0, then to a whole number (LP costs are whole numbers)     |
+ * | iskBudget, minVolume          | floored at 0                                                          |
+ * | minLp                         | 0 or less dropped (lp_cost is never negative)                         |
+ * | sortBy                        | offer-sort canonicalSortBy (basis default, rank = instant, ...)       |
+ * | search                        | canonicalSearch                                                       |
+ * | corpSearch                    | trimmed and ASCII lower-cased (SQL LIKE folds ASCII case only, and    |
+ * |                               | the JS filter lower-cases both sides); empty, or a corp id given,     |
+ * |                               | drops it (the corp id wins in offer-list)                             |
+ * | showDuplicateStores           | dropped when a corp id is given (corp lists never group)              |
+ * | includeFW, includeSpecial,    | defaults when the query is owner-scoped (ownerScoped): an owner scope |
+ * | hideNoSecurity                | shows that owner's full catalog whatever they say                     |
+ *
+ * Repeated parameters are already one value (parseOfferQuery reads the first), unknown ones are
+ * never read, and numbers are parsed values, so "100", "100.0" and "1e2" are the same n.
+ * responseCacheKey then leaves out every value that equals its default and sorts the rest.
+ * A new parameter needs a row here when two of its values can give the same list.
+ */
+export function canonicalOfferQuery(query: OfferQuery): OfferQuery {
+  const out: OfferQuery = { ...query };
+  if (out.n !== undefined) out.n = clamp(out.n, 1, MAX_OFFER_LIST_SIZE);
+  applyEconomicsRules(out, out.bpc === "manufacture" || out.bpc === "all");
+  if (out.maxStanding !== undefined && out.maxStanding >= 10) out.maxStanding = undefined;
+  if (out.minVolume !== undefined) out.minVolume = Math.max(0, out.minVolume);
+  if (out.minLp !== undefined && out.minLp <= 0) out.minLp = undefined;
+
+  out.sortBy = canonicalSortBy(out.sortBy, out.basis ?? "best");
+  out.search = canonicalSearch(out.search);
+  const corpNeedle = out.corpSearch?.trim().replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
+  out.corpSearch = out.corp === undefined && corpNeedle ? corpNeedle : undefined;
+  if (out.corp !== undefined) out.showDuplicateStores = undefined;
+  if (ownerScoped(out)) {
+    out.includeFW = undefined;
+    out.includeSpecial = undefined;
+    out.hideNoSecurity = true;
+  }
+  return out;
+}
+
+/**
+ * The canonical query for one offer (/api/offers/:id): only the fields calculateOffer reads, with
+ * the economics rules of canonicalOfferQuery. List filters, sort and size do not change an
+ * offer's numbers, so they are dropped; the facility is kept whatever bpc says, because the
+ * offer asked for may be a manufacture row.
+ */
+export function canonicalOfferDetailQuery(query: OfferQuery): OfferQuery {
+  const out: OfferQuery = {
+    basis: query.basis,
+    acc: query.acc,
+    bro: query.bro,
+    factionStand: query.factionStand,
+    corpStand: query.corpStand,
+    noMarketFees: query.noMarketFees,
+    realisticPatient: query.realisticPatient,
+    advBro: query.advBro,
+    facility: query.facility,
+    costIndex: query.costIndex,
+    runs: query.runs,
+    lpBudget: query.lpBudget,
+    iskBudget: query.iskBudget,
+    lpPerHour: query.lpPerHour
+  };
+  applyEconomicsRules(out, true);
+  return out;
 }

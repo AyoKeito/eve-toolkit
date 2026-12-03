@@ -17,7 +17,11 @@ import { prepareCached } from "./prepare-cache.js";
 // INSUFFICIENT_DEPTH on short cost legs and patient walks, list lp/isk/volume/n=500 pages
 // with rows and stores missing (fixed raw-row LIMIT), and order ties differently from the
 // live path.
-const responsePayloadVersion = 8;
+// Bumped 8 -> 9 when the response cache key became canonical (api/query.ts
+// canonicalOfferQuery): equivalent queries (n=1000 and n=99999, acc=6 and acc=5, a facility
+// outside the manufacture modes, rank and instant, a search in another case) now share one key
+// and one ETag. v8 ETags were computed from the raw values, so none of them can match a v9 body.
+const responsePayloadVersion = 9;
 
 export interface ComputeDirtyMarker {
   seq: number;

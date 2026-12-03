@@ -1,6 +1,5 @@
 import type { FastifyInstance } from "fastify";
 import type { Db } from "../db.js";
-import { apiReadRateLimit } from "../lib/cors.js";
 import { setContractPricesCacheHeaders } from "../lib/api-cache-headers.js";
 import { parseInteger } from "../lib/parse.js";
 import { first, type QueryRecord } from "./query.js";
@@ -31,7 +30,7 @@ const contractPriceSelect = `
  * third-party services publishing this data keep dying.
  */
 export async function registerContractPriceRoutes(app: FastifyInstance, db: Db): Promise<void> {
-  app.get("/api/contract-prices", apiReadRateLimit, async (request, reply) => {
+  app.get("/api/contract-prices", async (request, reply) => {
     setContractPricesCacheHeaders(reply);
     const query = request.query as QueryRecord;
 

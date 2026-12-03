@@ -88,6 +88,31 @@ export function sortExpr(sortBy: SortBy, basis: Basis): string {
   }
 }
 
+/** The sort a list uses when the request names none: the ratio of the valuation basis. */
+export function defaultSortByForBasis(basis: Basis): SortBy {
+  switch (basis) {
+    case "instantSell":
+      return "instant";
+    case "patientSell":
+      return "patient";
+    case "best":
+      return "iskPerLp";
+  }
+}
+
+/**
+ * One name per distinct order, for the response cache key. Two names give the same list when
+ * `sortExpr` and `sortValue` read the same value for them under `basis`: "rank" is the instant
+ * ratio, and "iskPerLp" under a one-sided basis is that side's ratio. An absent sort is the
+ * basis default.
+ */
+export function canonicalSortBy(sortBy: SortBy | undefined, basis: Basis): SortBy {
+  const resolved = sortBy ?? defaultSortByForBasis(basis);
+  if (resolved === "rank") return "instant";
+  if (resolved === "iskPerLp" && basis !== "best") return defaultSortByForBasis(basis);
+  return resolved;
+}
+
 /**
  * The complete SQL ORDER BY body for the offer list: the sort value descending with
  * NULLs last, then the instant ratio descending with NULLs last, then offer_id

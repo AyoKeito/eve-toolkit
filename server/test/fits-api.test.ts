@@ -3,8 +3,9 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { migrate } from "../src/db.js";
-import { computeTrending, registerFitRoutes } from "../src/api/fits.js";
-import { bumpSnapshotDataVersion } from "../src/lib/compute-generation.js";
+import { narrowTrending, registerFitRoutes } from "../src/api/fits.js";
+import { computeTrending, computeTrendingWindows, trendingWindowKeys, type TrendingResponse } from "../src/calc/trending-fits.js";
+import { readTrendingWindow, storeTrendingWindows } from "../src/jobs/fits-trending.js";
 
 const RECENT = new Date(Date.now() - 60 * 60 * 1000).toISOString(); // 1h ago
 const OLD = "2020-01-01T00:00:00Z";
@@ -256,37 +257,171 @@ test("reports demand breadth: distinct corps and the dominant-corp doctrine shar
   db.close();
 });
 
-test("fits/trending response is cached in-process and rebuilt only when the data version changes", async () => {
+/** Store every window as the refresh does, stamped `computedAt`. */
+function storeWindows(db: Database.Database, computedAt: string): void {
+  storeTrendingWindows(db, computeTrendingWindows(db), computedAt);
+}
+
+/**
+ * Make any statement that reads killmails throw: the route must serve stored results only.
+ * Returns the function that lifts the ban (for the refresh, which does read them).
+ */
+function forbidKillmailQueries(db: Database.Database): () => void {
+  const original = db.prepare;
+  db.prepare = ((sql: string) => {
+    if (/\bkillmails\b/.test(sql)) throw new Error(`request path read killmails: ${sql.slice(0, 80)}`);
+    return original.call(db, sql);
+  }) as typeof db.prepare;
+  return () => {
+    db.prepare = original;
+  };
+}
+
+test("fits/trending serves the stored result with its computed_at and never queries killmails", async () => {
   const db = seed();
   const app = Fastify();
   await registerFitRoutes(app, db);
 
-  const firstBody = (await app.inject("/api/fits/trending")).body;
+  // Nothing stored yet (first start, before the startup refresh finishes): a loud 503, not [].
+  const notReady = await app.inject("/api/fits/trending");
+  assert.equal(notReady.statusCode, 503);
+  assert.equal(notReady.json().error, "fits_trending_not_ready");
+  assert.equal(notReady.headers["retry-after"], "60");
 
-  // A new qualifying fit (priced hull + module, recent losses) WITHOUT bumping the data
-  // version must NOT appear yet — the cached body is served until an ingest bumps the version.
+  storeWindows(db, "2026-12-03T12:40:00.000Z");
+  const allowKillmailQueries = forbidKillmailQueries(db);
+  const first = await app.inject("/api/fits/trending");
+  assert.equal(first.statusCode, 200);
+  const body = first.json() as TrendingResponse & { computed_at: string };
+  assert.equal(body.computed_at, "2026-12-03T12:40:00.000Z");
+  // Default min_losses 2 over all data: A (5 recent losses) and B (2 old ones).
+  assert.deepEqual(body.fits.map((fit) => [fit.rank, fit.fit_hash]), [[1, "A"], [2, "B"]]);
+
+  // New killmails change nothing until the refresh stores a new result.
+  allowKillmailQueries();
   db.prepare(
-    "INSERT INTO fits(fit_hash, ship_type_id, module_list_json, module_count, loss_count, first_seen, last_seen) VALUES ('C', 100, ?, 3, 5, ?, ?)"
+    "INSERT INTO fits(fit_hash, ship_type_id, module_list_json, module_count, loss_count, first_seen, last_seen) VALUES ('C', 100, ?, 3, 9, ?, ?)"
   ).run(JSON.stringify([{ type_id: 300, qty: 3 }]), RECENT, RECENT);
-  const km = db.prepare(
+  const insertKillmail = db.prepare(
     "INSERT INTO killmails(killmail_id, killmail_time, fit_hash, victim_character_id, solar_system_id, region_id, ingested_at) VALUES (?, ?, 'C', ?, 10, 100, ?)"
   );
-  for (let i = 0; i < 5; i++) km.run(2000 + i, RECENT, 50 + i, RECENT);
+  for (let i = 0; i < 9; i++) insertKillmail.run(2000 + i, RECENT, 50 + i, RECENT);
+  const allowAgain = forbidKillmailQueries(db);
+  assert.equal((await app.inject("/api/fits/trending")).body, first.body);
 
-  const staleBody = (await app.inject("/api/fits/trending")).body;
-  assert.equal(staleBody, firstBody, "served from cache until the data version rotates");
-
-  // Simulate an ingest (killmails/prices/contracts all bump this via runFetcher).
-  bumpSnapshotDataVersion(db);
-  const freshBody = (await app.inject("/api/fits/trending")).body;
-  assert.notEqual(freshBody, firstBody, "a data-version bump rebuilds the cached body");
+  allowAgain();
+  storeWindows(db, "2026-12-03T13:10:00.000Z");
+  forbidKillmailQueries(db);
+  const refreshed = (await app.inject("/api/fits/trending")).json() as TrendingResponse & { computed_at: string };
+  assert.equal(refreshed.computed_at, "2026-12-03T13:10:00.000Z");
+  assert.deepEqual(refreshed.fits.map((fit) => fit.fit_hash), ["C", "A", "B"]);
 
   await app.close();
   db.close();
 });
 
+test("fits/trending accepts only the stored windows and answers anything else with a 400 listing them", async () => {
+  const db = seed();
+  storeWindows(db, "2026-12-03T12:40:00.000Z");
+  const app = Fastify();
+  await registerFitRoutes(app, db);
+
+  // 99999999 days used to reach new Date(...).toISOString() and answer 500; 0 and -1 meant "all".
+  for (const window of ["0", "-1", "2", "90", "99999999", "1e3", "7.5", "abc", "all7", "%00"]) {
+    const response = await app.inject(`/api/fits/trending?window=${window}`);
+    assert.equal(response.statusCode, 400, `window=${window}`);
+    assert.deepEqual(response.json(), {
+      error: "invalid_window",
+      message: "window must be one of 1, 3, 7, 14, 30, all, or omitted for all retained killmails",
+      allowed: ["1", "3", "7", "14", "30", "all"]
+    });
+  }
+  for (const query of ["", "?window=", "?window=all", ...trendingWindowKeys.map((key) => `?window=${key}`)]) {
+    assert.equal((await app.inject(`/api/fits/trending${query}`)).statusCode, 200, query);
+  }
+  assert.equal((await app.inject("/api/fits/trending?window=all")).body, (await app.inject("/api/fits/trending")).body);
+
+  // Anything that is not a whole number is refused, and the message says what happens to one.
+  for (const [parameter, value, error] of [
+    ["limit", "abc", "invalid_limit"],
+    ["limit", "1e3", "invalid_limit"],
+    ["limit", "1.5", "invalid_limit"],
+    ["min_losses", "2x", "invalid_min_losses"],
+    ["min_losses", "0x10", "invalid_min_losses"]
+  ] as const) {
+    const response = await app.inject(`/api/fits/trending?${parameter}=${value}`);
+    assert.equal(response.statusCode, 400, `${parameter}=${value}`);
+    assert.equal(response.json().error, error);
+    assert.match(response.json().message, new RegExp(`^${parameter} must be a whole number; values outside 1 to [\\d]+ are clamped$`));
+  }
+  // Whole numbers out of range, however long, are clamped: limit to 1..200, min_losses to 1..100,000.
+  for (const query of ["limit=99999999999&min_losses=-5", "limit=99999999999999999999&min_losses=-99999999999999999999", "limit=%2B500&min_losses=0"]) {
+    const response = await app.inject(`/api/fits/trending?${query}`);
+    assert.equal(response.statusCode, 200, query);
+    assert.deepEqual((response.json() as TrendingResponse).fits.map((fit) => fit.fit_hash), ["A", "B"], query);
+  }
+  const one = await app.inject("/api/fits/trending?limit=-99999999999999999999&min_losses=99999999999999999999");
+  assert.equal(one.statusCode, 200);
+  assert.deepEqual((one.json() as TrendingResponse).fits, [], "min_losses clamped to 100,000 leaves no fit");
+
+  await app.close();
+  db.close();
+});
+
+test("fits/trending refuses a class filter instead of answering from the overall top 200", async () => {
+  const db = seed();
+  storeWindows(db, "2026-12-03T12:40:00.000Z");
+  const app = Fastify();
+  await registerFitRoutes(app, db);
+
+  for (const shipClass of ["Frigate", "Battleship", "%20Destroyer"]) {
+    const response = await app.inject(`/api/fits/trending?class=${shipClass}`);
+    assert.equal(response.statusCode, 400, shipClass);
+    assert.equal(response.json().error, "unsupported_class");
+    assert.match(response.json().message, /filter on group_name in the response instead/);
+  }
+  // An empty class is no filter, as an empty window is "all".
+  assert.equal((await app.inject("/api/fits/trending?class=")).body, (await app.inject("/api/fits/trending")).body);
+
+  await app.close();
+  db.close();
+});
+
+test("narrowing a stored window gives what computing it with the request's parameters gives", () => {
+  const db = seed();
+  storeWindows(db, "2026-12-03T12:40:00.000Z");
+  const stored = JSON.parse(readTrendingWindow(db, "all")!.body) as TrendingResponse;
+  for (const [limit, minLosses] of [
+    [60, 2],
+    [1, 1],
+    [60, 3],
+    [60, 1],
+    [200, 1]
+  ] as const) {
+    assert.deepEqual(
+      narrowTrending(stored, { window: "all", limit, minLosses }),
+      computeTrending(db, { windowDays: null, limit, minLosses, shipClass: null }),
+      `limit ${limit}, min_losses ${minLosses}`
+    );
+  }
+  const day = JSON.parse(readTrendingWindow(db, "1")!.body) as TrendingResponse;
+  assert.deepEqual(
+    narrowTrending(day, { window: "1", limit: 60, minLosses: 1 }),
+    computeTrending(db, { windowDays: 1, limit: 60, minLosses: 1, shipClass: null })
+  );
+  db.close();
+});
+
+test("computeTrending refuses a window no date can represent instead of throwing a RangeError from Date", () => {
+  const db = seed();
+  assert.throws(() => computeTrending(db, { windowDays: 99_999_999, limit: 60, minLosses: 1, shipClass: null }), /1 to 36500/);
+  assert.throws(() => computeTrending(db, { windowDays: 0, limit: 60, minLosses: 1, shipClass: null }), /1 to 36500/);
+  db.close();
+});
+
 test("fits/trending supports ETag 304 revalidation and brotli negotiation", async () => {
   const db = seed();
+  storeWindows(db, "2026-12-03T12:40:00.000Z");
   const app = Fastify();
   await registerFitRoutes(app, db);
 
@@ -302,6 +437,12 @@ test("fits/trending supports ETag 304 revalidation and brotli negotiation", asyn
   const brotli = await app.inject({ url: "/api/fits/trending", headers: { "accept-encoding": "br" } });
   assert.equal(brotli.headers["content-encoding"], "br");
   assert.equal(brotli.headers.etag, etag, "same body → same etag across encodings");
+
+  // A new stored result is a new body: the old ETag no longer matches.
+  storeWindows(db, "2026-12-03T13:10:00.000Z");
+  const afterRefresh = await app.inject({ url: "/api/fits/trending", headers: { "if-none-match": etag } });
+  assert.equal(afterRefresh.statusCode, 200);
+  assert.notEqual(afterRefresh.headers.etag, etag);
 
   await app.close();
   db.close();

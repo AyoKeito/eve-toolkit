@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseOfferQuery } from "../src/api/query.js";
+import { canonicalOfferDetailQuery, canonicalOfferQuery, canonicalSearch, offerQueryFromRequest, parseOfferQuery } from "../src/api/query.js";
+import { canonicalSortBy, defaultSortByForBasis } from "../src/calc/offer-sort.js";
+import { responseCacheKey } from "../src/lib/response-materialize.js";
 
 test("parseOfferQuery accepts separate ISK/LP sort key", () => {
   const parsed = parseOfferQuery({ query: { sortBy: "iskPerLp", sortDir: "desc" } } as never);
@@ -223,4 +225,144 @@ test("bool returns undefined for unrecognized values so ?? defaults apply", () =
   // ?? true kicks in for undefined → hideVanity should be true
   assert.equal((unrecognized as { hideVanity?: boolean }).hideVanity, true);
   assert.equal((unrecognized2 as { hideVanity?: boolean }).hideVanity, true);
+});
+
+/** The response cache key a query string gets on /api/offers/top. */
+function listKey(query: Record<string, string | string[]>): string {
+  return responseCacheKey("/api/offers/top", offerQueryFromRequest({ query } as never));
+}
+
+test("query-string spellings of one list share a cache key: numeric forms, order, repeats, unknown names", () => {
+  const key = listKey({ n: "200", acc: "4", maxRiskTier: "LOWSEC" });
+  const spellings: Array<Record<string, string | string[]>> = [
+    { maxRiskTier: "LOWSEC", acc: "4", n: "200" },
+    { n: "200.0", acc: "4.9", maxRiskTier: "LOWSEC" },
+    { n: "2e2", acc: "4", maxRiskTier: "LOWSEC", utm_source: "reddit", fbclid: "IwAR3x" },
+    { n: ["200", "1000"], acc: ["4", "0"], maxRiskTier: ["LOWSEC", "HIGHSEC"] },
+    { n: "200", acc: "4", maxRiskTier: "LOWSEC", sortBy: "iskPerLp", basis: "best", hideSuspicious: "true", minVolume: "0" }
+  ];
+  for (const query of spellings) {
+    assert.equal(listKey(query), key, JSON.stringify(query));
+  }
+  assert.equal(key, "/api/offers/top acc=4&maxRiskTier=LOWSEC&n=200");
+});
+
+test("canonicalOfferQuery clamps each value to the range the calc reads", () => {
+  assert.deepEqual(
+    [99_999, 1000, 0, -3].map((n) => canonicalOfferQuery({ n }).n),
+    [1000, 1000, 1, 1]
+  );
+  const fees = canonicalOfferQuery({ acc: 9, bro: -1, factionStand: 12.5, corpStand: -11 });
+  assert.deepEqual([fees.acc, fees.bro, fees.factionStand, fees.corpStand], [5, 0, 10, -10]);
+  assert.equal(canonicalOfferQuery({ maxStanding: 10 }).maxStanding, undefined);
+  assert.equal(canonicalOfferQuery({ maxStanding: 7.5 }).maxStanding, 7.5);
+  assert.equal(canonicalOfferQuery({ lpBudget: 125_000.8 }).lpBudget, 125_000);
+  assert.equal(canonicalOfferQuery({ lpBudget: -1 }).lpBudget, 0);
+  assert.equal(canonicalOfferQuery({ iskBudget: -5e9 }).iskBudget, 0);
+  assert.equal(canonicalOfferQuery({ minVolume: -2 }).minVolume, 0);
+  assert.equal(canonicalOfferQuery({ minLp: 0 }).minLp, undefined);
+  assert.equal(canonicalOfferQuery({ minLp: 5000 }).minLp, 5000);
+  assert.equal(canonicalOfferQuery({ runs: 1 }).runs, undefined);
+  assert.equal(canonicalOfferQuery({ runs: 10 }).runs, 10);
+});
+
+test("canonicalOfferQuery keeps facility values only where a manufacture row can read them", () => {
+  for (const bpc of [undefined, "none", "sell"] as const) {
+    const query = canonicalOfferQuery({ bpc, facility: "null-t2", costIndex: 8.4 });
+    assert.deepEqual([query.facility, query.costIndex], [undefined, undefined], String(bpc));
+  }
+  for (const bpc of ["manufacture", "all"] as const) {
+    assert.deepEqual(
+      [canonicalOfferQuery({ bpc, facility: "null-t2", costIndex: 8.4 }).facility, canonicalOfferQuery({ bpc, costIndex: 8.4 }).costIndex],
+      ["null-t2", 8.4]
+    );
+    assert.equal(canonicalOfferQuery({ bpc, facility: "npc" }).facility, undefined);
+    assert.equal(canonicalOfferQuery({ bpc, costIndex: 2.5 }).costIndex, undefined);
+    assert.equal(canonicalOfferQuery({ bpc, costIndex: 250 }).costIndex, 100);
+  }
+  assert.equal(canonicalOfferQuery({ advBro: 4 }).advBro, undefined);
+  assert.equal(canonicalOfferQuery({ advBro: 4, realisticPatient: true }).advBro, 4);
+});
+
+test("canonicalSortBy names each distinct order once", () => {
+  assert.deepEqual(
+    (["best", "instantSell", "patientSell"] as const).map((basis) => [canonicalSortBy(undefined, basis), canonicalSortBy("iskPerLp", basis)]),
+    [
+      ["iskPerLp", "iskPerLp"],
+      ["instant", "instant"],
+      ["patient", "patient"]
+    ]
+  );
+  assert.equal(canonicalSortBy("rank", "best"), "instant");
+  assert.equal(canonicalSortBy("lp", "instantSell"), "lp");
+  assert.equal(defaultSortByForBasis("patientSell"), "patient");
+});
+
+test("canonicalSearch keeps the words a search matches on, once, in one order", () => {
+  assert.equal(canonicalSearch("  Mid-Grade CRYSTAL crys mid "), "crystal grade mid");
+  assert.equal(canonicalSearch("crystal mid-grade"), "crystal grade mid");
+  assert.equal(canonicalSearch("Ëxpedition"), "expedition");
+  assert.equal(canonicalSearch(" -- "), undefined);
+  assert.equal(canonicalSearch(undefined), undefined);
+  // Prefix chains and prefixes that are not neighbours in the input.
+  assert.equal(canonicalSearch("a ab abc"), "abc");
+  assert.equal(canonicalSearch("b abd ab abc a"), "abc abd b");
+  assert.equal(canonicalSearch("navy nav na navyx"), "navyx");
+});
+
+test("canonicalSearch drops exactly the tokens that prefix another token", () => {
+  // The pairwise definition, against random token sets over a 3-letter alphabet (many prefixes).
+  const pairwise = (search: string): string | undefined => {
+    const tokens = [...new Set(search.split(" ").filter(Boolean))];
+    const kept = tokens.filter((token) => !tokens.some((other) => other !== token && other.startsWith(token)));
+    return kept.length === 0 ? undefined : kept.sort().join(" ");
+  };
+  let seed = 7;
+  const random = (below: number): number => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed % below;
+  };
+  for (let round = 0; round < 500; round += 1) {
+    const words = Array.from({ length: 1 + random(12) }, () => Array.from({ length: 1 + random(4) }, () => "abc"[random(3)]).join(""));
+    const search = words.join(" ");
+    assert.equal(canonicalSearch(search), pairwise(search), search);
+  }
+});
+
+test("canonicalSearch stays fast on a search of 20,000 distinct words", () => {
+  // It runs on every list request, cache hits included, before any budget. Comparing every pair
+  // of tokens took 49 ms at 2,000 tokens and grows with the square (about 5 s here).
+  const search = Array.from({ length: 20_000 }, (_, index) => index.toString(36).padStart(4, "0")).join(" ");
+  const started = performance.now();
+  const canonical = canonicalSearch(search);
+  const elapsedMs = performance.now() - started;
+  assert.equal(canonical?.split(" ").length, 20_000);
+  assert.ok(elapsedMs < 1_000, `canonicalSearch took ${elapsedMs.toFixed(0)} ms`);
+});
+
+test("canonicalOfferQuery folds the owner scope: corp wins over a name search, and scoped lists ignore discovery toggles", () => {
+  assert.equal(canonicalOfferQuery({ corpSearch: "  FEDERATION Navy " }).corpSearch, "federation navy");
+  assert.equal(canonicalOfferQuery({ corpSearch: "   " }).corpSearch, undefined);
+  // SQL LIKE folds ASCII case only, so a non-ASCII letter keeps its case.
+  assert.equal(canonicalOfferQuery({ corpSearch: "ÄKTA" }).corpSearch, "Äkta");
+  const corp = canonicalOfferQuery({ corp: 1000035, corpSearch: "Federation", showDuplicateStores: true, includeFW: true, hideNoSecurity: false });
+  assert.deepEqual(
+    [corp.corpSearch, corp.showDuplicateStores, corp.includeFW, corp.includeSpecial, corp.hideNoSecurity],
+    [undefined, undefined, undefined, undefined, true]
+  );
+  // Unscoped, the toggles are kept.
+  const open = canonicalOfferQuery({ includeFW: true, hideNoSecurity: false, showDuplicateStores: true });
+  assert.deepEqual([open.includeFW, open.hideNoSecurity, open.showDuplicateStores], [true, false, true]);
+});
+
+test("canonicalOfferDetailQuery keeps only the values an offer's numbers depend on", () => {
+  const detail = canonicalOfferDetailQuery(
+    parseOfferQuery({
+      query: { n: "50", sortBy: "lp", search: "web", bpc: "none", facility: "null-t2", acc: "8", basis: "sell", lpPerHour: "45000" }
+    } as never)
+  );
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(detail).filter(([, value]) => value !== undefined)),
+    { basis: "patientSell", acc: 5, noMarketFees: false, realisticPatient: false, facility: "null-t2", lpPerHour: 45000 }
+  );
 });

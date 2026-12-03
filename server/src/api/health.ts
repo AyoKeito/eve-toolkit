@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { FastifyInstance } from "fastify";
-import { countRows, type Db } from "../db.js";
+import { tableHasRows, type Db } from "../db.js";
 import { loadConfig } from "../config.js";
-import { apiReadRateLimit } from "../lib/cors.js";
 import { setHealthCacheHeaders } from "../lib/api-cache-headers.js";
 import { readLastCloudflarePurge } from "../lib/cloudflare-purge.js";
 import { readBackupStatus } from "../jobs/snapshot.js";
+import { readFitsTrendingStatus, readTrendingStamps } from "../jobs/fits-trending.js";
+import { trendingWindowKeys } from "../calc/trending-fits.js";
+import { responseCacheStats } from "../lib/response-cache.js";
 
 /**
  * The daily backup runs at 11:51 UTC and the hourly catch-up reruns a missed or failed one, so
@@ -27,6 +29,18 @@ const requiredFetchers = [
 ];
 const requiredTables = ["corporations", "offers", "prices", "prices_book", "history", "calc"] as const;
 
+/**
+ * Seconds after startup before a missing trending fits window is reported (fits_trending_missing).
+ * The startup refresh computes every window in 2.3-4.2 s on a production copy (docs/PORTAINER.md),
+ * so a window still missing 10 minutes after startup means the refresh never stored a result.
+ */
+export const fitsTrendingMissingGraceS = 10 * 60;
+
+export interface HealthRouteOptions {
+  /** Seconds this process has run; tests pin it. Default process.uptime. */
+  uptimeS?: () => number;
+}
+
 type FetcherStatus = {
   name: string;
   last_success: string | null;
@@ -42,8 +56,25 @@ type SdeStatus = {
   imported_at: string;
 };
 
-export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promise<void> {
-  app.get("/api/health", apiReadRateLimit, async (_request, reply) => {
+function memoryCaches() {
+  const caches = responseCacheStats();
+  return {
+    entries: caches.reduce((sum, cache) => sum + cache.entries, 0),
+    bytes: caches.reduce((sum, cache) => sum + cache.bytes, 0),
+    max_bytes: caches.reduce((sum, cache) => sum + cache.max_bytes, 0),
+    caches
+  };
+}
+
+/**
+ * Every query here reads a handful of rows: no table is scanned per request (a probe of one row
+ * per required table, MAX(computed_at) through idx_calc_computed_at, the 6-row fits_trending
+ * stamps). 0.4 ms warm and 14 ms cold on a production copy (2026-12-03), against 66 ms warm and
+ * 86 ms cold when it counted every required table and scanned calc for MAX(computed_at).
+ */
+export async function registerHealthRoutes(app: FastifyInstance, db: Db, options: HealthRouteOptions = {}): Promise<void> {
+  const uptimeS = options.uptimeS ?? (() => process.uptime());
+  app.get("/api/health", async (_request, reply) => {
     setHealthCacheHeaders(reply);
     const config = loadConfig();
     const fetchers = db.prepare("SELECT * FROM fetcher_status ORDER BY name").all() as FetcherStatus[];
@@ -81,7 +112,7 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
     }
 
     for (const table of requiredTables) {
-      if (countRows(db, table) <= 0) issues.push(`empty_table:${table}`);
+      if (!tableHasRows(db, table)) issues.push(`empty_table:${table}`);
     }
 
     const cloudflarePurge = readLastCloudflarePurge(db);
@@ -98,6 +129,16 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
       }
       // The backup was written, but old ones could not be deleted: backups/ grows until fixed.
       if (backup.rotation_error !== null) issues.push("backup_rotation_failed");
+    }
+
+    // null until the first refresh finishes. A failed refresh leaves the previous result served.
+    const fitsTrending = readFitsTrendingStatus(db);
+    if (fitsTrending?.last_error_at) issues.push("fits_trending_failed");
+    const fitsStamps = [...readTrendingStamps(db).values()].sort();
+    // A refresh that never finishes records no attempt, so fits_trending_failed stays off while
+    // /api/fits/trending answers 503 fits_trending_not_ready for every missing window.
+    if (fitsStamps.length < trendingWindowKeys.length && uptimeS() > fitsTrendingMissingGraceS) {
+      issues.push("fits_trending_missing");
     }
 
     return {
@@ -120,7 +161,23 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db): Promis
             rotation_error: withoutDirectories(backup.rotation_error)
           }
         : null,
-      sde: sde ?? null
+      sde: sde ?? null,
+      fits_trending: {
+        windows_stored: fitsStamps.length,
+        windows_expected: trendingWindowKeys.length,
+        // The stored result /api/fits/trending serves: its oldest window's computation time.
+        oldest_computed_at: fitsStamps[0] ?? null,
+        last_attempt_at: fitsTrending?.last_attempt_at ?? null,
+        last_trigger: fitsTrending?.last_trigger ?? null,
+        last_success_at: fitsTrending?.last_success_at ?? null,
+        last_error_at: fitsTrending?.last_error_at ?? null,
+        last_error: withoutDirectories(fitsTrending?.last_error ?? null),
+        compute_ms: fitsTrending?.compute_ms ?? null,
+        store_ms: fitsTrending?.store_ms ?? null
+      },
+      // In-process response caches of this runtime: entries held and their bytes (body plus
+      // brotli copy) against each cache's caps.
+      memory_caches: memoryCaches()
     };
   });
 }

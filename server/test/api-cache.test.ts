@@ -26,18 +26,37 @@ import {
   responseCacheKey
 } from "../src/lib/response-materialize.js";
 import type { OfferSummary } from "../src/calc/ratio.js";
-import { ResponseCache } from "../src/lib/response-cache.js";
+import { clearResponseCaches, ResponseCache } from "../src/lib/response-cache.js";
 import { listOfferCalcs, recomputeAndPersist } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
+import { ClientBudget, createLiveComputeBudget } from "../src/lib/client-budget.js";
+import { canonicalOfferDetailQuery, canonicalOfferQuery } from "../src/api/query.js";
 
-test("cacheable read endpoints advertise browser and CDN caching aligned to compute cadence", async () => {
+/**
+ * A live-compute budget of `maxMs` on a pinned timer that makes every computation take `stepMs`
+ * (spend reads the timer once before and once after the work), so a test counts computations.
+ */
+function steppedBudget(maxMs: number, stepMs: number): ClientBudget {
+  let timer = 0;
+  return new ClientBudget({
+    name: "test",
+    maxMs,
+    windowMs: 60_000,
+    timer: () => {
+      timer += stepMs;
+      return timer;
+    }
+  });
+}
+
+test("cacheable read endpoints make the browser revalidate and let the CDN hold the body", async () => {
   const db = new Database(":memory:");
   migrate(db);
   bumpComputeGeneration(db);
   const app = Fastify();
   await app.register(fastifyEtag);
-  await registerOfferRoutes(app, db);
-  await registerCorpRoutes(app, db);
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  await registerCorpRoutes(app, db, createLiveComputeBudget());
 
   const responses = await Promise.all([
     app.inject("/api/offers/top?n=1"),
@@ -49,7 +68,9 @@ test("cacheable read endpoints advertise browser and CDN caching aligned to comp
   db.close();
 
   for (const response of responses) {
-    assert.equal(response.headers["cache-control"], "public, max-age=60, stale-while-revalidate=1800");
+    // The browser revalidates every use (http-6): a reload never shows a body older than the
+    // edge copy, which each compute purges. Before: max-age=60, stale-while-revalidate=1800.
+    assert.equal(response.headers["cache-control"], "public, max-age=0, must-revalidate");
     assert.equal(response.headers["cdn-cache-control"], "public, s-maxage=900, stale-while-revalidate=1800");
     assert.equal(response.headers.vary, "Accept-Encoding");
     // Offers etags fingerprint the body (gen + query-shape hash); /api/corps stays
@@ -147,7 +168,7 @@ test("compute dirty marker increments and clears only unchanged sequences", () =
 });
 
 test("response cache stores compressed bytes and deduplicates concurrent fills", async () => {
-  const cache = new ResponseCache<string>({ maxEntries: 2, ttlMs: 1000 });
+  const cache = new ResponseCache<string>({ name: "test", maxEntries: 2, maxBytes: 1024, ttlMs: 1000 });
   let fills = 0;
   const first = cache.getOrCreate("same", async () => {
     fills += 1;
@@ -488,7 +509,7 @@ test("offers route serves pre-rendered response_cache blobs with generation 304 
   `).run("/api/offers/top ", generation, "application/json; charset=utf-8", body, Buffer.from("brotli-body"), etag);
 
   const app = Fastify();
-  await registerOfferRoutes(app, db);
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
 
   const hit = await app.inject("/api/offers/top?n=100&minVolume=0&hideVanity=true&lpPerHour=30000");
   const brotliHit = await app.inject({
@@ -524,7 +545,7 @@ test("ETag distinguishes lpPerHour variants so a replayed If-None-Match cannot 3
   `).run(generation, body, Buffer.from("br"), stored);
 
   const app = Fastify();
-  await registerOfferRoutes(app, db);
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
 
   const def = await app.inject("/api/offers/top?lpPerHour=30000");
   const doubled = await app.inject("/api/offers/top?lpPerHour=60000");
@@ -666,6 +687,32 @@ test("materialized response_cache ignores v7 blobs that price unsold inputs at 0
   assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
   assert.equal(readMaterializedResponse(db, "/api/offers/top sortBy=lp"), null);
   assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v7"`);
+
+  db.close();
+});
+
+test("materialized response_cache ignores v8 blobs and v8 ETags keyed by raw query values", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // v8 keyed every spelling of a query separately: n=1000 and n=99999 were two keys, two
+  // computations and two ETags for one body, and a browser holding the n=99999 ETag could never
+  // revalidate against the n=1000 one.
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES ('/api/offers/top ', ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(generation, Buffer.from(JSON.stringify({ rows: [{ offer_name: "Federation Navy Comet", isk_per_lp: 1290 }] })), `W/"gen-${generation}-v8"`);
+
+  assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
+  assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v8"`);
+  assert.match(computeGenerationEtag(generation), /-v9"$/);
+  // The canonical key is what changed: these were three keys in v8 and are one now.
+  const keys = new Set(
+    [{ n: 1000 }, { n: 99_999 }, { n: 1000, sortBy: "iskPerLp" as const, acc: 0 }].map((query) =>
+      responseCacheKey("/api/offers/top", canonicalOfferQuery(query))
+    )
+  );
+  assert.deepEqual([...keys], ["/api/offers/top n=1000"]);
 
   db.close();
 });
@@ -846,7 +893,7 @@ test("offer detail cache key includes lpPerHour so different rates get distinct 
   migrate(db);
   bumpComputeGeneration(db);
   const app = Fastify();
-  await registerOfferRoutes(app, db);
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
 
   db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier) VALUES (1, 'Detail Corp', 'HIGHSEC', 'STANDARD')").run();
   db.prepare("INSERT INTO types(type_id, name) VALUES (10, 'Detail Module')").run();
@@ -941,7 +988,7 @@ test("CSV export prefixes spreadsheet formula cells", async () => {
   const db = new Database(":memory:");
   migrate(db);
   const app = Fastify();
-  await registerOfferRoutes(app, db);
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
 
   db.prepare("INSERT INTO corporations(corp_id, name, risk_tier) VALUES (?, ?, ?)").run(1, "=Formula Corp", "HIGHSEC");
   db.prepare("INSERT INTO types(type_id, name) VALUES (?, ?)").run(100, "+Formula Module");
@@ -967,6 +1014,183 @@ test("CSV export prefixes spreadsheet formula cells", async () => {
   assert.equal(response.statusCode, 200);
   assert.match(response.body, /,"'=Formula Corp",/);
   assert.match(response.body, /,"'\+Formula Module",/);
+
+  await app.close();
+  db.close();
+});
+
+/** The offer detail fixture: one Federation Navy module with Jita depth on both sides. */
+function seedDetailOffer(db: Database.Database): void {
+  db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier) VALUES (1000120, 'Federation Navy', 'HIGHSEC', 'STANDARD')").run();
+  db.prepare("INSERT INTO types(type_id, name) VALUES (15681, 'Federation Navy Stasis Webifier')").run();
+  db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1000120003046, 1000120, 1000, 1000000, 'now', '{}')").run();
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1000120003046, 15681, 1)").run();
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
+    VALUES (15681, 3000000, 2500000, 30, 30, 1)
+  `).run();
+  const book = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (15681, ?, 0, ?, ?, 40, 60003760, 30000142, 1)
+  `);
+  book.run("sell", 6912345678, 3_000_000);
+  book.run("buy", 6912345679, 2_500_000);
+}
+
+test("equivalent offer list queries share one cache key, one ETag and one computation", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  bumpComputeGeneration(db);
+  const app = Fastify();
+  await app.register(fastifyEtag);
+  // 150 ms of live computation a minute for this client, shared by both list routes; every
+  // computation takes 50 ms on the pinned timer, so three spend it.
+  const budget = steppedBudget(150, 50);
+  await registerOfferRoutes(app, db, budget);
+
+  const groups = [
+    [
+      "/api/offers/top?n=1000&acc=5",
+      "/api/offers/top?acc=7&n=99999",
+      "/api/offers/top?n=1e3&acc=5.0&utm_source=forum",
+      "/api/offers/top?acc=5&n=1000&acc=0&n=5",
+      "/api/offers/top?bro=-1&n=1000&acc=5&sortBy=iskPerLp&sortBy=lp&facility=null-t2&costIndex=12&advBro=5"
+    ],
+    [
+      "/api/offers/top?search=Mid-Grade%20Crystal",
+      "/api/offers/top?search=crystal%20mid%20grade%20CRYS",
+      "/api/offers/top?sortBy=iskPerLp&search=crystal+mid-grade&basis=best"
+    ],
+    ["/api/offers/top?sortBy=rank&basis=instantSell", "/api/offers/top?basis=buy&sortBy=iskPerLp", "/api/offers/top?basis=instant"]
+  ];
+  const etags: string[] = [];
+  for (const group of groups) {
+    const responses = [];
+    for (const url of group) responses.push(await app.inject(url));
+    for (const [index, response] of responses.entries()) assert.equal(response.statusCode, 200, group[index]);
+    assert.equal(new Set(responses.map((response) => response.headers.etag)).size, 1, `one ETag for ${group.join(" | ")}`);
+    etags.push(responses[0]!.headers.etag as string);
+  }
+  assert.equal(new Set(etags).size, 3);
+
+  // Three computations of 50 ms spent the 150 ms; every request above after the first of its
+  // group was a cache hit and was charged nothing.
+  assert.equal(budget.usedMs("127.0.0.1"), 150);
+  const limited = await app.inject("/api/offers/top?n=999");
+  assert.equal(limited.statusCode, 429);
+  assert.equal(limited.json().error, "live_compute_rate_limited");
+  assert.equal(limited.json().budget_ms_per_minute, 150);
+  assert.ok(Number(limited.headers["retry-after"]) >= 1);
+  assert.equal(limited.headers["cache-control"], "no-store");
+  // Cached queries, and a revalidation of any body, still answer without computing.
+  assert.equal((await app.inject("/api/offers/top?n=99999&acc=6")).statusCode, 200);
+  const revalidated = await app.inject({ url: "/api/offers/top?n=1000&acc=5&unknown=x", headers: { "if-none-match": etags[0]! } });
+  assert.equal(revalidated.statusCode, 304);
+  assert.equal(budget.usedMs("127.0.0.1"), 150);
+  // Another client has its own budget.
+  assert.equal((await app.inject({ url: "/api/offers/top?n=999", remoteAddress: "198.51.100.7" })).statusCode, 200);
+  // An IPv6 client is one client per /64: another address in the same /64 finds the budget spent.
+  for (const n of [901, 902, 903]) {
+    assert.equal((await app.inject({ url: `/api/offers/top?n=${n}`, remoteAddress: "2001:db8:1:2::a" })).statusCode, 200);
+  }
+  assert.equal(budget.usedMs("2001:db8:1:2::/64"), 150);
+  assert.equal((await app.inject({ url: "/api/offers/top?n=904", remoteAddress: "2001:db8:1:2:ffff::b" })).statusCode, 429);
+  assert.equal((await app.inject({ url: "/api/offers/top?n=904", remoteAddress: "2001:db8:1:3::a" })).statusCode, 200, "the next /64");
+
+  await app.close();
+  db.close();
+});
+
+test("the landing views and their equivalent spellings are served from response_cache without a live computation", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  materializeCanonicalResponses(db, generation);
+  // The client's budget is already spent: any request that computes gets a 429.
+  const budget = steppedBudget(1, 1);
+  budget.spend("127.0.0.1", () => undefined);
+  assert.equal(budget.admit("127.0.0.1").allowed, false);
+  const app = Fastify();
+  await registerOfferRoutes(app, db, budget);
+  await registerCorpRoutes(app, db, budget);
+
+  // What web/lp sends (buildParams: n=100 plus every non-default control), and older spellings.
+  for (const url of [
+    "/api/offers/top?n=100",
+    "/api/offers/top?n=100&sortBy=iskPerLp&basis=best&hideSuspicious=true&minVolume=0",
+    "/api/offers/top?n=100&sortBy=rank",
+    "/api/offers/top?n=100&sortBy=instant&acc=0&runs=1",
+    "/api/offers/top?n=200&sortBy=patient&facility=null-t2",
+    "/api/offers/top?noMarketFees=true&bpc=manufacture&facility=null-t2&mode=manufacturer&n=100",
+    "/api/offers/top?noMarketFees=true&bpc=manufacture&facility=null&costIndex=2.5&n=100",
+    "/api/offers/top.csv?n=100&sortBy=iskPerLp"
+  ]) {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200, `${url} must not need a live computation`);
+  }
+  assert.equal((await app.inject("/api/offers/top?n=100&sortBy=lp&acc=3")).statusCode, 429, "a custom view does compute");
+
+  // /api/corp/:id computes on every request and spends the same budget.
+  db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_lp_store) VALUES (1000035, 'Caldari Navy', 'HIGHSEC', 'STANDARD', 1)").run();
+  assert.equal((await app.inject("/api/corp/1000035")).statusCode, 429);
+
+  await app.close();
+  db.close();
+});
+
+test("/api/corp/:id charges each computation to the client's budget, and a 304 charges nothing", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  bumpComputeGeneration(db);
+  db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_lp_store) VALUES (1000035, 'Caldari Navy', 'HIGHSEC', 'STANDARD', 1)").run();
+  const budget = steppedBudget(100, 40);
+  const app = Fastify();
+  await registerCorpRoutes(app, db, budget);
+
+  const first = await app.inject("/api/corp/1000035");
+  assert.equal(first.statusCode, 200);
+  assert.equal(budget.usedMs("127.0.0.1"), 40);
+  const revalidated = await app.inject({ url: "/api/corp/1000035", headers: { "if-none-match": first.headers.etag as string } });
+  assert.equal(revalidated.statusCode, 304);
+  assert.equal(budget.usedMs("127.0.0.1"), 40);
+  assert.equal((await app.inject("/api/corp/1000035?acc=1")).statusCode, 200);
+  assert.equal((await app.inject("/api/corp/1000035?acc=2")).statusCode, 200);
+  assert.equal(budget.usedMs("127.0.0.1"), 120);
+  assert.equal((await app.inject("/api/corp/1000035?acc=3")).statusCode, 429);
+
+  await app.close();
+  db.close();
+});
+
+test("an offer detail is keyed on the values that change its numbers, facility included", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  bumpComputeGeneration(db);
+  seedDetailOffer(db);
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const etag = async (url: string) => {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200, url);
+    return response.headers.etag as string;
+  };
+
+  const base = await etag("/api/offers/1000120003046?acc=5");
+  // List-only values (filters, sort, size, search) never change one offer's numbers.
+  assert.equal(await etag("/api/offers/1000120003046?acc=9&n=5&sortBy=lp&search=webifier&bpc=sell&maxRiskTier=HIGHSEC"), base);
+  assert.notEqual(await etag("/api/offers/1000120003046?acc=4"), base);
+  // A manufacture row reads the facility whatever the list's bpc mode: kept for a detail.
+  const facility = await etag("/api/offers/1000120003046?acc=5&facility=null-t2&bpc=none");
+  assert.notEqual(facility, base);
+  assert.equal(canonicalOfferDetailQuery({ facility: "null-t2", bpc: "none" }).facility, "null-t2");
+  assert.equal(canonicalOfferQuery({ facility: "null-t2", bpc: "none" }).facility, undefined);
+
+  const notModified = await app.inject({ url: "/api/offers/1000120003046?acc=5&n=7", headers: { "if-none-match": base } });
+  assert.equal(notModified.statusCode, 304);
 
   await app.close();
   db.close();

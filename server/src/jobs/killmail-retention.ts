@@ -1,6 +1,5 @@
 import type { Db } from "../db.js";
 import { killmailRetentionDays, oldestRetainedKillmailDay } from "../fetchers/killmails.js";
-import { bumpSnapshotDataVersion } from "../lib/compute-generation.js";
 import { sleep } from "../lib/timers.js";
 
 /**
@@ -18,6 +17,11 @@ import { sleep } from "../lib/timers.js";
  * deleted 321,406 killmails, 2.17 million item rows and 99,512 fits in 322 batches of 1,000, in
  * about 15 s; the largest batch took about 50 ms. After that a run deletes about one day of kills
  * (about 3,100).
+ *
+ * A run that deleted killmails changes the trending fits; the scheduler then refreshes their
+ * stored result (startScheduler fitsTrendingInputsChanged). It no longer bumps
+ * snapshot_data_version: killmails are not part of the market snapshot, and the bump made the
+ * next request rebuild that snapshot (2.5 s) for nothing.
  */
 
 export const killmailRetentionBatchSize = 1000;
@@ -104,8 +108,6 @@ export async function pruneOldKillmails(db: Db, options: KillmailRetentionOption
     await sleep(pauseMs);
   }
 
-  // The fits API caches its responses per snapshot_data_version; a deletion changes them.
-  if (result.killmails_deleted > 0) bumpSnapshotDataVersion(db);
   result.busy_ms = Math.round(result.busy_ms);
   result.max_batch_ms = Math.round(result.max_batch_ms);
   result.duration_ms = Date.now() - started;

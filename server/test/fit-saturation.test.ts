@@ -5,7 +5,7 @@ import { migrate, type Db } from "../src/db.js";
 import { computeContractFit } from "../src/fetchers/esi-contracts.js";
 import { hashFit, computeFitHash } from "../src/fetchers/killmails.js";
 import { rebuildContractPrices } from "../src/calc/contract-prices.js";
-import { computeTrending } from "../src/api/fits.js";
+import { computeTrending } from "../src/calc/trending-fits.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 // EVE inventory category ids used by the fit fingerprint: ship=6, module/rig=7, charge=8,

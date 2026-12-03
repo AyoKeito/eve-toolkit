@@ -75,14 +75,15 @@ test("pruneOldKillmails deletes killmails before the window with their items and
   assert.deepEqual(db.prepare("SELECT fit_hash FROM fits ORDER BY fit_hash").pluck().all(), [fitNewOnly, fitShared].sort());
   // A fit still seen inside the window keeps its lifetime tally.
   assert.equal(db.prepare("SELECT loss_count FROM fits WHERE fit_hash = ?").pluck().get(fitShared), 2);
-  assert.equal(snapshotDataVersion(db), versionBefore + 1, "the fits API cache is invalidated");
+  // Killmails are not in the market snapshot: deleting them must not force its 2.5 s rebuild.
+  assert.equal(snapshotDataVersion(db), versionBefore, "the market snapshot stays valid");
 
-  // A second run finds nothing and leaves the cache alone.
+  // A second run finds nothing.
   const again = await pruneOldKillmails(db, { nowMs, pauseMs: 0 });
   assert.equal(again.killmails_deleted, 0);
   assert.equal(again.batches, 0);
   assert.equal(again.complete, true);
-  assert.equal(snapshotDataVersion(db), versionBefore + 1);
+  assert.equal(snapshotDataVersion(db), versionBefore);
   db.close();
 });
 
