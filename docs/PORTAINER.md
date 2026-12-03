@@ -80,6 +80,8 @@ On startup, the container launches a non-blocking `startup-warmup` scheduler job
 - An archive whose build is lower than the recorded one, or that has no build number, is refused before anything is written.
 - If the re-import fails, the container logs the error and exits rather than serve a leaderboard without its manufacture rows. The import checks every `blueprints.jsonl` row before it deletes anything (see "Data Pipeline" in `README.md`), so a failure leaves the database as it was.
 
+Importer version 3 adds the faction names from `factions.jsonl` (table `factions`) that the LP page's Corporation / Faction box offers, so the first start of that version runs this re-import. On a production copy (SDE build 3772124, 2026-12-03) it took 2.2 s, inside the healthcheck's 30 s start period, and wrote 27 factions. The app log shows `re-imported cached SDE after importer change` with the counts, and the leaderboard recompute it schedules (`sde-importer-upgrade`) follows in the warmup job. A `corporations_without_faction_name` warning in that log names listed corporations whose faction has no name; they stay listed, and only their faction is missing from the box.
+
 Until a re-import has succeeded, `npm run compute` from the console refuses to run against the older import. Use these one-off commands only when you want to bootstrap or repair data explicitly from a container console:
 
 ```bash

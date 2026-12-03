@@ -46,6 +46,7 @@ interface SdeImportSummary {
   systems: number;
   stations: number;
   corporations: number;
+  factions: number;
   blueprints: number;
   regions: number;
   constellations: number;
@@ -192,6 +193,44 @@ function parseBlueprintRecipes(blueprintRows: Array<Record<string, unknown>>): B
   return recipes;
 }
 
+// -- Faction names --
+//
+// A real factions.jsonl row (build 3772124), cut to four of its keys and the English name:
+// {"_key": 500001, "corporationID": 1000035, "name": {"en": "Caldari State"},
+// "solarSystemID": 30000145}. The build has 27 rows, every one with an
+// English name. The LP page offers a faction under this name, so parsing is strict: a row the
+// importer cannot name throws instead of importing a placeholder name, and so does an empty
+// file. Like blueprints.jsonl, the file is parsed before anything is written.
+
+interface FactionNameRow {
+  factionId: number;
+  name: string;
+}
+
+function factionRowError(row: Record<string, unknown>, problem: string): Error {
+  return new Error(`factions.jsonl: ${problem} in row ${JSON.stringify(row).slice(0, 300)}`);
+}
+
+function parseFactionNames(factionRows: Array<Record<string, unknown>>): FactionNameRow[] {
+  if (factionRows.length === 0) {
+    throw new Error("factions.jsonl has no rows; refusing to import an SDE without faction names");
+  }
+  const seenFactionIds = new Set<number>();
+  return factionRows.map((row) => {
+    const factionId = row._key;
+    if (!isPositiveInteger(factionId)) throw factionRowError(row, "no positive integer _key");
+    if (seenFactionIds.has(factionId)) {
+      throw factionRowError(row, `faction ${factionId} appears more than once (duplicate _key)`);
+    }
+    seenFactionIds.add(factionId);
+    const name = isPlainObject(row.name) ? row.name.en : undefined;
+    if (typeof name !== "string" || !name.trim()) {
+      throw factionRowError(row, `faction ${factionId} has no English name (name.en)`);
+    }
+    return { factionId, name: name.trim() };
+  });
+}
+
 // -- Buffered row sets read before any DB writes --
 
 interface SdeRowSets {
@@ -201,6 +240,7 @@ interface SdeRowSets {
   systemRows: Array<Record<string, unknown>>;
   stationRows: Array<Record<string, unknown>>;
   corporationRows: Array<Record<string, unknown>>;
+  factionRows: Array<Record<string, unknown>>;
   blueprintRows: Array<Record<string, unknown>>;
   regionRows: Array<Record<string, unknown>>;
   constellationRows: Array<Record<string, unknown>>;
@@ -220,6 +260,8 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
   const systemRows = await readRows(reader, "mapSolarSystems.jsonl");
   const stationRows = await readRows(reader, "npcStations.jsonl");
   const corporationRows = await readRows(reader, "npcCorporations.jsonl");
+  // Required like every member here: a missing file throws "SDE archive member not found".
+  const factionRows = await readRows(reader, "factions.jsonl");
   const blueprintRows = await readRows(reader, "blueprints.jsonl");
   const regionRows = await readRows(reader, "mapRegions.jsonl");
   const constellationRows = await readRows(reader, "mapConstellations.jsonl");
@@ -235,6 +277,7 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
     systemRows,
     stationRows,
     corporationRows,
+    factionRows,
     blueprintRows,
     regionRows,
     constellationRows,
@@ -632,6 +675,41 @@ function writeCorporations(
   return count;
 }
 
+function writeFactionNames(appDb: Db, factions: FactionNameRow[]): number {
+  // Upsert, like the other id-name tables: a faction CCP drops keeps its last name, and no
+  // listed corporation can point at it anyway (canonicalCorps lists factions through them).
+  const insert = appDb.prepare(`
+    INSERT INTO factions(faction_id, name)
+    VALUES (?, ?)
+    ON CONFLICT(faction_id) DO UPDATE SET name=excluded.name
+  `);
+  for (const faction of factions) insert.run(faction.factionId, faction.name);
+  return factions.length;
+}
+
+interface CorporationWithoutFactionName {
+  corp_id: number;
+  faction_id: number | null;
+}
+
+/**
+ * Listed corporations (the /api/corps rows: an LP store and an earnable LP source) whose
+ * faction_id has no factions row, or that have no faction_id. Such a corporation stays in the
+ * corporation list and its own filter works; it is only missing from every faction's list.
+ * Build 3772124 has none.
+ */
+function corporationsWithoutFactionName(appDb: Db): CorporationWithoutFactionName[] {
+  return appDb
+    .prepare(`
+      SELECT c.corp_id, c.faction_id
+      FROM corporations c
+      LEFT JOIN factions f ON f.faction_id=c.faction_id
+      WHERE c.has_lp_store=1 AND c.has_earnable_lp_source=1 AND f.faction_id IS NULL
+      ORDER BY c.corp_id
+    `)
+    .all() as CorporationWithoutFactionName[];
+}
+
 function writeBlueprints(appDb: Db, recipes: BlueprintRecipeRow[]): number {
   // Only an empty blueprints.jsonl gets here with no recipes (parseBlueprintRecipes throws
   // for a non-empty file that yields none): keep the existing tables instead of wiping them.
@@ -705,6 +783,7 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
   // Same for blueprint parsing: a blueprints.jsonl format change throws here, before the
   // transaction that deletes and rewrites the blueprint tables.
   const blueprintRecipes = parseBlueprintRecipes(rowSets.blueprintRows);
+  const factionNames = parseFactionNames(rowSets.factionRows);
 
   // All DB writes in one synchronous transaction — no partial SDE state possible.
   const tx = appDb.transaction(() => {
@@ -736,6 +815,7 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
     const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
     const stations = writeStations(appDb, rowSets.stationRows, systems, corpNames, operationNames);
     const corporations = writeCorporations(appDb, rowSets.corporationRows, systems, stations);
+    const factions = writeFactionNames(appDb, factionNames);
     const blueprints = writeBlueprints(appDb, blueprintRecipes);
     const agentTypes = writeIdNameRows(
       appDb,
@@ -758,6 +838,7 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
       systems: systems.size,
       stations: stations.size,
       corporations,
+      factions,
       blueprints,
       regions,
       constellations,
@@ -766,9 +847,25 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
       agents
     };
     recordSourceImport(appDb, reader, counts);
-    return counts;
+    return { counts, unnamed: corporationsWithoutFactionName(appDb) };
   });
-  const counts = tx() as Omit<SdeImportSummary, "source">;
+  const { counts, unnamed } = tx();
+
+  // Logged once per import, after the commit. Not a /api/health issue: the data is CCP's, the
+  // operator cannot fix it, and those corporations keep working (see corporationsWithoutFactionName).
+  if (unnamed.length > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "sde-import",
+        event: "corporations_without_faction_name",
+        count: unnamed.length,
+        corporations: unnamed,
+        message:
+          `${unnamed.length} listed ${unnamed.length === 1 ? "corporation has" : "corporations have"} no faction or a faction ` +
+          "missing from factions.jsonl; they stay in the corporation list but are in no faction's list"
+      })
+    );
+  }
 
   // SDE writes types/blueprints/corporations — all snapshot-mirrored. importSde does
   // not go through runFetcher, so invalidate the snapshot here for the CLI import-sde

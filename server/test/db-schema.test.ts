@@ -43,6 +43,7 @@ test("migration creates defuzz schema objects", () => {
     "npc_agent_types",
     "npc_corp_divisions",
     "npc_agents",
+    "factions",
     "contracts",
     "contract_items",
     "contract_prices",

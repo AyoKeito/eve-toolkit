@@ -27,7 +27,10 @@ const requiredFetchers = [
   { name: "esi-prices-cold", maxAgeMs: 2 * 60 * 60 * 1000 },
   { name: "esi-history", maxAgeMs: 48 * 60 * 60 * 1000 }
 ];
-const requiredTables = ["corporations", "offers", "prices", "prices_book", "history", "calc"] as const;
+// factions stays empty until an SDE import by importer version 3 or later (sde-import-record.ts):
+// the LP page then has no faction to offer. A listed corporation whose faction has no name is
+// logged by the import, not reported here (fetchers/sde.ts corporationsWithoutFactionName).
+const requiredTables = ["corporations", "factions", "offers", "prices", "prices_book", "history", "calc"] as const;
 
 /**
  * Seconds after startup before a missing trending fits window is reported (fits_trending_missing).

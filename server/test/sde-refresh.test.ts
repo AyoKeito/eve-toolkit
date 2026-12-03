@@ -80,10 +80,15 @@ const SDE_MEMBERS = [
   "agentsInSpace.jsonl", "stationOperations.jsonl"
 ];
 
+// factions.jsonl must have a row (importSde refuses an SDE without faction names): a real one
+// from build 3772124, without its descriptions and logos.
+const caldariStateRow = {"_key": 500001, "corporationID": 1000035, "iconID": 1439, "memberRaces": [1], "militiaCorporationID": 1000180, "name": {"de": "Caldari State", "en": "Caldari State"}, "sizeFactor": 5.0, "solarSystemID": 30000145, "uniqueName": true};
+
 function buildArchive(dir: string, build: number, typeId: number): string {
   const entries: ZipEntry[] = [
     { name: "_sde.jsonl", content: `${JSON.stringify({ buildNumber: build, releaseDate: "2026-07-07T11:24:17Z" })}\n` },
     { name: "types.jsonl", content: `${JSON.stringify({ typeID: typeId, groupID: 25, name: { en: `Type ${typeId}` }, volume: 1, packagedVolume: 1 })}\n` },
+    { name: "factions.jsonl", content: `${JSON.stringify(caldariStateRow)}\n` },
     ...SDE_MEMBERS.map((name) => ({ name, content: "\n" }))
   ];
   const archivePath = path.join(dir, `fixture-${build}.zip`);

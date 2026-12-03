@@ -29,6 +29,25 @@ test("health reports degraded before required data and fetchers are ready", asyn
   db.close();
 });
 
+test("health reports an empty factions table until an SDE import fills the faction names", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const app = Fastify();
+  await registerHealthRoutes(app, db);
+  const issues = async (): Promise<string[]> => ((await app.inject("/api/health")).json() as { issues: string[] }).issues;
+
+  // A database the SDE import has not rewritten since factions existed (importer version 2).
+  db.prepare("INSERT INTO corporations(corp_id, name, faction_id, has_lp_store) VALUES (1000035, 'Caldari Navy', 500001, 1)").run();
+  assert.ok((await issues()).includes("empty_table:factions"));
+  assert.ok(!(await issues()).includes("empty_table:corporations"));
+
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State')").run();
+  assert.ok(!(await issues()).includes("empty_table:factions"));
+
+  await app.close();
+  db.close();
+});
+
 test("health surfaces the last Cloudflare purge result and flags failures", async () => {
   const db = new Database(":memory:");
   migrate(db);

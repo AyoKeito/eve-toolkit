@@ -51,8 +51,25 @@ function listSize(query: OfferQuery): number {
   return Math.max(1, Math.min(query.n ?? DEFAULT_OFFER_LIST_SIZE, MAX_OFFER_LIST_SIZE));
 }
 
+/**
+ * Whether the list merges offers with the same economics (offerEconomicsSignature) into one row
+ * with store_count and store_options. A corporation list never groups: all its rows come from one
+ * store. A faction list groups like the full list, after the faction filter, so a group holds only
+ * stores of that faction's listed corporations; with showDuplicateStores it is the corporation
+ * lists of those corporations merged in list order.
+ */
 function groupDuplicateStores(query: OfferQuery): boolean {
   return !query.all && query.corp === undefined && !query.showDuplicateStores;
+}
+
+/**
+ * The corporation name search a list applies: none when a corp or faction id is given, since
+ * only one owner filter applies and corp wins over faction, faction over the name search
+ * (api/query.ts canonicalOfferQuery drops the losers the same way).
+ */
+function corpNameNeedle(query: OfferQuery): string | undefined {
+  if (query.corp !== undefined || query.faction !== undefined) return undefined;
+  return query.corpSearch?.trim() || undefined;
 }
 
 function offerEconomicsSignature(row: OfferCalc): string {
@@ -147,9 +164,16 @@ function cacheEligible(query: OfferQuery): boolean {
  * Per-mode column map:
  *   filter          | live expr                              | cached expr
  *   corp_id         | o.corp_id=?                            | calc.corp_id=?
+ *   faction         | o.corp_id IN (listed corps of faction) | calc.corp_id IN (listed corps of faction)
  *   maxStanding     | (om.required_standing IS NULL OR ...)  | (calc.required_standing IS NULL OR ...)
  *   includeFW       | COALESCE(om.is_fw, 0)=0               | calc.is_fw=0
  *   includeSpecial  | c.lp_source_tier!='SPECIAL'           | calc.lp_source_tier!='SPECIAL'
+ *
+ * One owner filter applies: corp, else faction, else the corporation name search
+ * (`corpNeedle`, corpNameNeedle). The faction filter takes the corporations /api/corps lists
+ * (an LP store and an earnable LP source; response-materialize canonicalCorps) and matches them
+ * by corp id, so SQLite reads each one's rows through idx_calc_corp_instant / idx_offers_corp
+ * as for one corporation.
  *
  * Filters that only exist in the cached path (hideSuspicious, maxM3, riskTiers,
  * FTS search) are NOT included here — they remain in cachedCandidates.
@@ -162,11 +186,16 @@ export function buildCoreFilterClauses(
   const clauses: string[] = ["c.has_earnable_lp_source=1"];
   const params: unknown[] = [];
 
+  const corpIdColumn = source === "live" ? "o.corp_id" : "calc.corp_id";
   if (query.corp !== undefined) {
-    clauses.push(source === "live" ? "o.corp_id=?" : "calc.corp_id=?");
+    clauses.push(`${corpIdColumn}=?`);
     params.push(query.corp);
-  }
-  if (query.corp === undefined && corpNeedle) {
+  } else if (query.faction !== undefined) {
+    clauses.push(
+      `${corpIdColumn} IN (SELECT corp_id FROM corporations WHERE faction_id=? AND has_lp_store=1 AND has_earnable_lp_source=1)`
+    );
+    params.push(query.faction);
+  } else if (corpNeedle) {
     clauses.push("c.name LIKE ? COLLATE NOCASE ESCAPE '\\'");
     params.push(`%${escapeLike(corpNeedle)}%`);
   }
@@ -188,7 +217,7 @@ export function buildCoreFilterClauses(
   // 24th Imperial Crusade (an FW, no-security-agent militia) returns an empty
   // table unless the user also flips includeFW on and hideNoSecurity off. SPECIAL
   // already relaxed this way; FW and no-security now match it.
-  const corpScoped = query.corp !== undefined || Boolean(corpNeedle);
+  const corpScoped = query.corp !== undefined || query.faction !== undefined || Boolean(corpNeedle);
   if (!query.includeFW && !corpScoped) {
     clauses.push(source === "live" ? "COALESCE(om.is_fw, 0)=0" : "calc.is_fw=0");
   }
@@ -209,8 +238,7 @@ export function buildCoreFilterClauses(
 }
 
 function baseOfferIds(db: Db, query: OfferQuery): number[] {
-  const corpNeedle = query.corpSearch?.trim();
-  const { clauses, params } = buildCoreFilterClauses(query, "live", corpNeedle);
+  const { clauses, params } = buildCoreFilterClauses(query, "live", corpNameNeedle(query));
 
   // Blueprints-only manufacturer mode: restrict the candidate scan to manufacture
   // rows (has_manufactured_bpc, persisted in calc) so the live path computes only
@@ -274,8 +302,7 @@ function cachedCandidates(
   limit: number,
   offset: number
 ): CachedCandidate[] {
-  const corpNeedle = query.corpSearch?.trim();
-  const { clauses, params } = buildCoreFilterClauses(query, "cached", corpNeedle);
+  const { clauses, params } = buildCoreFilterClauses(query, "cached", corpNameNeedle(query));
 
   if (query.hideSuspicious) {
     clauses.push("calc.is_suspicious=0");
@@ -362,10 +389,11 @@ function rowMatchesQuery(
       if (bpcMode !== "sell" && isSellVariant) return false;
     }
   }
-  const corpNeedle = query.corpSearch?.trim().toLowerCase();
+  const corpNeedle = corpNameNeedle(query)?.toLowerCase();
   if (
     !query.includeSpecial &&
     query.corp === undefined &&
+    query.faction === undefined &&
     !corpNeedle &&
     row.lp_source_tier === "SPECIAL"
   ) {
@@ -376,7 +404,7 @@ function rowMatchesQuery(
     return false;
   }
 
-  if (corpNeedle && query.corp === undefined && !row.corp_name.toLowerCase().includes(corpNeedle)) {
+  if (corpNeedle && !row.corp_name.toLowerCase().includes(corpNeedle)) {
     return false;
   }
 

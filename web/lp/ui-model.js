@@ -178,25 +178,74 @@ export function summarizeDetailDrawer(row) {
   };
 }
 
-// Resolve the corporation box text. The text applies a filter only when it names exactly
-// one corporation: an exact name, else the only name it starts, else the only name with a
-// word it starts ("Tribunal", "Mix"). A fragment from inside a word ("ke" in Thukker) does
-// not resolve. Anything else is "none" or "several", and the caller must show that state
-// instead of quietly dropping the filter.
-export function matchCorpSearch(options, value) {
-  const list = Array.isArray(options) ? options : [];
+// Resolve the corporation box text against the corporations and factions of /api/corps.
+// The text applies a filter only when it names exactly one owner. The tiers are an exact
+// name, else the start of a name, else the start of a word in a name ("Tribunal", "Mix").
+// - Exact names come first: a corporation's, then a faction's (a corporation wins a tie).
+// - Otherwise the corporations pick the tier, exactly as before factions existed: the first
+//   tier that matches any corporation decides, and the factions that match by that same tier
+//   are counted beside them. A faction that matches an earlier tier does not jump ahead of a
+//   corporation: "eve" starts EverMore but only a word of Sisters of EVE, and is "several".
+// - One exception keeps one-corporation factions from making a name ambiguous: when the tier
+//   matches exactly one corporation and the faction whose only listed corporation it is
+//   ("Mordu" starts Mordu's Legion and Mordu's Legion Command), the corporation wins.
+// - Only text that matches no corporation by any tier is matched against the factions alone,
+//   by the same tiers ("Gall", "Thukker T").
+// A fragment from inside a word ("ke" in Thukker) does not resolve. Anything else is "none"
+// or "several", and the caller must show that state instead of quietly dropping the filter.
+// `factions` is null when /api/corps sent none (a body cached before factions existed): the
+// box then matches corporations only.
+export function matchOwnerSearch(corps, factions, value) {
+  const corpList = Array.isArray(corps) ? corps : [];
+  const factionList = Array.isArray(factions) ? factions : [];
   const text = String(value ?? "").trim();
   const needle = text.toLowerCase();
-  if (!needle) return { state: "empty", text, corp: null, matches: [] };
+  const match = (state, corp, faction, corpMatches, factionMatches) => ({
+    state,
+    text,
+    corp,
+    faction,
+    corpMatches,
+    factionMatches,
+    factionsSearched: Array.isArray(factions)
+  });
+  if (!needle) return match("empty", null, null, [], []);
 
-  const exact = list.find((corp) => corpName(corp).toLowerCase() === needle);
-  if (exact) return { state: "resolved", text, corp: exact, matches: [exact] };
+  const exactCorp = corpList.find((corp) => corpName(corp).toLowerCase() === needle);
+  if (exactCorp) return match("resolved", exactCorp, null, [exactCorp], []);
+  const exactFaction = factionList.find((faction) => factionName(faction).toLowerCase() === needle);
+  if (exactFaction) return match("resolved", null, exactFaction, [], [exactFaction]);
 
-  const prefixMatches = list.filter((corp) => corpName(corp).toLowerCase().startsWith(needle));
-  const matches =
-    prefixMatches.length > 0 ? prefixMatches : list.filter((corp) => startsAWord(corpName(corp).toLowerCase(), needle));
-  if (matches.length === 1) return { state: "resolved", text, corp: matches[0], matches };
-  return { state: matches.length === 0 ? "none" : "several", text, corp: null, matches };
+  const tiers = [startsTheName, startsAWord];
+  const factionsMatching = (matchesName) => factionList.filter((faction) => matchesName(factionName(faction).toLowerCase(), needle));
+  for (const matchesName of tiers) {
+    const corpMatches = corpList.filter((corp) => matchesName(corpName(corp).toLowerCase(), needle));
+    if (corpMatches.length === 0) continue;
+    const factionMatches = factionsMatching(matchesName);
+    const [corp] = corpMatches;
+    const [faction] = factionMatches;
+    if (corpMatches.length === 1 && (factionMatches.length === 0 || (factionMatches.length === 1 && isOnlyCorpOf(faction, corp)))) {
+      return match("resolved", corp, null, corpMatches, factionMatches);
+    }
+    return match("several", null, null, corpMatches, factionMatches);
+  }
+  for (const matchesName of tiers) {
+    const factionMatches = factionsMatching(matchesName);
+    if (factionMatches.length === 0) continue;
+    const state = factionMatches.length === 1 ? "resolved" : "several";
+    return match(state, null, state === "resolved" ? factionMatches[0] : null, [], factionMatches);
+  }
+  return match("none", null, null, [], []);
+}
+
+function startsTheName(name, needle) {
+  return name.startsWith(needle);
+}
+
+// True when `corp` is the only listed corporation of `faction` (/api/corps corp_ids).
+function isOnlyCorpOf(faction, corp) {
+  const ids = Array.isArray(faction?.corp_ids) ? faction.corp_ids : [];
+  return ids.length === 1 && String(ids[0]) === String(corp?.corp_id);
 }
 
 // True when `needle` occurs in `name` at the start of a word (after a space, hyphen,
@@ -209,17 +258,46 @@ function startsAWord(name, needle) {
 }
 
 export function resolveCorpOption(options, value) {
-  return matchCorpSearch(options, value).corp;
+  return matchOwnerSearch(options, null, value).corp;
+}
+
+// The note under the box for a faction selection. Always shown: a faction selection relaxes
+// the discovery filters like a corporation selection, so militia and special-store rows
+// appear, and the rows span several corporations.
+export function factionSelectionNote(faction) {
+  const count = Number(faction?.corp_count);
+  const name = factionName(faction);
+  return count === 1 ? `Showing the 1 ${name} corporation.` : `Showing all ${count} ${name} corporations.`;
+}
+
+// The suggestion list under the box: corporations and factions in one list by name, a
+// corporation before a faction of the same name. Entries are { corp } or { faction }.
+export function ownerPickerEntries(corps, factions) {
+  const entries = [
+    ...(Array.isArray(corps) ? corps : []).map((corp) => ({ key: corpName(corp).toLowerCase(), rank: 0, corp })),
+    ...(Array.isArray(factions) ? factions : []).map((faction) => ({ key: factionName(faction).toLowerCase(), rank: 1, faction }))
+  ];
+  entries.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : a.rank - b.rank));
+  return entries.map(({ corp, faction }) => (corp ? { corp } : { faction }));
+}
+
+// The datalist text of a faction: its name, then that it is a faction and how many
+// corporations it has. The option value stays the bare name, which resolves to the faction.
+export function factionOptionLabel(faction) {
+  const count = Number(faction?.corp_count);
+  return `${factionName(faction)} (Faction, ${count} ${plural(count, "corporation")})`;
 }
 
 // The note shown under the corporation box, as { tone, text }, or null when there is
 // nothing to say (an empty box, or the full name of one corporation). `listState` is
 // "loaded", "loading" or "failed" (the /api/corps request).
-// tone "warn": the text applies no filter, because it matched no corporation or several,
+// tone "warn": the text applies no filter, because it matched nothing or several owners,
 // or the list is not there to match against. tone "info": the text names one corporation
-// without being its full name ("Thuk"), so the note says which one the rows are showing.
-export function corpSearchStatus(match, listState = "loaded") {
+// without being its full name ("Thuk"), so the note says which one the rows are showing,
+// or it names a faction (factionSelectionNote).
+export function ownerSearchStatus(match, listState = "loaded") {
   if (!match || match.state === "empty") return null;
+  if (match.state === "resolved" && match.faction) return { tone: "info", text: factionSelectionNote(match.faction) };
   if (match.state === "resolved") {
     const name = corpName(match.corp);
     return name.toLowerCase() === match.text.toLowerCase() ? null : { tone: "info", text: `Showing only ${name}.` };
@@ -227,11 +305,18 @@ export function corpSearchStatus(match, listState = "loaded") {
   if (listState === "loading") return { tone: "warn", text: "Corporation list is still loading. Showing all corporations." };
   if (listState === "failed") return { tone: "warn", text: "Corporation list failed to load. Showing all corporations." };
   const quoted = `"${match.text}"`;
-  if (match.state === "none") return { tone: "warn", text: `No corporation matches ${quoted}. Showing all corporations.` };
-  return {
-    tone: "warn",
-    text: `${quoted} matches ${match.matches.length} corporations. Pick one from the list. Showing all corporations.`
-  };
+  if (match.state === "none") {
+    const owners = match.factionsSearched ? "corporation or faction" : "corporation";
+    return { tone: "warn", text: `No ${owners} matches ${quoted}. Showing all corporations.` };
+  }
+  const counts = [
+    [match.corpMatches.length, "corporation"],
+    [match.factionMatches.length, "faction"]
+  ]
+    .filter(([count]) => count > 0)
+    .map(([count, word]) => `${count} ${plural(count, word)}`)
+    .join(" and ");
+  return { tone: "warn", text: `${quoted} matches ${counts}. Pick one from the list. Showing all corporations.` };
 }
 
 // The corporation filter carried by a link: the corp id is set and the box is empty.
@@ -262,8 +347,75 @@ export function resolveLinkedCorp(options, corpId, listState = "loaded") {
   };
 }
 
+// The faction filter carried by a link, the counterpart of resolveLinkedCorp: a listed id
+// shows its name and the faction note; while the list is loading, after it failed, or when
+// /api/corps sent no factions (`factions` null), the id stays applied and the note names it;
+// once the factions have loaded, an id they do not contain is dropped with a note.
+export function resolveLinkedFaction(factions, factionId, listState = "loaded") {
+  const id = String(factionId ?? "").trim();
+  if (!id) return { factionId: "", text: "", status: null };
+  const faction = (Array.isArray(factions) ? factions : []).find((option) => String(option?.faction_id) === id);
+  if (faction) return { factionId: id, text: factionName(faction), status: { tone: "info", text: factionSelectionNote(faction) } };
+  if (listState === "loading") {
+    return { factionId: id, text: "", status: { tone: "info", text: `Showing faction ID ${id} from the link. Loading its name.` } };
+  }
+  if (listState === "failed") {
+    return {
+      factionId: id,
+      text: "",
+      status: { tone: "warn", text: `Corporation list failed to load. Showing faction ID ${id} from the link.` }
+    };
+  }
+  if (!Array.isArray(factions)) {
+    return {
+      factionId: id,
+      text: "",
+      status: { tone: "warn", text: `Faction names did not load. Showing faction ID ${id} from the link.` }
+    };
+  }
+  return {
+    factionId: "",
+    text: "",
+    status: { tone: "warn", text: `Faction ID ${id} from the link is not in the faction list. Showing all corporations.` }
+  };
+}
+
+// The owner filter carried by a link: corp or faction, never both. A corp id wins, as on the
+// server (api/query.ts canonicalOfferQuery), and drops the faction id.
+export function resolveLinkedOwner(corps, factions, corpId, factionId, listState = "loaded") {
+  if (String(corpId ?? "").trim()) return { ...resolveLinkedCorp(corps, corpId, listState), factionId: "" };
+  return { corpId: "", ...resolveLinkedFaction(factions, factionId, listState) };
+}
+
+// The corporations and factions of a /api/corps body. `factions` is null when the body has
+// none, which a response cached before factions existed lacks: the caller then matches
+// corporations only and says so in the console. Anything else malformed throws, like a body
+// without rows.
+export function corpListFromResponse(data) {
+  if (!Array.isArray(data?.rows)) throw new Error("Corporations response has no rows array");
+  if (data.factions === undefined) return { corps: data.rows, factions: null };
+  if (!Array.isArray(data.factions)) throw new Error("Corporations response factions is not an array");
+  for (const faction of data.factions) {
+    const ids = faction?.corp_ids;
+    if (
+      !Number.isInteger(faction?.faction_id) ||
+      typeof faction.name !== "string" ||
+      !faction.name ||
+      !Array.isArray(ids) ||
+      faction.corp_count !== ids.length
+    ) {
+      throw new Error(`Corporations response has a malformed faction entry: ${JSON.stringify(faction)}`);
+    }
+  }
+  return { corps: data.rows, factions: data.factions };
+}
+
 function corpName(corp) {
   return corp?.name ?? corp?.corp_name ?? "";
+}
+
+function factionName(faction) {
+  return faction?.name ?? "";
 }
 
 // The key a rendered row is remembered by while a load is in progress.

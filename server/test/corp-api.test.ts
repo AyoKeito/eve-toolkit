@@ -101,3 +101,70 @@ test("corp ETag distinguishes lpPerHour, so one rate's ETag never answers 304 fo
   await app.close();
   db.close();
 });
+
+test("/api/corps lists each faction with its listed corporations, and keeps rows as they were", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // Real SDE names and ids. The Servant Sisters of EVE faction has one listed corporation; ORE
+  // has Outer Ring Excavations listed and Frostline Laboratories without an earnable LP source;
+  // Gallente Federation has no listed corporation here; Caldari State has two.
+  db.prepare(
+    "INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State'), (500004, 'Gallente Federation'), (500014, 'ORE'), (500016, 'Servant Sisters of EVE')"
+  ).run();
+  const insert = db.prepare(`
+    INSERT INTO corporations(corp_id, name, faction_id, risk_tier, lp_source_tier, has_lp_store, has_earnable_lp_source)
+    VALUES (?, ?, ?, ?, ?, 1, ?)
+  `);
+  insert.run(1000180, "State Protectorate", 500001, "HIGHSEC", "STANDARD", 1);
+  insert.run(1000035, "Caldari Navy", 500001, "HIGHSEC", "STANDARD", 1);
+  insert.run(1000129, "Outer Ring Excavations", 500014, "NULLSEC", "STANDARD", 1);
+  insert.run(1000277, "Frostline Laboratories", 500014, "NULLSEC", "STANDARD", 0);
+  insert.run(1000130, "Sisters of EVE", 500016, "HIGHSEC", "STANDARD", 1);
+  db.prepare("INSERT INTO corporations(corp_id, name, faction_id, has_lp_store) VALUES (1000120, 'Federation Navy', 500004, 0)").run();
+
+  const app = Fastify();
+  await registerCorpRoutes(app, db, createLiveComputeBudget());
+  const body = (await app.inject("/api/corps")).json() as {
+    rows: Array<{ corp_id: number }>;
+    factions: Array<{ faction_id: number; name: string; corp_count: number; corp_ids: number[] }>;
+  };
+
+  assert.deepEqual(Object.keys(body).sort(), ["factions", "rows"]);
+  assert.deepEqual(body.rows.map((row) => row.corp_id), [1000035, 1000129, 1000130, 1000180]);
+  assert.deepEqual(body.factions, [
+    { faction_id: 500001, name: "Caldari State", corp_count: 2, corp_ids: [1000035, 1000180] },
+    { faction_id: 500014, name: "ORE", corp_count: 1, corp_ids: [1000129] },
+    { faction_id: 500016, name: "Servant Sisters of EVE", corp_count: 1, corp_ids: [1000130] }
+  ]);
+  assert.equal(
+    body.factions.reduce((sum, faction) => sum + faction.corp_count, 0),
+    body.rows.length,
+    "every listed corporation counts in its faction once"
+  );
+
+  await app.close();
+  db.close();
+});
+
+test("/api/corp/:id ignores a faction parameter: same body and ETag as without it", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  bumpComputeGeneration(db);
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State'), (500004, 'Gallente Federation')").run();
+  db.prepare(
+    "INSERT INTO corporations(corp_id, name, faction_id, risk_tier, lp_source_tier, has_lp_store) VALUES (1000035, 'Caldari Navy', 500001, 'HIGHSEC', 'STANDARD', 1)"
+  ).run();
+  const app = Fastify();
+  await registerCorpRoutes(app, db, createLiveComputeBudget());
+
+  const plain = await app.inject("/api/corp/1000035");
+  for (const faction of ["500004", "500001", "abc"]) {
+    const withFaction = await app.inject(`/api/corp/1000035?faction=${faction}`);
+    assert.equal(withFaction.statusCode, 200, faction);
+    assert.equal(withFaction.body, plain.body, faction);
+    assert.equal(withFaction.headers.etag, plain.headers.etag, faction);
+  }
+
+  await app.close();
+  db.close();
+});

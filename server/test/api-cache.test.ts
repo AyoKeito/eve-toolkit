@@ -705,7 +705,6 @@ test("materialized response_cache ignores v8 blobs and v8 ETags keyed by raw que
 
   assert.equal(readMaterializedResponse(db, "/api/offers/top "), null);
   assert.notEqual(computeGenerationEtag(generation), `W/"gen-${generation}-v8"`);
-  assert.match(computeGenerationEtag(generation), /-v9"$/);
   // The canonical key is what changed: these were three keys in v8 and are one now.
   const keys = new Set(
     [{ n: 1000 }, { n: 99_999 }, { n: 1000, sortBy: "iskPerLp" as const, acc: 0 }].map((query) =>
@@ -714,6 +713,88 @@ test("materialized response_cache ignores v8 blobs and v8 ETags keyed by raw que
   );
   assert.deepEqual([...keys], ["/api/offers/top n=1000"]);
 
+  db.close();
+});
+
+test("a v9 /api/corps body without factions is not served after the deploy, and its ETag does not revalidate", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State')").run();
+  db.prepare(
+    "INSERT INTO corporations(corp_id, name, faction_id, risk_tier, lp_source_tier, has_lp_store) VALUES (1000035, 'Caldari Navy', 500001, 'HIGHSEC', 'STANDARD', 1)"
+  ).run();
+  // What the last v9 compute materialized: the same generation, rows only.
+  const v9Etag = `W/"gen-${generation}-v9"`;
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    responseCacheKey("/api/corps", {}),
+    generation,
+    Buffer.from(JSON.stringify({ rows: [{ corp_id: 1000035, name: "Caldari Navy", risk_tier: "HIGHSEC", access_risk_tier: "HIGHSEC", lp_source_tier: "STANDARD" }] })),
+    v9Etag
+  );
+
+  assert.equal(readMaterializedResponse(db, responseCacheKey("/api/corps", {})), null);
+  assert.match(computeGenerationEtag(generation), /-v10"$/);
+  const app = Fastify();
+  await registerCorpRoutes(app, db, createLiveComputeBudget());
+  const response = await app.inject({ url: "/api/corps", headers: { "if-none-match": v9Etag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v9 body gets the new one");
+  assert.equal(response.headers.etag, computeGenerationEtag(generation));
+  assert.deepEqual(response.json().factions, [{ faction_id: 500001, name: "Caldari State", corp_count: 1, corp_ids: [1000035] }]);
+
+  await app.close();
+  db.close();
+});
+
+test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  bumpComputeGeneration(db);
+  const app = Fastify();
+  await app.register(fastifyEtag);
+  const budget = steppedBudget(10_000, 10);
+  await registerOfferRoutes(app, db, budget);
+
+  const etag = async (url: string): Promise<string> => {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200, url);
+    return response.headers.etag as string;
+  };
+  const caldari = await etag("/api/offers/top?faction=500001");
+  for (const url of [
+    "/api/offers/top?faction=500001.7",
+    "/api/offers/top?faction=500001&corpSearch=Navy&includeFW=true",
+    "/api/offers/top?faction=500001&faction=500004"
+  ]) {
+    assert.equal(await etag(url), caldari, url);
+  }
+  // A faction list groups duplicate stores, so showing them is another list with its own ETag.
+  const caldariStores = await etag("/api/offers/top?faction=500001&showDuplicateStores=1");
+  assert.equal(await etag("/api/offers/top?faction=500001&showDuplicateStores=true&corpSearch=Navy"), caldariStores);
+  const gallente = await etag("/api/offers/top?faction=500004");
+  const corp = await etag("/api/offers/top?corp=500001");
+  const all = await etag("/api/offers/top");
+  assert.equal(new Set([caldari, caldariStores, gallente, corp, all]).size, 5);
+  // corp wins over faction: the faction adds nothing to a corp's key. A corp list never groups,
+  // so showDuplicateStores adds nothing either.
+  const caldariNavy = await etag("/api/offers/top?corp=1000035");
+  assert.equal(await etag("/api/offers/top?corp=1000035&faction=500004"), caldariNavy);
+  assert.equal(await etag("/api/offers/top?corp=1000035&showDuplicateStores=1"), caldariNavy);
+  // The CSV route reads the same parameters.
+  const csv = await app.inject("/api/offers/top.csv?faction=500001");
+  assert.equal(csv.statusCode, 200);
+  assert.notEqual(csv.headers.etag, (await app.inject("/api/offers/top.csv?faction=500004")).headers.etag);
+  assert.notEqual(csv.headers.etag, (await app.inject("/api/offers/top.csv?faction=500001&showDuplicateStores=1")).headers.etag);
+  // A faction list is not materialized: each distinct one is charged as a live computation.
+  const used = budget.usedMs("127.0.0.1");
+  await app.inject("/api/offers/top?faction=500003");
+  assert.equal(budget.usedMs("127.0.0.1"), used + 10);
+
+  await app.close();
   db.close();
 });
 

@@ -229,7 +229,7 @@ function llmsTxt(): string {
 
 - [Top LP Offers JSON](${siteOrigin}/api/offers/top): Ranked LP offer rows.
 - [Top LP Offers CSV](${siteOrigin}/api/offers/top.csv): CSV export for the same ranked offer data.
-- [Corporations](${siteOrigin}/api/corps): Corporation picker data.
+- [Corporations](${siteOrigin}/api/corps): Corporation and faction picker data.
 - [Missions](${siteOrigin}/api/missions): Mission list data.
 - [Agents](${siteOrigin}/api/agents): NPC mission agents joined to systems and stations. The corp query parameter is optional — omit it for the cross-corp view (every agent carries its owning corp), or pass a corp id to scope to one corporation.
 - [Contract Prices](${siteOrigin}/api/contract-prices): Ask-price aggregates for contract-only items (faction blueprint copies), scam-filtered, from public contracts in The Forge.

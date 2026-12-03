@@ -353,7 +353,7 @@ test("phone leaderboard cards keep four key metrics and collapse filters by defa
 test("dense filters and status chips expose explanatory hover tooltips", () => {
   for (const tooltip of [
     "Search item and offer names in the loaded leaderboard.",
-    "Type a corporation name, then pick a matching LP store owner.",
+    "Type a corporation or faction name, then pick a matching LP store owner.",
     "Hide rows below this 28-day average daily market volume.",
     "Hide rows above this packaged cargo volume.",
     "Runs scales LP, ISK, input, build, and market-depth calculations.",
@@ -431,7 +431,7 @@ test("every hidden filter control carries an explicit data-default-value", () =>
 
 test("corp autocomplete resolves typed text before URL params are built", () => {
   assert.match(appJs, /function buildParams\(\)\s*\{[\s\S]*resolveCorpSelection\(\)/);
-  assert.match(appJs, /function setCorpOptions\(rows\)\s*\{[\s\S]*resolveCorpSelection\(\)[\s\S]*debouncedLoad\(\)/);
+  assert.match(appJs, /function setCorpOptions\(rows, factions\)\s*\{[\s\S]*resolveCorpSelection\(\)[\s\S]*debouncedLoad\(\)/);
 });
 
 // Regression: Chrome renders a datalist option's value, but Firefox renders its
@@ -440,7 +440,21 @@ test("corp autocomplete resolves typed text before URL params are built", () => 
 test("corp datalist options display names cross-browser, not corp ids", () => {
   assert.match(appJs, /option\.value = corpDisplayName\(corp\)/);
   assert.match(appJs, /option\.textContent = corpDisplayName\(corp\)/);
+  // A faction option's value is its bare name (what the box resolves); the text adds
+  // "(Faction, N corporations)" and still starts with the name, so Firefox, which shows the
+  // text, and Chrome, which shows the value, both show the name.
+  assert.match(appJs, /option\.value = faction\.name;\s*option\.textContent = factionOptionLabel\(faction\);/);
   assert.doesNotMatch(appJs, /option\.label\s*=/);
+  assert.doesNotMatch(appJs, /setAttribute\("label"/);
+});
+
+test("faction filter is a second hidden id behind the same box, serialized like corp", () => {
+  assert.match(html, /<input id="faction" name="faction" type="hidden" value="" data-default-value="" \/>/);
+  const controlIds = [...(appJs.match(/const controls\s*=\s*\[[\s\S]*?\]/)?.[0] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.ok(controlIds.includes("faction"), "faction must be a URL-backed control");
+  assert.equal(controlIds.indexOf("faction"), controlIds.indexOf("corp") + 1);
+  // The placeholder still names the default view.
+  assert.match(html, /<input id="corpSearch"[^>]*placeholder="All corporations"/);
 });
 
 test("truncated corp and offer cells keep full text available as a tooltip", () => {

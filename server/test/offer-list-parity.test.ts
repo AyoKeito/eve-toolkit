@@ -2,10 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
-import { listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
+import {
+  listOfferCalcs,
+  recomputeAndPersist,
+  SELL_VARIANT_OFFSET,
+  storeOption,
+  summarizeOfferCalc,
+  withStoreOptions
+} from "../src/calc/ratio.js";
 import { canonicalOfferQuery } from "../src/api/query.js";
-import type { Basis, OfferQuery, SortBy } from "../src/calc/offer-types.js";
+import type { Basis, OfferCalc, OfferQuery, SortBy } from "../src/calc/offer-types.js";
 import { offerMatchesSearch, searchTokens } from "../src/calc/offer-search.js";
+import { compareOfferRows } from "../src/calc/offer-sort.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 // The cached path (persisted calc rows, SQL ORDER BY, FTS5 search) and the live path
@@ -353,6 +361,194 @@ test("canonicalOfferQuery rewrites each query to one that lists the same rows wi
   // The owner-scoped list shows the militia even though hideNoSecurity asked to hide it.
   assert.ok(fullListing(db, { corpSearch: "State", hideNoSecurity: true }).includes("Shaqil"));
   assert.ok(!fullListing(db, { hideNoSecurity: true }).includes("Shaqil"));
+
+  db.close();
+});
+
+/**
+ * seedCatalog with the factions the SDE gives these corporations (corporations.faction_id, names
+ * from factions.jsonl): Caldari State is Caldari Navy and its militia State Protectorate, which has
+ * no level 4 or 5 Security agents, as in the SDE; Federation Navy is Gallente Federation; CONCORD
+ * Assembly is CONCORD and DED, both special LP stores. Offers and prices of the added stores are
+ * real rows from a production copy (2026-12-03). One State Protectorate offer is a faction warfare
+ * offer (offer_meta.is_fw=1), a variant: the ESI fetcher stores is_fw 0 for every offer today.
+ * DED's copy of CONCORD's implant offer is a variant too, so one faction has two stores with the
+ * same economics. Caldari Navy, State Protectorate and Federation Navy each sell Social Adaptation
+ * Chip - Basic for 5,250 LP and 5,250,000 ISK (offer 3436 in all three stores), so the same
+ * economics come from two Caldari State stores and one store of another faction.
+ */
+function seedFactionCatalog(db: Db): void {
+  seedCatalog(db);
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State'), (500004, 'Gallente Federation'), (500006, 'CONCORD Assembly')").run();
+  db.prepare("UPDATE corporations SET has_lp_store=1, faction_id=(CASE corp_id WHEN 1000120 THEN 500004 ELSE 500001 END)").run();
+  db.prepare("UPDATE corporations SET has_l4_l5_security_agent=0 WHERE corp_id=1000180").run();
+  const insertSpecial = db.prepare(
+    "INSERT INTO corporations(corp_id, name, faction_id, risk_tier, lp_source_tier, has_lp_store) VALUES (?, ?, 500006, 'HIGHSEC', 'SPECIAL', 1)"
+  );
+  insertSpecial.run(1000125, "CONCORD");
+  insertSpecial.run(1000137, "DED");
+
+  seedType(db, 3_093, "Eifyr and Co. 'Rogue' Evasive Maneuvering EM-702");
+  seedMarket(db, 3_093, { sell: 6_193_000, buy: 5_217_000, volume: 18.75 });
+  seedOffer(db, 1000125, 3_093, 2_500, 2_500_000);
+  seedOffer(db, 1000137, 3_093, 2_500, 2_500_000);
+  seedType(db, 52_308, "Triglavian Encryption Methods");
+  seedMarket(db, 52_308, { sell: 151_300, buy: 20_910, volume: 34 });
+  seedOffer(db, 1000137, 52_308, 30_000, 30_000_000);
+  seedType(db, 9_943, "Cybernetic Subprocessor - Basic");
+  seedMarket(db, 9_943, { sell: 7_992_000, buy: 7_617_000, volume: 208 });
+  const fwOffer = seedOffer(db, 1000180, 9_943, 5_250, 5_250_000);
+  db.prepare("INSERT INTO offer_meta(offer_id, required_standing, is_fw) VALUES (?, NULL, 1)").run(fwOffer);
+  seedType(db, 9_956, "Social Adaptation Chip - Basic");
+  seedMarket(db, 9_956, { sell: 4_779_000, buy: 4_369_000, volume: 265.25 });
+  for (const corpId of [1000035, 1000180, 1000120]) seedOffer(db, corpId, 9_956, 5_250, 5_250_000);
+}
+
+/** The request defaults (parseOfferQuery) with every discovery guardrail on (FW and special
+ * stores excluded, no-Security-agent corporations hidden), except hideSuspicious: this
+ * fixture's one-order books flag most rows suspicious, and an owner scope does not relax it. */
+const requestDefaults: OfferQuery = { n: 1000, minVolume: 0, hideSuspicious: false, hideVanity: true, hideNoSecurity: true, maxRiskTier: "NULLSEC" };
+
+function summaries(rows: ReturnType<typeof listOfferCalcs>, basis: Basis): string {
+  return JSON.stringify(rows.map((row) => summarizeOfferCalc(row, basis)));
+}
+
+/**
+ * The default list's grouping, rebuilt from an ungrouped list: rows with the same offer name, LP
+ * and ISK cost, required standing, FW flag and source tier merge into the first of them, which
+ * lists every store in list order. In seedFactionCatalog these fields separate exactly the rows
+ * offer-list's economics signature separates.
+ */
+function groupedByEconomics(rows: OfferCalc[]): OfferCalc[] {
+  const groups = new Map<string, OfferCalc[]>();
+  for (const row of rows) {
+    const key = JSON.stringify([row.offer_name, row.lp_cost, row.isk_cost, row.required_standing, row.is_fw, row.lp_source_tier]);
+    groups.set(key, [...(groups.get(key) ?? []), row]);
+  }
+  return [...groups.values()].map((stores, index) => {
+    // Without its rank, so the rank lands last, where offer-list rankRows puts it.
+    const { rank: _rank, ...head } = stores[0]!;
+    return { ...withStoreOptions(head, stores.map(storeOption)), rank: index + 1 };
+  });
+}
+
+test("a faction list groups its corporations' identical offers, and with duplicate stores is their lists merged: cached and live", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedFactionCatalog(db);
+  recomputeAndPersist(db);
+
+  const members: Array<[number, number[]]> = [
+    [500001, [1000035, 1000180]],
+    [500006, [1000125, 1000137]]
+  ];
+  for (const [faction, corpIds] of members) {
+    for (const sortBy of ["iskPerLp", "lp", "volume", "roi"] as const) {
+      for (const basis of bases) {
+        for (const bpc of ["none", "all"] as const) {
+          // runs=1 computes live with the default economics (assertSameListing).
+          for (const path of [{}, { runs: 1 }]) {
+            const query: OfferQuery = { ...requestDefaults, sortBy, basis, bpc, ...path };
+            const label = `faction ${faction} ${sortBy}/${basis}/${bpc}/${"runs" in path ? "live" : "cached"}`;
+            const merged = corpIds
+              .flatMap((corp) => listOfferCalcs(db, { ...query, corp }))
+              .sort((a, b) => compareOfferRows(a, b, sortBy, basis))
+              .map((row, index) => ({ ...row, rank: index + 1 }));
+            assert.ok(merged.length > 0, label);
+            const everyStore = listOfferCalcs(db, { ...query, faction, showDuplicateStores: true });
+            assert.equal(summaries(everyStore, basis), summaries(merged, basis), `${label} showDuplicateStores`);
+            const grouped = listOfferCalcs(db, { ...query, faction });
+            assert.ok(grouped.length < merged.length, `${label}: a group with two stores`);
+            assert.equal(summaries(grouped, basis), summaries(groupedByEconomics(merged), basis), `${label} grouped`);
+          }
+        }
+      }
+    }
+    assertSameListing(db, { ...requestDefaults, faction }, `faction ${faction} cached and live`);
+    assertSameListing(db, { ...requestDefaults, faction, showDuplicateStores: true }, `faction ${faction} every store, cached and live`);
+
+    // A page of n groups ends on a complete group: the cached path keeps merging the stores that
+    // tie with the candidate that filled the page, so each page is the head of the full list.
+    for (const path of [{}, { runs: 1 }]) {
+      const full = listOfferCalcs(db, { ...requestDefaults, ...path, faction });
+      for (let n = 1; n <= full.length; n += 1) {
+        const page = listOfferCalcs(db, { ...requestDefaults, ...path, faction, n });
+        assert.equal(summaries(page, "best"), summaries(full.slice(0, n), "best"), `faction ${faction} n=${n} ${"runs" in path ? "live" : "cached"}`);
+      }
+    }
+  }
+
+  const names = (query: OfferQuery) => listOfferCalcs(db, { ...requestDefaults, ...query }).map((row) => `${row.corp_name}: ${row.offer_name}`);
+  // The guardrail relaxation, as for a corporation: the militia's offers (no Security agents) and
+  // its FW offer show in Caldari State, and both special stores in CONCORD Assembly, while the
+  // unscoped list hides all of them.
+  const caldari = names({ faction: 500001 });
+  assert.ok(caldari.includes("State Protectorate: Shaqil's Modified Gyrostabilizer"), caldari.join("\n"));
+  assert.ok(caldari.includes("State Protectorate: Cybernetic Subprocessor - Basic"), caldari.join("\n"));
+  assert.ok(caldari.some((name) => name.startsWith("Caldari Navy: ")));
+  assert.ok(caldari.every((name) => /^(Caldari Navy|State Protectorate): /.test(name)), caldari.join("\n"));
+
+  // A group holds only the faction's stores. Federation Navy (Gallente Federation) sells the chip
+  // and the crystals with the same economics, and the unscoped list groups it with them.
+  const stores = (query: OfferQuery) =>
+    listOfferCalcs(db, { ...requestDefaults, ...query })
+      .filter((row) => /^(Social Adaptation Chip|Mid-grade Crystal|Eifyr)/.test(row.offer_name))
+      .map((row) => `${row.offer_name}: ${row.store_count} ${(row.store_options ?? []).map((store) => store.corp_name).join(", ")}`);
+  assert.deepEqual(stores({ faction: 500001, sortBy: "lp" }), [
+    "Social Adaptation Chip - Basic: 2 Caldari Navy, State Protectorate",
+    "Mid-grade Crystal Alpha: 1 Caldari Navy",
+    "Mid-grade Crystal Beta: 1 Caldari Navy"
+  ]);
+  assert.deepEqual(stores({ faction: 500004, sortBy: "lp" }), [
+    "Social Adaptation Chip - Basic: 1 Federation Navy",
+    "Mid-grade Crystal Alpha: 1 Federation Navy",
+    "Mid-grade Crystal Beta: 1 Federation Navy"
+  ]);
+  assert.deepEqual(stores({ hideNoSecurity: false, sortBy: "lp" }), [
+    "Social Adaptation Chip - Basic: 3 Caldari Navy, Federation Navy, State Protectorate",
+    "Mid-grade Crystal Alpha: 2 Caldari Navy, Federation Navy",
+    "Mid-grade Crystal Beta: 2 Caldari Navy, Federation Navy"
+  ]);
+  assert.deepEqual(stores({ faction: 500006 }), ["Eifyr and Co. 'Rogue' Evasive Maneuvering EM-702: 2 CONCORD, DED"]);
+  // Show duplicate stores lists each store's row, as before grouping existed.
+  const concord = names({ faction: 500006, showDuplicateStores: true });
+  assert.deepEqual(
+    concord.filter((name) => name.includes("Eifyr")),
+    ["CONCORD: Eifyr and Co. 'Rogue' Evasive Maneuvering EM-702", "DED: Eifyr and Co. 'Rogue' Evasive Maneuvering EM-702"],
+    "two stores with one economics keep a row each"
+  );
+  const unscoped = names({});
+  assert.ok(!unscoped.some((name) => /^(State Protectorate|CONCORD|DED): /.test(name)), unscoped.join("\n"));
+  // A faction without listed corporations, and ids no corporation has, list nothing.
+  for (const faction of [500004 + 1, 0, -3]) assert.deepEqual(names({ faction }), [], String(faction));
+  // A faction counts only listed corporations: without its LP store, Caldari Navy drops out.
+  db.prepare("UPDATE corporations SET has_lp_store=0 WHERE corp_id=1000035").run();
+  assert.ok(names({ faction: 500001 }).every((name) => name.startsWith("State Protectorate: ")));
+  db.prepare("UPDATE corporations SET has_lp_store=1 WHERE corp_id=1000035").run();
+
+  // canonicalOfferQuery's owner rules list the same rows: corp wins over faction, faction over a
+  // name search, and the discovery toggles do not change an owner-scoped list. A faction list
+  // keeps showDuplicateStores, which changes its rows; a corp list drops it, which does not.
+  const cases: Array<[string, OfferQuery]> = [
+    ["corp with a faction", { corp: 1000035, faction: 500004 }],
+    ["corp with duplicate stores", { corp: 1000137, showDuplicateStores: true }],
+    ["faction with a name search and duplicate stores", { faction: 500006, corpSearch: "Federation", showDuplicateStores: true }],
+    ["faction with duplicate stores", { faction: 500001, showDuplicateStores: true }],
+    ["faction scope with discovery toggles", { faction: 500001, hideNoSecurity: true, includeFW: false, includeSpecial: false }]
+  ];
+  for (const [label, query] of cases) {
+    const canonical = canonicalOfferQuery({ ...requestDefaults, ...query });
+    const listed = fullListing(db, { ...requestDefaults, ...query });
+    assert.equal(fullListing(db, canonical), listed, label);
+    assert.notEqual(listed, "[]", label);
+  }
+  for (const faction of [500001, 500006]) {
+    assert.notEqual(
+      fullListing(db, { ...requestDefaults, faction, showDuplicateStores: true }),
+      fullListing(db, { ...requestDefaults, faction }),
+      `faction ${faction}: showDuplicateStores changes the list`
+    );
+  }
 
   db.close();
 });

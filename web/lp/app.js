@@ -1,17 +1,20 @@
 import {
   cargoFlag,
-  corpSearchStatus,
+  corpListFromResponse,
   DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
   effectiveLpPerHour,
+  factionOptionLabel,
   formatDailyVolume,
   initiallyExpandedKey,
   isNoValue,
-  matchCorpSearch,
+  matchOwnerSearch,
   offerIskPerLp,
   offerRoi,
   offerRowKey,
-  resolveLinkedCorp
+  ownerPickerEntries,
+  ownerSearchStatus,
+  resolveLinkedOwner
 } from "./ui-model.js";
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { debounce } from "/shared/utils.js";
@@ -25,6 +28,7 @@ import { createRowCache, loadCachedThenNetwork } from "./row-cache.js";
 const controls = [
   "search",
   "corp",
+  "faction",
   "maxRiskTier",
   "level5Missions",
   "basis",
@@ -77,6 +81,9 @@ const rowsCacheMaxSize = 2_000_000;
 const filtersCollapsedKey = "filtersCollapsed";
 let corpOptions = [];
 let corpById = new Map();
+// The /api/corps factions: [] until /api/corps answers (and after a failed load), null when
+// the body had no factions field (the box then offers corporations only).
+let factionOptions = [];
 // "loading" until /api/corps answers, then "loaded" or "failed".
 let corpListState = "loading";
 let rowsRequestSeq = 0;
@@ -207,21 +214,36 @@ function corpDisplayName(corp) {
   return corp?.name || "";
 }
 
-function setCorpOptions(rows) {
+// `factions` is null when /api/corps sent none: the box then offers corporations only.
+function setCorpOptions(rows, factions) {
   corpOptions = Array.isArray(rows) ? rows : [];
   corpById = new Map(corpOptions.map((corp) => [String(corp.corp_id), corp]));
+  factionOptions = Array.isArray(factions) ? factions : null;
+
+  const corpNames = new Set(corpOptions.map((corp) => corpDisplayName(corp).toLowerCase()));
+  for (const faction of factionOptions ?? []) {
+    if (corpNames.has(faction.name.toLowerCase())) {
+      console.warn(`LP faction ${faction.name} has the name of a corporation: that text picks the corporation`);
+    }
+  }
 
   const list = $("corpOptions");
   if (list) {
     list.textContent = "";
-    for (const corp of corpOptions) {
+    for (const { corp, faction } of ownerPickerEntries(corpOptions, factionOptions)) {
       const option = document.createElement("option");
-      // value is the picker text (what matchCorpSearch matches on). Do NOT set a
+      // value is the picker text (what matchOwnerSearch matches on). Do NOT set a
       // separate `label`: Chrome renders the value but Firefox renders the label, so
       // a corp_id label showed raw ids in the Firefox dropdown. textContent mirrors
-      // the value as the cross-browser display fallback.
-      option.value = corpDisplayName(corp);
-      option.textContent = corpDisplayName(corp);
+      // the value as the cross-browser display fallback; a faction's starts with the
+      // same name and adds "(Faction, N corporations)", so both browsers show the name.
+      if (corp) {
+        option.value = corpDisplayName(corp);
+        option.textContent = corpDisplayName(corp);
+      } else {
+        option.value = faction.name;
+        option.textContent = factionOptionLabel(faction);
+      }
       list.append(option);
     }
   }
@@ -230,13 +252,11 @@ function setCorpOptions(rows) {
 }
 
 async function loadCorpOptions() {
-  let rows;
+  let corpList;
   try {
     const response = await apiFetch("/lp/api/corps");
     if (!response.ok) throw responseError(response, "Corporations");
-    const data = await response.json();
-    if (!Array.isArray(data?.rows)) throw new Error("Corporations response has no rows array");
-    rows = data.rows;
+    corpList = corpListFromResponse(await response.json());
   } catch (error) {
     // Typed corp text can then never resolve, and a corp id from the link cannot be named;
     // the note under the box says so.
@@ -248,7 +268,10 @@ async function loadCorpOptions() {
   // Outside the try: an error while rendering the list is a bug in this page, not a failed
   // load, and must surface as itself.
   corpListState = "loaded";
-  setCorpOptions(rows);
+  if (corpList.factions === null) {
+    console.warn("LP corporation list has no factions (a response cached before factions existed); the box offers corporations only");
+  }
+  setCorpOptions(corpList.corps, corpList.factions);
 }
 
 // Re-check the corporation filter once the list state changes: typed text is matched
@@ -258,37 +281,43 @@ function syncCorpSelection() {
   return $("corpSearch")?.value.trim() ? resolveCorpSelection() : syncCorpSearchFromId();
 }
 
-// The box is empty: show the corp id from the link by name, or say in the note why it
-// cannot be named (resolveLinkedCorp). Returns true when the id was dropped.
+// The box is empty: show the corp or faction id from the link by name, or say in the note
+// why it cannot be named (resolveLinkedOwner; a corp id wins over a faction id). Returns
+// true when an id was dropped.
 function syncCorpSearchFromId() {
   const corpInput = $("corp");
+  const factionInput = $("faction");
   const corpSearch = $("corpSearch");
-  if (!corpInput || !corpSearch) return false;
-  const linked = resolveLinkedCorp(corpOptions, corpInput.value, corpListState);
-  const changed = linked.corpId !== corpInput.value;
+  if (!corpInput || !factionInput || !corpSearch) return false;
+  const linked = resolveLinkedOwner(corpOptions, factionOptions, corpInput.value, factionInput.value, corpListState);
+  const changed = linked.corpId !== corpInput.value || linked.factionId !== factionInput.value;
   corpInput.value = linked.corpId;
+  factionInput.value = linked.factionId;
   if (linked.text || document.activeElement !== corpSearch) corpSearch.value = linked.text;
   renderCorpSearchStatus(linked.status);
   return changed;
 }
 
-// Map the corporation box text to the hidden corp id. Only text naming exactly one
-// corporation filters, and when it is not that corporation's full name the note says which
-// one is shown. For anything else the corp id is cleared (so the URL and the rows are the
-// all-corporations view) and the box is marked with a note that says what was typed and
-// that it matched nothing or several corporations.
+// Map the corporation box text to the hidden corp or faction id (never both). Only text
+// naming exactly one corporation or faction filters; when it is not that corporation's full
+// name, or it names a faction, the note says what is shown. For anything else both ids are
+// cleared (so the URL and the rows are the all-corporations view) and the box is marked with
+// a note that says what was typed and that it matched nothing or several.
 function resolveCorpSelection() {
   const corpInput = $("corp");
+  const factionInput = $("faction");
   const corpSearch = $("corpSearch");
-  if (!corpInput || !corpSearch) return false;
+  if (!corpInput || !factionInput || !corpSearch) return false;
   const previousCorpId = corpInput.value;
-  const match = matchCorpSearch(corpOptions, corpSearch.value);
+  const previousFactionId = factionInput.value;
+  const match = matchOwnerSearch(corpOptions, factionOptions, corpSearch.value);
   corpInput.value = match.corp ? String(match.corp.corp_id) : "";
-  renderCorpSearchStatus(corpSearchStatus(match, corpListState));
-  return corpInput.value !== previousCorpId;
+  factionInput.value = match.faction ? String(match.faction.faction_id) : "";
+  renderCorpSearchStatus(ownerSearchStatus(match, corpListState));
+  return corpInput.value !== previousCorpId || factionInput.value !== previousFactionId;
 }
 
-// status: { tone: "warn" | "info", text } or null (corpSearchStatus, resolveLinkedCorp).
+// status: { tone: "warn" | "info", text } or null (ownerSearchStatus, resolveLinkedOwner).
 // Only a warning marks the box invalid.
 function renderCorpSearchStatus(status) {
   const corpSearch = $("corpSearch");

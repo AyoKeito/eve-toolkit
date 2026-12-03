@@ -115,6 +115,9 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     n: int(first(query.n)),
     basis: basis(first(query.basis)),
     corp: int(first(query.corp)),
+    // Read exactly like corp: text is ignored, a number is floored, and an id no listed
+    // corporation has (0, negative, unknown) filters to no rows.
+    faction: int(first(query.faction)),
     minLp: int(first(query.minLp)),
     maxRiskTier: risk(first(query.maxRiskTier)) ?? "NULLSEC",
     minVolume: num(first(query.minVolume)) ?? 0,
@@ -168,12 +171,12 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * The corporation scope that relaxes the discovery filters (offer-list buildCoreFilterClauses
- * corpScoped): a corp id, or a corporation name search. A new owner filter that also relaxes
- * them belongs here.
+ * The owner scope that relaxes the discovery filters (offer-list buildCoreFilterClauses
+ * corpScoped): a corp id, a faction id, or a corporation name search. A new owner filter that
+ * also relaxes them belongs here.
  */
 function ownerScoped(query: OfferQuery): boolean {
-  return query.corp !== undefined || query.corpSearch !== undefined;
+  return query.corp !== undefined || query.faction !== undefined || query.corpSearch !== undefined;
 }
 
 /**
@@ -242,10 +245,12 @@ function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
  * | minLp                         | 0 or less dropped (lp_cost is never negative)                         |
  * | sortBy                        | offer-sort canonicalSortBy (basis default, rank = instant, ...)       |
  * | search                        | canonicalSearch                                                       |
+ * | corp, faction, corpSearch     | one owner filter at a time, as offer-list applies them: corp wins     |
+ * |                               | over faction, faction over corpSearch; the losers are dropped         |
  * | corpSearch                    | trimmed and ASCII lower-cased (SQL LIKE folds ASCII case only, and    |
- * |                               | the JS filter lower-cases both sides); empty, or a corp id given,     |
- * |                               | drops it (the corp id wins in offer-list)                             |
- * | showDuplicateStores           | dropped when a corp id is given (corp lists never group)              |
+ * |                               | the JS filter lower-cases both sides); empty drops it                 |
+ * | showDuplicateStores           | dropped when a corp id is given (a corp list never groups); kept with |
+ * |                               | a faction id, whose list groups like the full list                    |
  * | includeFW, includeSpecial,    | defaults when the query is owner-scoped (ownerScoped): an owner scope |
  * | hideNoSecurity                | shows that owner's full catalog whatever they say                     |
  *
@@ -264,8 +269,9 @@ export function canonicalOfferQuery(query: OfferQuery): OfferQuery {
 
   out.sortBy = canonicalSortBy(out.sortBy, out.basis ?? "best");
   out.search = canonicalSearch(out.search);
+  if (out.corp !== undefined) out.faction = undefined;
   const corpNeedle = out.corpSearch?.trim().replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
-  out.corpSearch = out.corp === undefined && corpNeedle ? corpNeedle : undefined;
+  out.corpSearch = out.corp === undefined && out.faction === undefined && corpNeedle ? corpNeedle : undefined;
   if (out.corp !== undefined) out.showDuplicateStores = undefined;
   if (ownerScoped(out)) {
     out.includeFW = undefined;

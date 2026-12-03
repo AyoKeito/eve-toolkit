@@ -12,8 +12,9 @@ import type { Db } from "../db.js";
  *   (absent) blueprints looked for blueprintTypeID/typeID, which CCP's JSONL does not carry, so
  *            blueprint_products and blueprint_materials stayed empty.
  *   2        blueprints read their id from `_key`.
+ *   3        factions.jsonl into the factions table (faction names for the LP faction filter).
  */
-export const sdeImporterVersion = 2;
+export const sdeImporterVersion = 3;
 
 export interface SdeImportRecord {
   buildNumber: number | null;

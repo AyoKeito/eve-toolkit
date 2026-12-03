@@ -129,7 +129,17 @@ const realBlueprintRows = [
   {"_key": 947, "activities": {"copying": {"time": 4800}, "manufacturing": {"products": [{"quantity": 1, "typeID": 600}], "skills": [{"level": 1, "typeID": 3380}], "time": 6000}, "research_material": {"time": 2100}, "research_time": {"time": 2100}}, "maxProductionLimit": 30}
 ];
 
-function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows): ZipEntry[] {
+// factions.jsonl rows of the fixture corporations' factions, without descriptions and logos.
+// Nugoeihuvi and Caldari Navy are Caldari State, Sisters of EVE is Servant Sisters of EVE,
+// Outer Ring Excavations and Frostline Laboratories are ORE; Doomheim has no faction.
+const realFactionRows = [
+  {"_key": 500001, "corporationID": 1000035, "iconID": 1439, "memberRaces": [1], "militiaCorporationID": 1000180, "name": {"de": "Caldari State", "en": "Caldari State"}, "sizeFactor": 5.0, "solarSystemID": 30000145, "uniqueName": true},
+  {"_key": 500004, "corporationID": 1000120, "iconID": 1441, "memberRaces": [8], "militiaCorporationID": 1000181, "name": {"de": "Gallente Federation", "en": "Gallente Federation"}, "sizeFactor": 5.0, "solarSystemID": 30004993, "uniqueName": true},
+  {"_key": 500014, "corporationID": 1000129, "iconID": 1720, "memberRaces": [8], "name": {"de": "ORE", "en": "ORE"}, "sizeFactor": 3.0, "solarSystemID": 30004504, "uniqueName": true},
+  {"_key": 500016, "corporationID": 1000130, "iconID": 1004, "memberRaces": [1, 2, 4, 8], "name": {"de": "Servant Sisters of EVE", "en": "Servant Sisters of EVE"}, "sizeFactor": 3.0, "solarSystemID": 30001978, "uniqueName": true}
+];
+
+function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRows: unknown[] = realFactionRows): ZipEntry[] {
   return [
     { name: "_sde.jsonl", rows: [{"_key": "sde", "buildNumber": 3772124, "releaseDate": "2026-12-02T11:06:48Z"}] },
     {
@@ -259,6 +269,7 @@ function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows): ZipEntry[
         {"_key": 24, "displayName": "New security division", "internalName": "Security", "leaderTypeName": {"de": "Kommandeur", "en": "Commander"}, "name": {"de": "Sicherheit", "en": "Security"}}
       ]
     },
+    { name: "factions.jsonl", rows: factionRows },
     { name: "blueprints.jsonl", rows: blueprintRows }
   ];
 }
@@ -323,6 +334,7 @@ test("importSde imports real CCP JSONL SDE rows into normalized app tables", asy
     systems: 9,
     stations: 8,
     corporations: 6,
+    factions: 4,
     blueprints: 4,
     regions: 7,
     constellations: 1,
@@ -484,23 +496,103 @@ test("importSde imports real CCP JSONL SDE rows into normalized app tables", asy
   assert.equal(metadata.importerVersion, sdeImporterVersion);
   assert.equal(metadata.counts.blueprints, 4);
 
+  // Faction names from factions.jsonl, in the same import as the corporations' faction ids.
+  assert.deepEqual(db.prepare("SELECT faction_id, name FROM factions ORDER BY faction_id").all(), [
+    { faction_id: 500001, name: "Caldari State" },
+    { faction_id: 500004, name: "Gallente Federation" },
+    { faction_id: 500014, name: "ORE" },
+    { faction_id: 500016, name: "Servant Sisters of EVE" }
+  ]);
+  assert.deepEqual(
+    db.prepare("SELECT corp_id, faction_id FROM corporations WHERE corp_id IN (1000035, 1000017, 1000130, 1000129, 1000001) ORDER BY corp_id").all(),
+    [
+      { corp_id: 1000001, faction_id: null },
+      { corp_id: 1000017, faction_id: 500001 },
+      { corp_id: 1000035, faction_id: 500001 },
+      { corp_id: 1000129, faction_id: 500014 },
+      { corp_id: 1000130, faction_id: 500016 }
+    ]
+  );
+
   db.close();
 });
 
-async function assertImportRejectedUntouched(blueprintRows: unknown[], message: RegExp): Promise<void> {
-  const archivePath = writeArchive("eve-sde-import-reject-", realSdeEntries(blueprintRows));
+test("importSde refuses an SDE without factions.jsonl, or with an empty one, and names the file", async () => {
+  await assertEntriesRejectedUntouched(
+    realSdeEntries().filter((entry) => entry.name !== "factions.jsonl"),
+    /SDE archive member not found: factions\.jsonl/
+  );
+  await assertEntriesRejectedUntouched(realSdeEntries(realBlueprintRows, []), /factions\.jsonl has no rows/);
+});
+
+test("importSde refuses a faction it cannot name instead of importing a placeholder", async () => {
+  const [caldariState, ...others] = realFactionRows;
+  // The English name moved: the row still has a name object, without "en".
+  const withoutEnglish = { ...caldariState, name: { de: caldariState.name.de } };
+  await assertEntriesRejectedUntouched(
+    realSdeEntries(realBlueprintRows, [withoutEnglish, ...others]),
+    /factions\.jsonl: faction 500001 has no English name \(name\.en\)/
+  );
+  await assertEntriesRejectedUntouched(
+    realSdeEntries(realBlueprintRows, [{ ...caldariState, _key: "500001" }, ...others]),
+    /factions\.jsonl: no positive integer _key/
+  );
+  await assertEntriesRejectedUntouched(
+    realSdeEntries(realBlueprintRows, [caldariState, ...others, caldariState]),
+    /factions\.jsonl: faction 500001 appears more than once/
+  );
+});
+
+test("importSde keeps a listed corporation whose faction has no name and logs it once", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  // Servant Sisters of EVE (500016) missing from factions.jsonl: Sisters of EVE points at it.
+  const archivePath = writeArchive(
+    "eve-sde-import-unnamed-faction-",
+    realSdeEntries(realBlueprintRows, realFactionRows.filter((row) => row._key !== 500016))
+  );
+  const db = new Database(":memory:");
+  migrate(db);
+
+  const summary = await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+
+  assert.equal(summary.factions, 3);
+  const unnamed = warnings
+    .filter((line) => line.includes('"corporations_without_faction_name"'))
+    .map((line) => JSON.parse(line) as { count: number; corporations: unknown[] });
+  assert.equal(unnamed.length, 1, "one log line per import");
+  assert.deepEqual(unnamed[0].corporations, [{ corp_id: 1000130, faction_id: 500016 }]);
+  assert.deepEqual(
+    db.prepare("SELECT has_lp_store, has_earnable_lp_source, faction_id FROM corporations WHERE corp_id=1000130").get(),
+    { has_lp_store: 1, has_earnable_lp_source: 1, faction_id: 500016 },
+    "the corporation is still listed"
+  );
+  db.close();
+});
+
+async function assertEntriesRejectedUntouched(entries: ZipEntry[], message: RegExp): Promise<void> {
+  const archivePath = writeArchive("eve-sde-import-reject-", entries);
   const db = new Database(":memory:");
   migrate(db);
   db.prepare("INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity) VALUES (681, 165, 1)").run();
   db.prepare("INSERT INTO blueprint_materials(blueprint_type_id, material_type_id, quantity) VALUES (681, 38, 86)").run();
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State')").run();
   const before = blueprintTableRows(db);
 
   await assert.rejects(importSde(db, { archivePath, archiveUrl: "file://fixture.zip" }), message);
 
   assert.deepEqual(blueprintTableRows(db), before, "blueprint tables must be untouched");
+  assert.deepEqual(db.prepare("SELECT * FROM factions").all(), [{ faction_id: 500001, name: "Caldari State" }], "factions untouched");
   assert.equal(db.prepare("SELECT COUNT(*) FROM types").pluck().get(), 0, "nothing else may be written either");
+  assert.equal(db.prepare("SELECT COUNT(*) FROM corporations").pluck().get(), 0);
   assert.equal(db.prepare("SELECT COUNT(*) FROM source_imports").pluck().get(), 0);
   db.close();
+}
+
+async function assertImportRejectedUntouched(blueprintRows: unknown[], message: RegExp): Promise<void> {
+  await assertEntriesRejectedUntouched(realSdeEntries(blueprintRows), message);
 }
 
 test("importSde refuses a non-empty blueprints.jsonl that yields no recipe, leaving the database untouched", async () => {
@@ -579,6 +671,7 @@ test("importSde with empty blueprints.jsonl does not delete existing blueprint d
       { name: "mapSolarSystems.jsonl", rows: [] },
       { name: "npcStations.jsonl", rows: [] },
       { name: "npcCorporations.jsonl", rows: [] },
+      { name: "factions.jsonl", rows: realFactionRows },
       { name: "blueprints.jsonl", rows: [] },
       { name: "mapRegions.jsonl", rows: [] },
       { name: "mapConstellations.jsonl", rows: [] },
@@ -668,7 +761,7 @@ test("reimportSdeIfImporterChanged heals a database imported by the v1 importer,
   createLegacyBpManufacture(db);
   recordV1Import(db);
   assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: null });
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 2/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 3/);
   assert.equal(readComputeDirty(db), null);
 
   const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
@@ -684,6 +777,41 @@ test("reimportSdeIfImporterChanged heals a database imported by the v1 importer,
   assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
   assert.equal(recomputeAndPersist(db), 0, "recompute runs again once the import is current");
 
+  assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
+  db.close();
+});
+
+test("a database imported by importer version 2 re-imports once on start and gets its faction names", async () => {
+  const cacheDir = path.dirname(
+    writeArchive("eve-sde-upgrade-v2-", realSdeEntries(), "eve-online-static-data-3772124-jsonl.zip")
+  );
+  const db = new Database(":memory:");
+  migrate(db);
+  // Production after the blueprint fix: importer version 2, recipes imported, no factions table rows.
+  db.prepare(`
+    INSERT INTO source_imports(source, build_number, release_date, archive_url, imported_at, metadata_json)
+    VALUES ('ccp-jsonl-sde', 3772124, '2026-12-02T11:06:48Z',
+      'https://developers.eveonline.com/static-data/tranquility/eve-online-static-data-3772124-jsonl.zip',
+      '2026-12-03T17:20:11.402Z', ?)
+  `).run(
+    JSON.stringify({
+      _key: "sde",
+      buildNumber: 3772124,
+      releaseDate: "2026-12-02T11:06:48Z",
+      importerVersion: 2,
+      counts: { types: 53959, systems: 8490, stations: 5211, corporations: 283, blueprints: 4886, regions: 114, constellations: 1184, agentTypes: 13, corpDivisions: 10, agents: 10966 }
+    })
+  );
+  assert.equal(db.prepare("SELECT COUNT(*) FROM factions").pluck().get(), 0);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 2, the current importer is version 3/);
+
+  const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
+
+  assert.equal(upgrade?.previousImporterVersion, 2);
+  assert.equal(upgrade?.summary.factions, 4);
+  assert.equal(db.prepare("SELECT name FROM factions WHERE faction_id=500001").pluck().get(), "Caldari State");
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: 3 });
+  assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
   assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
   db.close();
 });

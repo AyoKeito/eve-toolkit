@@ -70,6 +70,7 @@ export function normalizeOfferQuery(query: OfferQuery): Record<string, string | 
   if (query.n !== undefined && query.n !== 100) out.n = query.n;
   if (query.basis !== undefined && query.basis !== "best") out.basis = query.basis;
   if (query.corp !== undefined) out.corp = query.corp;
+  if (query.faction !== undefined) out.faction = query.faction;
   if (query.minLp !== undefined) out.minLp = query.minLp;
   if (query.maxRiskTier !== undefined && query.maxRiskTier !== "NULLSEC") out.maxRiskTier = query.maxRiskTier;
   if (query.minVolume !== undefined && query.minVolume !== 0) out.minVolume = query.minVolume;
@@ -377,16 +378,47 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
   });
 }
 
-export function canonicalCorps(db: Db): { rows: unknown[] } {
-  return {
-    rows: db.prepare(`
-      SELECT corp_id, name, risk_tier, COALESCE(NULLIF(access_risk_tier, ''), risk_tier) AS access_risk_tier, lp_source_tier
-      FROM corporations
-      WHERE has_lp_store=1
-        AND has_earnable_lp_source=1
-      ORDER BY name COLLATE NOCASE ASC, corp_id ASC
-    `).all()
-  };
+/** A /api/corps faction entry: a faction with at least one listed corporation. */
+export interface CorpPickerFaction {
+  faction_id: number;
+  name: string;
+  /** How many of the listed corporations (the body's rows) belong to the faction. */
+  corp_count: number;
+  /** Their corp ids, ascending: the page resolves a one-corporation faction to its corporation. */
+  corp_ids: number[];
+}
+
+/**
+ * The /api/corps body. `rows`: the listed corporations, those with an LP store and an earnable
+ * LP source, by name. `factions`: one entry per faction of those corporations, by name; the
+ * offers `faction` filter (offer-list buildCoreFilterClauses) takes the same corporations. A
+ * listed corporation whose faction has no factions row (none in build 3772124) is in rows and in
+ * no faction entry; the SDE import logs it.
+ */
+export function canonicalCorps(db: Db): { rows: unknown[]; factions: CorpPickerFaction[] } {
+  const rows = db.prepare(`
+    SELECT corp_id, name, risk_tier, COALESCE(NULLIF(access_risk_tier, ''), risk_tier) AS access_risk_tier, lp_source_tier
+    FROM corporations
+    WHERE has_lp_store=1
+      AND has_earnable_lp_source=1
+    ORDER BY name COLLATE NOCASE ASC, corp_id ASC
+  `).all();
+  const memberships = db.prepare(`
+    SELECT f.faction_id, f.name, c.corp_id
+    FROM corporations c
+    JOIN factions f ON f.faction_id=c.faction_id
+    WHERE c.has_lp_store=1
+      AND c.has_earnable_lp_source=1
+    ORDER BY f.name COLLATE NOCASE ASC, f.faction_id ASC, c.corp_id ASC
+  `).all() as Array<{ faction_id: number; name: string; corp_id: number }>;
+  const factions = new Map<number, CorpPickerFaction>();
+  for (const { faction_id, name, corp_id } of memberships) {
+    const entry = factions.get(faction_id) ?? { faction_id, name, corp_count: 0, corp_ids: [] };
+    entry.corp_ids.push(corp_id);
+    entry.corp_count = entry.corp_ids.length;
+    factions.set(faction_id, entry);
+  }
+  return { rows, factions: [...factions.values()] };
 }
 
 function buildResponseRecord(

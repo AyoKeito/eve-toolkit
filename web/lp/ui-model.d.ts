@@ -172,13 +172,26 @@ export interface CorpOption {
   lp_source_tier?: string;
 }
 
+/** A /api/corps faction entry (server/src/lib/response-materialize.ts CorpPickerFaction). */
+export interface FactionOption {
+  faction_id: number;
+  name: string;
+  corp_count: number;
+  corp_ids: number[];
+}
+
 export type ValuationBasis = "instantSell" | "patientSell" | "best";
 
-export interface CorpSearchMatch {
+/** At most one of corp and faction is set, and only when state is "resolved". */
+export interface OwnerSearchMatch {
   state: "empty" | "resolved" | "none" | "several";
   text: string;
   corp: CorpOption | null;
-  matches: CorpOption[];
+  faction: FactionOption | null;
+  corpMatches: CorpOption[];
+  factionMatches: FactionOption[];
+  /** False when no faction list was given (null): the text was matched against corporations only. */
+  factionsSearched: boolean;
 }
 
 export type CorpListState = "loaded" | "loading" | "failed";
@@ -198,6 +211,25 @@ export interface LinkedCorp {
   status: CorpSearchStatus | null;
 }
 
+export interface LinkedFaction {
+  /** The faction id to apply ("" for none). */
+  factionId: string;
+  /** The corporation box text ("" leaves the box empty). */
+  text: string;
+  status: CorpSearchStatus | null;
+}
+
+/** At most one of corpId and factionId is set. */
+export interface LinkedOwner extends LinkedCorp {
+  factionId: string;
+}
+
+export interface CorpList {
+  corps: CorpOption[];
+  /** null when the /api/corps body has no factions field. */
+  factions: FactionOption[] | null;
+}
+
 export interface HealthRefreshInput {
   hidden: boolean;
   inFlight: boolean;
@@ -209,13 +241,36 @@ export interface HealthRefreshInput {
 export const DEFAULT_LP_PER_HOUR: number;
 export function effectiveLpPerHour(value: string | number | null | undefined): number;
 export function accessTierLabel(tier: string | null | undefined): "Highsec" | "Lowsec" | "Nullsec" | "Unknown";
-export function matchCorpSearch(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpSearchMatch;
-export function corpSearchStatus(match: CorpSearchMatch | null | undefined, listState?: CorpListState): CorpSearchStatus | null;
+export function matchOwnerSearch(
+  corps: CorpOption[] | null | undefined,
+  factions: FactionOption[] | null | undefined,
+  value: string | null | undefined
+): OwnerSearchMatch;
+export function ownerSearchStatus(match: OwnerSearchMatch | null | undefined, listState?: CorpListState): CorpSearchStatus | null;
+export function ownerPickerEntries(
+  corps: CorpOption[] | null | undefined,
+  factions: FactionOption[] | null | undefined
+): Array<{ corp: CorpOption; faction?: undefined } | { corp?: undefined; faction: FactionOption }>;
+export function factionSelectionNote(faction: FactionOption): string;
+export function factionOptionLabel(faction: FactionOption): string;
 export function resolveLinkedCorp(
   options: CorpOption[] | null | undefined,
   corpId: string | number | null | undefined,
   listState?: CorpListState
 ): LinkedCorp;
+export function resolveLinkedFaction(
+  factions: FactionOption[] | null | undefined,
+  factionId: string | number | null | undefined,
+  listState?: CorpListState
+): LinkedFaction;
+export function resolveLinkedOwner(
+  corps: CorpOption[] | null | undefined,
+  factions: FactionOption[] | null | undefined,
+  corpId: string | number | null | undefined,
+  factionId: string | number | null | undefined,
+  listState?: CorpListState
+): LinkedOwner;
+export function corpListFromResponse(data: unknown): CorpList;
 export function offerRowKey(row: { offer_id?: number | string }): string;
 export function initiallyExpandedKey(rows: OfferRow[] | null | undefined, userKey: string | null | undefined): string | null;
 export function healthRefreshAction(input: HealthRefreshInput): "skip" | "fetch" | "rerender";

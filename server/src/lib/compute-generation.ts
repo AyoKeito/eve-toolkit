@@ -21,7 +21,10 @@ import { prepareCached } from "./prepare-cache.js";
 // canonicalOfferQuery): equivalent queries (n=1000 and n=99999, acc=6 and acc=5, a facility
 // outside the manufacture modes, rank and instant, a search in another case) now share one key
 // and one ETag. v8 ETags were computed from the raw values, so none of them can match a v9 body.
-const responsePayloadVersion = 9;
+// Bumped 9 -> 10 for the faction filter: /api/corps gained `factions`, and the offers key gained
+// `faction` (corp wins over it, it wins over corpSearch). A v9 /api/corps body has no factions,
+// and its generation-only ETag would otherwise stay valid after the deploy.
+const responsePayloadVersion = 10;
 
 export interface ComputeDirtyMarker {
   seq: number;

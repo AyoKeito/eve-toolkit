@@ -355,6 +355,58 @@ test("canonicalOfferQuery folds the owner scope: corp wins over a name search, a
   assert.deepEqual([open.includeFW, open.hideNoSecurity, open.showDuplicateStores], [true, false, true]);
 });
 
+test("parseOfferQuery reads faction exactly as it reads corp", () => {
+  // Text is ignored (no filter), a number is floored, and 0, negative and unknown ids are kept
+  // as filters, which list no rows (no listed corporation has them).
+  for (const raw of ["500001", "500001.9", "5.00001e5", "abc", "", "0", "-3", "999999"]) {
+    const parsed = parseOfferQuery({ query: { faction: raw, corp: raw } } as never);
+    assert.equal(parsed.faction, parsed.corp, raw);
+  }
+  assert.equal(parseOfferQuery({ query: { faction: "500001.9" } } as never).faction, 500001);
+  assert.equal(parseOfferQuery({ query: { faction: "abc" } } as never).faction, undefined);
+  assert.equal(parseOfferQuery({ query: { faction: "-3" } } as never).faction, -3);
+  assert.equal(parseOfferQuery({ query: { faction: ["500003", "500001"] } } as never).faction, 500003);
+  assert.equal(parseOfferQuery({ query: {} } as never).faction, undefined);
+});
+
+test("canonicalOfferQuery keeps one owner filter: corp over faction, faction over a name search", () => {
+  const scoped = { showDuplicateStores: true, includeFW: true, includeSpecial: true, hideNoSecurity: false };
+  const faction = canonicalOfferQuery({ faction: 500001, corpSearch: "Navy", ...scoped });
+  assert.deepEqual(
+    [faction.faction, faction.corpSearch, faction.showDuplicateStores, faction.includeFW, faction.includeSpecial, faction.hideNoSecurity],
+    [500001, undefined, true, undefined, undefined, true],
+    "a faction drops the name search, keeps showDuplicateStores (its list groups), and relaxes the discovery toggles like a corp"
+  );
+  const corp = canonicalOfferQuery({ corp: 1000035, faction: 500004, corpSearch: "Navy", showDuplicateStores: true });
+  assert.deepEqual(
+    [corp.corp, corp.faction, corp.corpSearch, corp.showDuplicateStores],
+    [1000035, undefined, undefined, undefined],
+    "a corp drops the faction, the name search and showDuplicateStores (a corp list never groups)"
+  );
+
+  // Equivalent requests share one key, so one ETag and one computation.
+  assert.equal(listKey({ faction: "500001", corpSearch: "Navy", includeFW: "true" }), "/api/offers/top faction=500001");
+  assert.equal(
+    listKey({ faction: "500001", corpSearch: "Navy", showDuplicateStores: "1", includeFW: "true" }),
+    "/api/offers/top faction=500001&showDuplicateStores=true"
+  );
+  assert.equal(listKey({ faction: "500001.4" }), "/api/offers/top faction=500001");
+  assert.equal(listKey({ corp: "1000035", faction: "500004" }), listKey({ corp: "1000035" }));
+  assert.equal(listKey({ corp: "1000035", faction: "500004", corpSearch: "x" }), "/api/offers/top corp=1000035");
+  assert.equal(listKey({ corp: "1000035", showDuplicateStores: "1" }), "/api/offers/top corp=1000035");
+  assert.equal(listKey({ faction: "abc", corpSearch: "Navy" }), "/api/offers/top corpSearch=navy");
+  // Distinct factions, a faction against a corp of the same number, and a faction list with and
+  // without its duplicate stores keep distinct keys.
+  const keys = new Set([
+    listKey({ faction: "500001" }),
+    listKey({ faction: "500001", showDuplicateStores: "true" }),
+    listKey({ faction: "500004" }),
+    listKey({ corp: "500001" }),
+    listKey({})
+  ]);
+  assert.equal(keys.size, 5);
+});
+
 test("canonicalOfferDetailQuery keeps only the values an offer's numbers depend on", () => {
   const detail = canonicalOfferDetailQuery(
     parseOfferQuery({

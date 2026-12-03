@@ -7,23 +7,24 @@ import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { load as loadHtml } from "cheerio";
 import * as uiModel from "../../web/lp/ui-model.js";
+import type { CorpListState, CorpOption, FactionOption } from "../../web/lp/ui-model.js";
 import {
   accessTierLabel,
   classifyCloudflarePurge,
   classifyFetcherFreshness,
   classifyHealth,
   cargoFlag,
-  corpSearchStatus,
   DEFAULT_LP_PER_HOUR as CLIENT_DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
   effectiveLpPerHour,
   formatDailyVolume,
   healthRefreshAction,
   initiallyExpandedKey,
-  matchCorpSearch,
+  matchOwnerSearch,
   offerIskPerLp,
   offerRoi,
   offerRowKey,
+  ownerSearchStatus,
   resolveCorpOption,
   resolveLinkedCorp,
   selectLatestFetcherStatus,
@@ -606,25 +607,26 @@ const realCorpOptions = [
 ];
 
 test("corp text resolves only when it names one corporation, and reports none or several otherwise", () => {
-  assert.equal(matchCorpSearch(realCorpOptions, "caldari navy").corp?.corp_id, 1000035);
-  assert.equal(matchCorpSearch(realCorpOptions, "Thuk").corp?.corp_id, 1000160);
+  // No factions (null): the box matches corporations only, exactly as before factions existed.
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "caldari navy").corp?.corp_id, 1000035);
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "Thuk").corp?.corp_id, 1000160);
   // The start of a word in only one name.
-  assert.equal(matchCorpSearch(realCorpOptions, "Tribunal").corp?.corp_id, 1000033);
-  assert.equal(matchCorpSearch(realCorpOptions, "mix").corp?.corp_id, 1000160);
-  assert.equal(matchCorpSearch(realCorpOptions, "Funds Unl").corp?.corp_id, 1000028);
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "Tribunal").corp?.corp_id, 1000033);
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "mix").corp?.corp_id, 1000160);
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "Funds Unl").corp?.corp_id, 1000028);
   // Letters from inside a word resolve nothing. Before: "ke" (thuKKEr) and "nl" (UNLimited)
   // each silently loaded one corporation's full catalog.
   for (const fragment of ["ke", "nl", "ukk"]) {
-    const match = matchCorpSearch(realCorpOptions, fragment);
+    const match = matchOwnerSearch(realCorpOptions, null, fragment);
     assert.equal(match.state, "none", fragment);
     assert.equal(match.corp, null, fragment);
   }
-  assert.equal(matchCorpSearch(realCorpOptions, "  ").state, "empty");
+  assert.equal(matchOwnerSearch(realCorpOptions, null, "  ").state, "empty");
 
-  const caldari = matchCorpSearch(realCorpOptions, "Caldari");
+  const caldari = matchOwnerSearch(realCorpOptions, null, "Caldari");
   assert.equal(caldari.state, "several");
   assert.equal(caldari.corp, null);
-  assert.deepEqual(caldari.matches.map((corp) => corp.name), [
+  assert.deepEqual(caldari.corpMatches.map((corp) => corp.name), [
     "Caldari Business Tribunal",
     "Caldari Constructions",
     "Caldari Funds Unlimited",
@@ -632,39 +634,322 @@ test("corp text resolves only when it names one corporation, and reports none or
     "Caldari Provisions",
     "Caldari Steel"
   ]);
-  assert.deepEqual(corpSearchStatus(caldari), {
+  assert.deepEqual(ownerSearchStatus(caldari), {
     tone: "warn",
     text: '"Caldari" matches 6 corporations. Pick one from the list. Showing all corporations.'
   });
 
-  const navy = matchCorpSearch(realCorpOptions, "Navy");
+  const navy = matchOwnerSearch(realCorpOptions, null, "Navy");
   assert.equal(navy.state, "several");
-  assert.equal(navy.matches.length, 3);
+  assert.equal(navy.corpMatches.length, 3);
 
   for (const typed of ["Caldari Navi", "Amarr Empire", "ke"]) {
-    const match = matchCorpSearch(realCorpOptions, typed);
+    const match = matchOwnerSearch(realCorpOptions, null, typed);
     assert.equal(match.state, "none", typed);
-    assert.deepEqual(corpSearchStatus(match), { tone: "warn", text: `No corporation matches "${typed}". Showing all corporations.` });
+    assert.deepEqual(ownerSearchStatus(match), { tone: "warn", text: `No corporation matches "${typed}". Showing all corporations.` });
   }
 
   // Text that resolves without being the full name says which corporation is shown.
-  assert.deepEqual(corpSearchStatus(matchCorpSearch(realCorpOptions, "Thuk")), { tone: "info", text: "Showing only Thukker Mix." });
-  assert.deepEqual(corpSearchStatus(matchCorpSearch(realCorpOptions, "Tribunal")), {
+  assert.deepEqual(ownerSearchStatus(matchOwnerSearch(realCorpOptions, null, "Thuk")), { tone: "info", text: "Showing only Thukker Mix." });
+  assert.deepEqual(ownerSearchStatus(matchOwnerSearch(realCorpOptions, null, "Tribunal")), {
     tone: "info",
     text: "Showing only Caldari Business Tribunal."
   });
-  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "Caldari Navy")), null);
-  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "caldari navy")), null);
-  assert.equal(corpSearchStatus(matchCorpSearch(realCorpOptions, "")), null);
-  assert.deepEqual(corpSearchStatus(matchCorpSearch([], "Caldari"), "loading"), {
+  assert.equal(ownerSearchStatus(matchOwnerSearch(realCorpOptions, null, "Caldari Navy")), null);
+  assert.equal(ownerSearchStatus(matchOwnerSearch(realCorpOptions, null, "caldari navy")), null);
+  assert.equal(ownerSearchStatus(matchOwnerSearch(realCorpOptions, null, "")), null);
+  assert.deepEqual(ownerSearchStatus(matchOwnerSearch([], null, "Caldari"), "loading"), {
     tone: "warn",
     text: "Corporation list is still loading. Showing all corporations."
   });
-  assert.deepEqual(corpSearchStatus(matchCorpSearch([], "Caldari"), "failed"), {
+  assert.deepEqual(ownerSearchStatus(matchOwnerSearch([], null, "Caldari"), "failed"), {
     tone: "warn",
     text: "Corporation list failed to load. Showing all corporations."
   });
   assert.equal(resolveCorpOption(realCorpOptions, "Caldari"), null);
+});
+
+// The /api/corps body of a production copy on SDE build 3772124 (canonicalCorps after the
+// factions import): all 166 listed corporations and their 18 factions.
+const realCorpList = uiModel.corpListFromResponse(JSON.parse(fs.readFileSync(path.resolve("server/test/lp-corps-3772124.json"), "utf8")));
+const realOwnerCorps = realCorpList.corps;
+const realFactionOptions = realCorpList.factions ?? assert.fail("the build 3772124 body has factions");
+
+test("the real /api/corps fixture lists every corporation once, each in one faction", () => {
+  assert.equal(realOwnerCorps.length, 166);
+  assert.equal(realFactionOptions.length, 18);
+  const memberIds = realFactionOptions.flatMap((faction) => faction.corp_ids);
+  assert.equal(memberIds.length, 166);
+  assert.deepEqual(new Set(memberIds), new Set(realOwnerCorps.map((corp) => corp.corp_id)));
+  assert.equal(realFactionOptions.find((faction) => faction.name === "Caldari State")?.corp_count, 49);
+  // No corporation shares a name with a faction, so the exact-name tie has no real case.
+  const corpNames = new Set(realOwnerCorps.map((corp) => corp.name.toLowerCase()));
+  assert.deepEqual(realFactionOptions.filter((faction) => corpNames.has(faction.name.toLowerCase())), []);
+});
+
+test("the box resolves a faction by the same tiers as a corporation, and a corporation wins a tie", () => {
+  const owner = (text: string): string => {
+    const match = matchOwnerSearch(realOwnerCorps, realFactionOptions, text);
+    return match.corp ? `corp ${match.corp.corp_id}` : match.faction ? `faction ${match.faction.faction_id}` : match.state;
+  };
+  // Exact names.
+  assert.equal(owner("Caldari State"), "faction 500001");
+  assert.equal(owner("  caldari state "), "faction 500001");
+  assert.equal(owner("ORE"), "faction 500014");
+  assert.equal(owner("Caldari Navy"), "corp 1000035");
+  // An exact corporation name wins over a faction whose name it starts: "CONCORD" is the
+  // corporation; "Serpentis" is the faction's exact name, not a prefix of the two corporations.
+  assert.equal(owner("CONCORD"), "corp 1000125");
+  assert.equal(owner("Serpentis"), "faction 500020");
+  // Text that no corporation matches is matched against the factions alone, by name prefix,
+  // then word prefix.
+  assert.equal(owner("Caldari Sta"), "faction 500001");
+  assert.equal(owner("Gall"), "faction 500004");
+  assert.equal(owner("Nation"), "faction 500019");
+  assert.equal(owner("Thukker T"), "faction 500015");
+  // A corporation and a faction that match by the same tier count together.
+  assert.equal(owner("Thukker"), "several", "Thukker Mix and the two-corporation Thukker Tribe");
+  assert.equal(owner("Thukker M"), "corp 1000160");
+  // A tier with one corporation and the one-corporation faction it is the only member of
+  // resolves to the corporation: Mordu's Legion is all of Mordu's Legion Command, Blood Raiders
+  // all of Blood Raider Covenant.
+  assert.equal(owner("Mordu"), "corp 1000128");
+  assert.equal(owner("Legion"), "corp 1000128");
+  assert.equal(owner("Blood"), "corp 1000134");
+  assert.equal(owner("Raider"), "corp 1000134");
+  assert.equal(owner("Legion Command"), "faction 500018");
+  // Not when the faction has other corporations: Sisters of EVE is one of three in Servant
+  // Sisters of EVE, so a word both names start is several.
+  assert.equal(owner("of EVE"), "several");
+  // A fragment inside a word still resolves nothing.
+  assert.equal(owner("ukk"), "none");
+  assert.equal(owner("tate"), "none");
+});
+
+test("a faction never takes text from a corporation that matches it by a later tier", () => {
+  const match = (text: string) => matchOwnerSearch(realOwnerCorps, realFactionOptions, text);
+  const names = (owners: Array<{ name: string }>) => owners.map((owner) => owner.name);
+  // "eve" starts the EverMore faction's name but only a word of Sisters of EVE. The corporations
+  // pick the tier (the word tier here), and the factions are counted by that same tier, so
+  // EverMore and Servant Sisters of EVE stand beside Sisters of EVE. Before: "eve" applied the
+  // EverMore filter, and "san" the Sansha's Nation filter.
+  const eve = match("eve");
+  assert.equal(eve.state, "several");
+  assert.deepEqual(names(eve.corpMatches), ["Sisters of EVE"]);
+  assert.deepEqual(names(eve.factionMatches), ["EverMore", "Servant Sisters of EVE"]);
+  assert.deepEqual(ownerSearchStatus(eve), {
+    tone: "warn",
+    text: '"eve" matches 1 corporation and 2 factions. Pick one from the list. Showing all corporations.'
+  });
+  // "san": a word of The Sanctuary, the start of Sansha's Nation.
+  const san = match("san");
+  assert.equal(san.state, "several");
+  assert.deepEqual(names(san.corpMatches), ["The Sanctuary"]);
+  assert.deepEqual(names(san.factionMatches), ["Sansha's Nation"]);
+  // "angel" starts words of two corporations and stays several, with Angel Cartel counted
+  // beside them (before: the Angel Cartel filter). "an", "or" and "serv" likewise stay several
+  // instead of applying Angel Cartel, ORE and Servant Sisters of EVE.
+  const angel = match("angel");
+  assert.equal(angel.state, "several");
+  assert.deepEqual(names(angel.corpMatches), ["Guardian Angels", "Salvation Angels"]);
+  assert.deepEqual(names(angel.factionMatches), ["Angel Cartel"]);
+  for (const text of ["an", "or", "serv", "tribe"]) {
+    assert.equal(match(text).state, "several", text);
+    assert.equal(match(text).faction, null, text);
+  }
+  // A faction that matches only by a later tier than the corporations is not counted: six
+  // corporation names start with "Republic", and Minmatar Republic only has a word that does.
+  const republic = match("Republic");
+  assert.equal(republic.corpMatches.length, 6);
+  assert.deepEqual(republic.factionMatches, []);
+});
+
+// Every prefix of every listed corporation name and of every word in it, each running on to
+// the end of the name ("of eve" from Sisters of EVE).
+function corpNameTexts(corps: CorpOption[]): string[] {
+  const wordCharacter = /[\p{L}\p{N}]/u;
+  const texts = new Set<string>();
+  for (const corp of corps) {
+    const name = corp.name.toLowerCase();
+    for (let start = 0; start < name.length; start += 1) {
+      if (!wordCharacter.test(name[start]!) || (start > 0 && wordCharacter.test(name[start - 1]!))) continue;
+      for (let end = start + 1; end <= name.length; end += 1) {
+        const text = name.slice(start, end).trim();
+        if (text) texts.add(text);
+      }
+    }
+  }
+  return [...texts].sort();
+}
+
+test("on the real names, factions only add exact faction names and make one-corporation text several", () => {
+  const texts = corpNameTexts(realOwnerCorps);
+  assert.equal(texts.length, 3247);
+  const changes = new Map<string, number>();
+  for (const text of texts) {
+    // With no faction list the box matches corporations only, as it did before factions.
+    const before = matchOwnerSearch(realOwnerCorps, null, text);
+    const after = matchOwnerSearch(realOwnerCorps, realFactionOptions, text);
+    const exactFaction = after.faction !== null && after.faction.name.toLowerCase() === text;
+    // The corporations a text matches never change, so no text moves to another corporation.
+    if (!exactFaction) assert.deepEqual(after.corpMatches, before.corpMatches, text);
+    if (after.state === before.state && after.corp === before.corp) continue;
+    let change: string;
+    if (after.faction) {
+      // A faction takes text a corporation matches only when it is the faction's exact name.
+      assert.ok(exactFaction, `"${text}" moved from ${before.state} to the ${after.faction.name} faction`);
+      change = `exact name of ${after.faction.name}`;
+    } else {
+      // Otherwise text that named one corporation now also names a faction by the same tier.
+      assert.equal(before.state, "resolved", text);
+      assert.equal(after.state, "several", text);
+      change = `${before.corp?.name} or ${names(after.factionMatches)}`;
+    }
+    changes.set(change, (changes.get(change) ?? 0) + 1);
+  }
+  assert.deepEqual(Object.fromEntries(changes), {
+    "Rapid Assembly or CONCORD Assembly": 4,
+    "Caldari Steel or Caldari State": 2,
+    // Mordu's Legion Command is one corporation, but not this one.
+    "Syndicate Commerce or Mordu's Legion Command": 1,
+    "CONCORD or CONCORD Assembly": 4,
+    "Society of Conscious Thought or The Society of Conscious Thought": 32,
+    "Sisters of EVE or EverMore, Servant Sisters of EVE": 2,
+    "Garoun Investment Bank or Gallente Federation": 1,
+    "Guristas Production or Guristas Pirates": 1,
+    "Six Kin Development or Khanid Kingdom": 2,
+    "Urban Management or Ammatar Mandate": 1,
+    "Minmatar Mining Corporation or Minmatar Republic": 5,
+    "Sisters of EVE or Servant Sisters of EVE": 3,
+    "The Sanctuary or Sansha's Nation": 1,
+    "exact name of Serpentis": 1,
+    "Thukker Mix or Thukker Tribe": 5
+  });
+
+  function names(owners: Array<{ name: string }>): string {
+    return owners.map((owner) => owner.name).join(", ");
+  }
+});
+
+test("the note under the box counts both kinds of match and names the faction shown", () => {
+  const status = (text: string) => ownerSearchStatus(matchOwnerSearch(realOwnerCorps, realFactionOptions, text), "loaded");
+  assert.deepEqual(status("Caldari State"), { tone: "info", text: "Showing all 49 Caldari State corporations." });
+  assert.deepEqual(status("caldari sta"), { tone: "info", text: "Showing all 49 Caldari State corporations." });
+  assert.deepEqual(status("Legion Command"), { tone: "info", text: "Showing the 1 Mordu's Legion Command corporation." });
+  assert.deepEqual(status("Thukker"), {
+    tone: "warn",
+    text: '"Thukker" matches 1 corporation and 1 faction. Pick one from the list. Showing all corporations.'
+  });
+  assert.deepEqual(status("Caldari"), {
+    tone: "warn",
+    text: '"Caldari" matches 6 corporations and 1 faction. Pick one from the list. Showing all corporations.'
+  });
+  assert.deepEqual(status("Serpentis C"), { tone: "info", text: "Showing only Serpentis Corporation." });
+  assert.deepEqual(status("Amarr Emperor"), {
+    tone: "warn",
+    text: 'No corporation or faction matches "Amarr Emperor". Showing all corporations.'
+  });
+  assert.equal(status("Mordu's Legion"), null);
+  // Without factions the note says corporation, as before.
+  assert.deepEqual(ownerSearchStatus(matchOwnerSearch(realOwnerCorps, null, "Amarr Emperor"), "loaded"), {
+    tone: "warn",
+    text: 'No corporation matches "Amarr Emperor". Showing all corporations.'
+  });
+  assert.equal(matchOwnerSearch(realOwnerCorps, null, "Caldari State").state, "none");
+});
+
+test("a faction id from the link is named in the box, or the note says why it cannot be", () => {
+  const linked = (corps: CorpOption[], factions: FactionOption[] | null, corpId: string, factionId: string, state: CorpListState) =>
+    uiModel.resolveLinkedOwner(corps, factions, corpId, factionId, state);
+  // Loaded and listed: the name in the box, and the faction note.
+  assert.deepEqual(linked(realOwnerCorps, realFactionOptions, "", "500001", "loaded"), {
+    corpId: "",
+    factionId: "500001",
+    text: "Caldari State",
+    status: { tone: "info", text: "Showing all 49 Caldari State corporations." }
+  });
+  // Loading or failed: the id stays applied and the note names it.
+  assert.deepEqual(linked([], null, "", "500001", "loading"), {
+    corpId: "",
+    factionId: "500001",
+    text: "",
+    status: { tone: "info", text: "Showing faction ID 500001 from the link. Loading its name." }
+  });
+  assert.deepEqual(linked([], null, "", "500001", "failed"), {
+    corpId: "",
+    factionId: "500001",
+    text: "",
+    status: { tone: "warn", text: "Corporation list failed to load. Showing faction ID 500001 from the link." }
+  });
+  // A body cached before factions existed: the id stays applied, unnamed.
+  assert.deepEqual(linked(realOwnerCorps, null, "", "500001", "loaded"), {
+    corpId: "",
+    factionId: "500001",
+    text: "",
+    status: { tone: "warn", text: "Faction names did not load. Showing faction ID 500001 from the link." }
+  });
+  // Not in the list (500005, Jove Empire, has no LP store): dropped, so the rows, URL and
+  // box agree on all corporations.
+  assert.deepEqual(linked(realOwnerCorps, realFactionOptions, "", "500005", "loaded"), {
+    corpId: "",
+    factionId: "",
+    text: "",
+    status: { tone: "warn", text: "Faction ID 500005 from the link is not in the faction list. Showing all corporations." }
+  });
+  // corp and faction both in the link: the corp wins and the faction id is dropped, as on
+  // the server, whatever the list state.
+  for (const state of ["loading", "loaded", "failed"] as const) {
+    const both = linked(realOwnerCorps, realFactionOptions, "1000035", "500004", state);
+    assert.equal(both.corpId, "1000035", state);
+    assert.equal(both.factionId, "", state);
+  }
+  // An old corp-only link is unchanged.
+  assert.deepEqual(linked(realOwnerCorps, realFactionOptions, "1000035", "", "loaded"), {
+    corpId: "1000035",
+    factionId: "",
+    text: "Caldari Navy",
+    status: null
+  });
+  assert.deepEqual(linked(realOwnerCorps, realFactionOptions, "", "", "loaded"), { corpId: "", factionId: "", text: "", status: null });
+});
+
+test("a /api/corps body without factions offers corporations only; a malformed one is an error", () => {
+  assert.deepEqual(uiModel.corpListFromResponse({ rows: realCorpOptions }), { corps: realCorpOptions, factions: null });
+  assert.throws(() => uiModel.corpListFromResponse({ factions: [] }), /no rows array/);
+  assert.throws(() => uiModel.corpListFromResponse({ rows: realCorpOptions, factions: {} }), /factions is not an array/);
+  assert.throws(() => uiModel.corpListFromResponse({ rows: realCorpOptions, factions: null }), /factions is not an array/);
+  const [caldari] = realFactionOptions.filter((faction) => faction.faction_id === 500001);
+  for (const broken of [
+    { ...caldari, faction_id: "500001" },
+    { ...caldari, name: "" },
+    { ...caldari, corp_ids: undefined },
+    { ...caldari, corp_count: 48 }
+  ]) {
+    assert.throws(() => uiModel.corpListFromResponse({ rows: realCorpOptions, factions: [broken] }), /malformed faction entry/);
+  }
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  // Parsed inside the try, so a malformed body is a failed load; a body without factions warns.
+  assert.match(appJs, /try \{[\s\S]*?corpList = corpListFromResponse\(await response\.json\(\)\);\s*\} catch \(error\) \{/);
+  assert.match(appJs, /if \(corpList\.factions === null\) \{\s*console\.warn\(/);
+  assert.match(appJs, /setCorpOptions\(corpList\.corps, corpList\.factions\);/);
+});
+
+test("the suggestion list holds corporations and factions by name, a faction marked with its size", () => {
+  const entries = uiModel.ownerPickerEntries(
+    realOwnerCorps.filter((corp) => corp.name === "Thukker Mix" || corp.name === "CONCORD"),
+    realFactionOptions.filter((faction) => ["Thukker Tribe", "CONCORD Assembly", "ORE"].includes(faction.name))
+  );
+  assert.deepEqual(
+    entries.map((entry) => (entry.corp ? `corp ${entry.corp.name}` : `faction ${entry.faction.name}`)),
+    ["corp CONCORD", "faction CONCORD Assembly", "faction ORE", "corp Thukker Mix", "faction Thukker Tribe"]
+  );
+  // A corporation and a faction of the same name: the corporation first.
+  const tie = uiModel.ownerPickerEntries([{ corp_id: 1, name: "ORE" }], [{ faction_id: 2, name: "ORE", corp_count: 1, corp_ids: [1] }]);
+  assert.deepEqual(tie.map((entry) => (entry.corp ? "corp" : "faction")), ["corp", "faction"]);
+  const labels = realFactionOptions.filter((faction) => faction.name === "Caldari State" || faction.name === "ORE").map(uiModel.factionOptionLabel);
+  assert.deepEqual(labels, ["Caldari State (Faction, 49 corporations)", "ORE (Faction, 1 corporation)"]);
+  // A corporation tie on an exact name: the corporation is picked.
+  assert.equal(matchOwnerSearch([{ corp_id: 1, name: "ORE" }], [{ faction_id: 2, name: "ORE", corp_count: 1, corp_ids: [1] }], "ore").corp?.corp_id, 1);
 });
 
 test("a corp id from the link is named in the box, or the note says why it cannot be", () => {
@@ -695,8 +980,10 @@ test("a corp id from the link is named in the box, or the note says why it canno
 
   const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
   const sync = appJs.match(/function syncCorpSearchFromId\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
-  assert.match(sync, /const linked = resolveLinkedCorp\(corpOptions, corpInput\.value, corpListState\);/);
+  assert.match(sync, /const linked = resolveLinkedOwner\(corpOptions, factionOptions, corpInput\.value, factionInput\.value, corpListState\);/);
   assert.match(sync, /corpInput\.value = linked\.corpId;/);
+  assert.match(sync, /factionInput\.value = linked\.factionId;/);
+  assert.match(sync, /const changed = linked\.corpId !== corpInput\.value \|\| linked\.factionId !== factionInput\.value;/);
   assert.match(sync, /renderCorpSearchStatus\(linked\.status\);/);
   // Both outcomes of the corporation list re-check the filter and reload when the id changed.
   assert.equal(appJs.match(/if \(syncCorpSelection\(\)\) debouncedLoad\(\);/g)?.length, 2);
@@ -709,9 +996,11 @@ test("unresolved corp text is marked next to the box and leaves the corp id, URL
   assert.match(html, /<input id="corpSearch"[^>]*aria-describedby="corpSearchStatus"/);
   assert.match(html, /<\/label>\s*<p id="corpSearchStatus" class="field-status" role="status" aria-live="polite" hidden><\/p>/);
   const resolve = appJs.match(/function resolveCorpSelection\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
-  assert.match(resolve, /const match = matchCorpSearch\(corpOptions, corpSearch\.value\);/);
+  assert.match(resolve, /const match = matchOwnerSearch\(corpOptions, factionOptions, corpSearch\.value\);/);
   assert.match(resolve, /corpInput\.value = match\.corp \? String\(match\.corp\.corp_id\) : "";/);
-  assert.match(resolve, /renderCorpSearchStatus\(corpSearchStatus\(match, corpListState\)\);/);
+  assert.match(resolve, /factionInput\.value = match\.faction \? String\(match\.faction\.faction_id\) : "";/);
+  assert.match(resolve, /renderCorpSearchStatus\(ownerSearchStatus\(match, corpListState\)\);/);
+  assert.match(resolve, /return corpInput\.value !== previousCorpId \|\| factionInput\.value !== previousFactionId;/);
   // Only a warning marks the box invalid; an info note ("Showing only ...") does not.
   assert.match(appJs, /if \(status\?\.tone === "warn"\) corpSearch\.setAttribute\("aria-invalid", "true"\);/);
   assert.match(appJs, /note\.dataset\.tone = status\?\.tone \?\? "";/);

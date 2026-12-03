@@ -154,6 +154,15 @@ integer `typeID` and `quantity`, a `_key` that appears twice, or a `typeID` list
 blueprint's products or materials. A non-empty file that yields no recipe at all stops it too. A
 failed import changes no table.
 
+Faction names come from `factions.jsonl` (table `factions`: `faction_id` from `_key`, `name` from
+`name.en`), parsed before anything is written, like the blueprints. A missing or empty file stops
+the import with an error that names `factions.jsonl`, and so does a row without a positive integer
+`_key`, a `_key` that appears twice, or a row without `name.en`. A listed corporation whose
+`faction_id` has no row in `factions` stays listed and keeps its own filter; the import logs it
+once per run as a `corporations_without_faction_name` warning with each `corp_id` and
+`faction_id`, and that faction is left out of the `/api/corps` faction list. `/api/health` does
+not report it.
+
 Each import stores the importer version (`sdeImporterVersion` in
 `server/src/lib/sde-import-record.ts`) as `importerVersion` in its `source_imports` row. When a
 code change bumps that number, the app re-imports once on its next start, before it starts the
@@ -212,11 +221,28 @@ after deploying; the daily run afterwards only touches new contracts.
   (`canonicalOfferQuery` in `server/src/api/query.ts` lists the rules). Uncached computations
   are charged to the client by the time they take: 10 s a minute per client (an IPv6 client per
   /64). Past that the answer is `429 live_compute_rate_limited` with `Retry-After`.
+  Three parameters pick an owner, and only one applies: `corp=<corp_id>` beats
+  `faction=<faction_id>`, which beats the name search `corpSearch`; the others are dropped from
+  the cache key. `faction` lists the offers of every corporation in that faction that
+  `/api/corps` lists, and relaxes the discovery guardrails the way `corp` does (see below). It
+  is read like `corp`: text is ignored, a decimal is rounded down, and 0, a negative number or an
+  id no listed corporation has returns no rows. A faction list groups identical offers into one
+  row the way the full list does, counting only that faction's corporations: `store_count` is how
+  many of them sell the offer, `store_options` names them, and a store of another faction that
+  sells the same offer is in no group. `showDuplicateStores=true` lists every store's row
+  instead. A corporation list holds one store's rows, so `showDuplicateStores` does nothing there
+  and is dropped from its cache key. Faction lists are not precomputed. On a production copy
+  (2026-12-03) the first 100 Caldari State rows took 44 ms from `calc` and 112 ms with a live
+  parameter such as `acc=5`; they group 1,806 store rows from all 49 Caldari State corporations,
+  up to 49 in one row. With `showDuplicateStores=true` they took 9 ms and 82 ms and held 13
+  distinct offers.
 - `GET /api/offers/top.csv` — the same result as CSV.
 - `GET /api/offers/:id` — a full calculation breakdown.
-- `GET /api/corps` — corporation picker options.
+- `GET /api/corps` — corporation picker options: `rows`, one per listed corporation, and
+  `factions`, one per faction with at least one listed corporation (`faction_id`, `name`,
+  `corp_count` and `corp_ids`, sorted by name).
 - `GET /api/corp/:id` — one corporation plus its filtered rows; computed per request, so each
-  request spends from the same budget (2-7 ms on a production copy).
+  request spends from the same budget (2-7 ms on a production copy). It ignores `faction`.
 - `GET /api/agents` — one corporation's NPC mission agents (requires `corp`) joined to systems,
   stations, constellations, regions, and divisions.
 - `GET /api/contract-prices` — scam-filtered public-contract ask aggregates for contract-only
@@ -227,7 +253,8 @@ after deploying; the daily run afterwards only touches new contracts.
 - `GET /api/arcs` — arc summaries.
 - `GET /api/arcs/:id` — an ordered mission timeline for one arc.
 - `GET /api/health` — fetcher freshness, fetcher runs that skipped items (`fetcher_partial:<name>`),
-  database size, empty-table issues, the last database backup (`backup_failed`, `stale_backup`,
+  database size, empty-table issues (`empty_table:factions` until an SDE import by importer
+  version 3 or later), the last database backup (`backup_failed`, `stale_backup`,
   `backup_rotation_failed`), SDE metadata, the stored trending-fits result and its last refresh
   (`fits_trending`; issue `fits_trending_failed` when the last refresh failed, `fits_trending_missing`
   when a window still has no stored result 10 minutes after startup), and the in-memory response

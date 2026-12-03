@@ -119,6 +119,13 @@ export function migrate(db: Db): void {
       has_l4_l5_security_agent INTEGER NOT NULL DEFAULT 1
     );
 
+    -- Faction names from the SDE's factions.jsonl, for corporations.faction_id (the LP page's
+    -- faction filter). Filled by the SDE import from importer version 3 on.
+    CREATE TABLE IF NOT EXISTS factions(
+      faction_id INTEGER PRIMARY KEY,
+      name TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS source_imports(
       source TEXT PRIMARY KEY,
       build_number INTEGER,

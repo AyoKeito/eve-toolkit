@@ -27,6 +27,9 @@ export interface OfferQuery extends Partial<FeeParams> {
   all?: boolean;
   basis?: Basis;
   corp?: number;
+  /** A faction id: the offers of every listed corporation with this corporations.faction_id.
+   * corp wins over it, and it wins over corpSearch (offer-list buildCoreFilterClauses). */
+  faction?: number;
   minLp?: number;
   maxRiskTier?: RiskTier;
   minVolume?: number;
