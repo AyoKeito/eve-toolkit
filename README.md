@@ -145,6 +145,26 @@ npm run fetch-history -- --limit=20
 under `data/sde/` and is not extracted into the repo tree; import metadata lives in
 `source_imports`.
 
+An import first reads and parses every member and compares the rows it would write with the
+stored tables. Then one transaction writes only the rows that differ, plus the `source_imports`
+row, so readers see either the previous SDE or the new one. That transaction takes the write lock
+before its first statement. While another connection holds the lock (the recompute worker during
+one of its write transactions of about 40 ms, or a CLI command), the import waits for it up to
+5 s; if the lock is still held after that, the import fails and the previous SDE stays in place.
+
+The 12:03 SDE check, its catch-up and the startup warmup do the reading and comparing on a worker
+thread with its own read-only connection; the HTTP thread runs only the write. On a production
+copy (2026-12-04), moving from build 3766037 to 3772124 changed 1 of 112,279 rows: the worker
+parsed for 1.2 s and compared for 0.2 s, and the write took 3 ms. A test build that changes every
+row took 257 ms to write; the previous importer rewrote every row on every import and held the
+HTTP thread for 254 to 665 ms. The worker's heap peaked at 244 to 250 MB, and the process RSS at
+445 to 450 MB against 372 to 381 MB with the previous importer; the worker exits after each
+import. `npm run import-sde`, `npm run refresh-sde` and the re-import at startup after an
+importer change (below) start no worker: they read, parse and compare on the main thread of their
+own process. The CLI serves no requests, and the startup re-import runs before the HTTP port
+opens. Each import logs one `sde_imported` line with `parse_ms`, `compare_ms`, `rows_written` and
+`apply_ms`.
+
 Manufacturing recipes come only from the SDE's `blueprints.jsonl` (tables `blueprint_products`
 and `blueprint_materials`). The import parses every row before it deletes anything. Blueprints
 with no manufacturing activity, no product or no materials are skipped, since there is nothing to

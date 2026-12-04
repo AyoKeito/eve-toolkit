@@ -4,7 +4,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { bulkOrderPageCacheKeyPrefix, migrate } from "../src/db.js";
 import { hotTierTypeBudget } from "../src/calc/hot-tier.js";
-import { fetchPrices, referencedTypeIds, regionBulkOrdersPath } from "../src/fetchers/esi-prices.js";
+import { fetchPrices, fitMarketTypeIds, referencedTypeIds, regionBulkOrdersPath } from "../src/fetchers/esi-prices.js";
 import { readComputeDirty } from "../src/lib/compute-generation.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
@@ -978,4 +978,166 @@ test("migrate deletes bulk order pages cached by older versions and keeps per-ty
 
   assert.deepEqual(db.prepare("SELECT cache_key FROM esi_cache ORDER BY cache_key").pluck().all(), [perType, status].sort());
   db.close();
+});
+
+// -- fitMarketTypeIds: the cold run's read of every stored fit --
+
+/** The read as it was before it was sliced (77dedd8), kept to prove the sliced read returns the same ids. */
+function singleReadFitTypeIds(db: Database.Database): number[] {
+  const rows = db.prepare("SELECT ship_type_id, module_list_json FROM fits").all() as Array<{
+    ship_type_id: number;
+    module_list_json: string;
+  }>;
+  const ids = new Set<number>();
+  for (const row of rows) {
+    if (Number.isInteger(row.ship_type_id)) ids.add(row.ship_type_id);
+    try {
+      const mods = JSON.parse(row.module_list_json) as Array<{ type_id?: number }>;
+      for (const mod of mods) {
+        if (mod && Number.isInteger(mod.type_id)) ids.add(mod.type_id as number);
+      }
+    } catch {
+      // the old read skipped it without a trace
+    }
+  }
+  const known = new Set(
+    (db.prepare("SELECT type_id FROM types").all() as Array<{ type_id: number }>).map((row) => row.type_id)
+  );
+  return [...ids].filter((id) => known.has(id));
+}
+
+/**
+ * Fits shaped like production rows (fit_hash is a 40-character hex digest, module_list_json the
+ * killmail fetcher's [{"type_id":…,"qty":…}] list, an empty list for a hull lost with nothing
+ * fitted), plus `extra` rows such as malformed lists.
+ */
+function fitsFixtureDb(extra: Array<[string, number, string]> = []): Database.Database {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.prepare(`
+    INSERT INTO types(type_id, name) VALUES
+      (587, 'Rifter'), (588, 'Reaper'), (670, 'Capsule'), (448, 'Warp Scrambler II'),
+      (2364, 'Heat Sink II'), (3831, 'Medium Shield Extender II'), (1541, 'Power Diagnostic System II')
+  `).run();
+  const insert = db.prepare(`
+    INSERT INTO fits(fit_hash, ship_type_id, module_list_json, module_count, loss_count, first_seen, last_seen)
+    VALUES (?, ?, ?, ?, 1, '2026-12-01T22:07:08Z', '2026-12-01T22:07:08Z')
+  `);
+  const rows: Array<[string, number, string]> = [
+    ["3fa39e990af5b79f95b225abeb9670a57800a409", 587, '[{"type_id":448,"qty":1},{"type_id":2364,"qty":2}]'],
+    ["775a0af3a5885da6683a5a5fbab350060029492e", 670, "[]"],
+    // 999999 is not in types: dropped, as are unknown hulls.
+    ["9eb64ebfb29abdcf3b82f07cc2742d9e6e874f49", 587, '[{"type_id":3831,"qty":1},{"type_id":999999,"qty":1}]'],
+    ["0c1d2e3f405162738495a6b7c8d9eaf00112233a", 32880, '[{"type_id":1541,"qty":1}]'],
+    ...extra
+  ];
+  for (const [hash, ship, list] of rows) insert.run(hash, ship, list, list.split("type_id").length - 1);
+  return db;
+}
+
+const truncatedList: [string, number, string] = ["5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7", 588, '[{"type_id":1541,"qty":1'];
+
+test("fitMarketTypeIds returns the same hulls and modules as the single read, in any slice size", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const db = fitsFixtureDb([truncatedList]);
+  try {
+    const expected = singleReadFitTypeIds(db);
+    assert.deepEqual(expected, [587, 448, 2364, 670, 3831, 1541, 588]);
+    for (const sliceRows of [1, 2, 4, 5, 5000]) {
+      assert.deepEqual(await fitMarketTypeIds(db, { sliceRows }), expected, `sliceRows ${sliceRows}`);
+    }
+    db.prepare("DELETE FROM fits").run();
+    assert.deepEqual(await fitMarketTypeIds(db), []);
+    assert.equal(warn.mock.callCount(), 5, "one malformed-list line per read that met the truncated list");
+  } finally {
+    db.close();
+  }
+});
+
+test("fitMarketTypeIds yields to the event loop between slices instead of reading every fit at once", async () => {
+  const db = fitsFixtureDb();
+  try {
+    let turns = 0;
+    let spinning = true;
+    const spin = () => {
+      if (!spinning) return;
+      turns += 1;
+      setImmediate(spin);
+    };
+    setImmediate(spin);
+    // 4 fits in slices of 1: 4 full slices and an empty one, with a yield after each full slice.
+    await fitMarketTypeIds(db, { sliceRows: 1 });
+    spinning = false;
+    assert.ok(turns >= 4, `expected the read to yield 4 times, the event loop turned ${turns} times`);
+  } finally {
+    db.close();
+  }
+});
+
+test("fitMarketTypeIds counts malformed module lists in one log line per read and still prices their readable types", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const db = fitsFixtureDb([
+    truncatedList,
+    ["6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8", 588, '{"type_id":448,"qty":1}'],
+    ["7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809", 670, '[{"qty":1},{"type_id":1541,"qty":1}]']
+  ]);
+  try {
+    assert.deepEqual(await fitMarketTypeIds(db, { sliceRows: 2 }), [587, 448, 2364, 670, 3831, 1541, 588]);
+    assert.equal(warn.mock.callCount(), 1);
+    const line = JSON.parse(String(warn.mock.calls[0]!.arguments[0])) as Record<string, unknown>;
+    assert.equal(line.component, "esi-prices");
+    assert.equal(line.event, "fits_module_list_malformed");
+    assert.equal(line.count, 3);
+    assert.deepEqual(line.fit_hashes, [
+      "5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+      "6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8",
+      "7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809"
+    ]);
+
+    warn.mock.resetCalls();
+    db.prepare("DELETE FROM fits WHERE fit_hash IN (?, ?, ?)").run(
+      "5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7",
+      "6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8",
+      "7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f809"
+    );
+    await fitMarketTypeIds(db);
+    assert.equal(warn.mock.callCount(), 0, "no line when every list is well formed");
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices cold prices the types of stored fits and does not fail on a malformed module list", async (t) => {
+  t.mock.method(console, "warn", () => undefined);
+  const db = fitsFixtureDb([truncatedList]);
+  const originalFetch = globalThis.fetch;
+  const originalContactEmail = process.env.CONTACT_EMAIL;
+  const originalAppUrl = process.env.APP_URL;
+  process.env.CONTACT_EMAIL = "tests@example.com";
+  process.env.APP_URL = testAppUrl;
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify([
+        { is_buy_order: false, location_id: 60003760, order_id: 10, price: 1_250_000, system_id: 30000142, type_id: 448, volume_remain: 3 }
+      ]),
+      { status: 200, headers: { expires: new Date(Date.now() + 60_000).toUTCString(), "x-pages": "1" } }
+    );
+  try {
+    assert.equal(await fetchPrices(db, "cold"), 7);
+    const priced = db.prepare("SELECT type_id, sell_min FROM prices ORDER BY type_id").all();
+    assert.deepEqual(priced, [
+      { type_id: 448, sell_min: 1_250_000 },
+      { type_id: 587, sell_min: null },
+      { type_id: 588, sell_min: null },
+      { type_id: 670, sell_min: null },
+      { type_id: 1541, sell_min: null },
+      { type_id: 2364, sell_min: null },
+      { type_id: 3831, sell_min: null }
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv("CONTACT_EMAIL", originalContactEmail);
+    restoreEnv("APP_URL", originalAppUrl);
+    db.close();
+  }
 });

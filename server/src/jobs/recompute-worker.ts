@@ -278,8 +278,10 @@ async function runTask(task: RecomputeTask, post: (message: WorkerMessage) => vo
     // automatic one would run inside COMMIT and hold up the next write of the HTTP thread.
     db.pragma("wal_autocheckpoint = 0");
     // Waiting for the write lock blocks only this worker. The longest write transactions of the
-    // HTTP thread and the CLI (the SDE import) run for seconds, and a run should wait them out
-    // rather than fail. It waits in steps of workerBusyTimeoutMs (see workerLockWaitMs).
+    // HTTP thread and the CLI took up to about 400 ms on a production copy (2026-12-04: the
+    // contracts upsert of The Forge at 282 to 385 ms; one batch of the cold price write and an SDE
+    // import that changes every row at about 250 ms), and a run should wait them out rather than
+    // fail. It waits in steps of workerBusyTimeoutMs (see workerLockWaitMs).
     db.pragma(`busy_timeout = ${workerBusyTimeoutMs}`);
     const result = runRecompute(db, { trigger: task.trigger, control: workerControl(task, post, sampleHeap) });
     sampleHeap();

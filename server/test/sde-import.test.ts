@@ -1,15 +1,30 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { getBlueprintRecipe } from "../src/calc/manufacture.js";
 import { recomputeAndPersist } from "../src/calc/ratio.js";
-import { importSde, reimportSdeIfImporterChanged } from "../src/fetchers/sde.js";
+import {
+  applySdeImport,
+  diffSdeTable,
+  importSde,
+  prepareSdeImport,
+  reimportSdeIfImporterChanged,
+  SdeImportOutdatedError,
+  type SdeImportPreparer
+} from "../src/fetchers/sde.js";
+import { openSdeArchive } from "../src/fetchers/sde-archive.js";
+import { sdeImportWorkerPreparer } from "../src/fetchers/sde-import-worker.js";
+import { schedulerSdeJobs } from "../src/jobs/scheduler.js";
 import { readComputeDirty, readKvString } from "../src/lib/compute-generation.js";
 import { readSdeImportRecord, sdeImporterVersion } from "../src/lib/sde-import-record.js";
+import { readSdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
 
 interface ZipEntry {
   name: string;
@@ -633,13 +648,35 @@ test("importSde refuses a malformed manufacturing material instead of dropping i
   );
 });
 
-// Both would otherwise reach the plain INSERTs in writeBlueprints and abort on a primary-key
-// conflict whose SQLite message names no blueprint.
+// Both would otherwise reach diffSdeTable, which refuses a blueprint key listed twice with a
+// message that names the table and the key but no cause.
 test("importSde refuses a duplicated blueprint _key and names the blueprint", async () => {
   await assertImportRejectedUntouched(
     [realBlueprintRows[0], needlejackBlueprintRow, realBlueprintRows[1], needlejackBlueprintRow],
     /blueprint 53988 appears more than once \(duplicate _key\)/
   );
+});
+
+test("a blueprint table that would get one key twice aborts; an upsert table keeps the last row", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  try {
+    // parseBlueprintRecipes refuses duplicates first. This is the abort behind it, which the plain
+    // INSERTs gave before the import compared rows: a second row for a key must not be dropped.
+    assert.throws(
+      () => diffSdeTable(db, { table: "blueprint_materials", rows: [[53988, 34, 10], [53988, 35, 4], [53988, 34, 12]] }),
+      /^Error: SDE import: blueprint_materials would get the key \(53988, 34\) twice$/
+    );
+    assert.throws(
+      () => diffSdeTable(db, { table: "blueprint_products", rows: [[53988, 53987, 1], [53988, 53987, 1]] }),
+      /blueprint_products would get the key \(53988, 53987\) twice/
+    );
+    // Upsert tables took one upsert after another, so the last row of a key wins.
+    const regions = diffSdeTable(db, { table: "regions", rows: [[10000002, "The Forge"], [10000002, "The Forge (renamed)"]] });
+    assert.deepEqual(regions.changes.upserts, [[10000002, "The Forge (renamed)"]]);
+  } finally {
+    db.close();
+  }
 });
 
 test("importSde refuses a material listed twice in one recipe and names the blueprint", async () => {
@@ -911,4 +948,419 @@ test("index.ts re-imports a stale SDE before the scheduler and the HTTP server s
   assert.ok(reimport > 0, "index.ts must await reimportSdeIfImporterChanged(db)");
   assert.ok(reimport < indexTs.indexOf("startScheduler(db"), "before the scheduler (startup warmup, debounced recompute)");
   assert.ok(reimport < indexTs.indexOf("app.listen("), "before the HTTP server serves live offer calculations");
+});
+
+// -- Writing only what changed: the prepared import, the worker, and the single write transaction --
+
+/** Every table the SDE import writes, with its primary key. */
+const sdeTableKeys: Record<string, string> = {
+  types: "type_id",
+  regions: "region_id",
+  constellations: "constellation_id",
+  systems: "system_id",
+  stations: "station_id",
+  corporations: "corp_id",
+  factions: "faction_id",
+  blueprint_products: "blueprint_type_id, product_type_id",
+  blueprint_materials: "blueprint_type_id, material_type_id",
+  npc_agent_types: "agent_type_id",
+  npc_corp_divisions: "division_id",
+  npc_agents: "agent_id"
+};
+const replacedSdeTables = new Set(["blueprint_products", "blueprint_materials"]);
+
+type SdeDump = Record<string, Array<Record<string, unknown>>>;
+
+function sdeDump(db: Database.Database): SdeDump {
+  const dump: SdeDump = {};
+  for (const [table, key] of Object.entries(sdeTableKeys)) {
+    dump[table] = db.prepare(`SELECT * FROM ${table} ORDER BY ${key}`).all() as Array<Record<string, unknown>>;
+  }
+  return dump;
+}
+
+function sourceImportRow(db: Database.Database): Record<string, unknown> | undefined {
+  return db.prepare("SELECT * FROM source_imports WHERE source='ccp-jsonl-sde'").get() as Record<string, unknown> | undefined;
+}
+
+/**
+ * The tables as the importer before 2026-12-04 left them after importing `next` over `previous`:
+ * it upserted every row of the archive (a row CCP dropped kept its stored values) and replaced the
+ * blueprint tables. `fresh` is `next` imported into an empty database.
+ */
+function rewriteResult(previous: SdeDump, fresh: SdeDump): SdeDump {
+  const result: SdeDump = {};
+  for (const [table, key] of Object.entries(sdeTableKeys)) {
+    if (replacedSdeTables.has(table)) {
+      result[table] = fresh[table]!;
+      continue;
+    }
+    const keyOf = (row: Record<string, unknown>) => key.split(", ").map((column) => String(row[column])).join("/");
+    const freshKeys = new Set(fresh[table]!.map(keyOf));
+    const kept = previous[table]!.filter((row) => !freshKeys.has(keyOf(row)));
+    const keyColumn = key.split(", ")[0]!;
+    result[table] = [...fresh[table]!, ...kept].sort((a, b) => Number(a[keyColumn]) - Number(b[keyColumn]));
+  }
+  return result;
+}
+
+function replaceEntryRows(entries: ZipEntry[], name: string, rows: (current: unknown[]) => unknown[]): ZipEntry[] {
+  return entries.map((entry) => (entry.name === name ? { name, rows: rows(entry.rows) } : entry));
+}
+
+type SdeRow = Record<string, unknown>;
+
+/**
+ * A later build of the fixture: a type renamed and one added (Pyerite, a real row), a type CCP
+ * dropped (Clone Grade Beta), Perimeter's security status changed (variant), a blueprint dropped
+ * (Corax Navy Issue) and a material quantity changed (variant), and an agent moved to level 5
+ * (variant). Build 3772125 does not exist; the rows otherwise are build 3772124's.
+ */
+function laterBuildEntries(build = 3772125): ZipEntry[] {
+  let entries = sdeEntriesOfBuild(build);
+  entries = replaceEntryRows(entries, "types.jsonl", (rows) => [
+    ...(rows as SdeRow[])
+      .filter((row) => row._key !== 165)
+      .map((row) => (row._key === 34 ? { ...row, name: { de: "Tritanium", en: "Tritanium (renamed)" } } : row)),
+    {"_key": 35, "basePrice": 8.0, "groupID": 18, "iconID": 400, "marketGroupID": 1857, "name": {"de": "Pyerit", "en": "Pyerite"}, "packagedVolume": 0.01, "portionSize": 1, "published": true, "volume": 0.01}
+  ]);
+  entries = replaceEntryRows(entries, "mapSolarSystems.jsonl", (rows) =>
+    (rows as SdeRow[]).map((row) => (row._key === 30000144 ? { ...row, securityStatus: 0.449 } : row))
+  );
+  entries = replaceEntryRows(entries, "blueprints.jsonl", (rows) =>
+    (rows as SdeRow[])
+      .filter((row) => row._key !== 91860)
+      .map((row) =>
+        row._key === 681
+          ? {"_key": 681, "activities": {"copying": {"time": 480}, "manufacturing": {"materials": [{"quantity": 87, "typeID": 38}], "products": [{"quantity": 1, "typeID": 165}], "time": 600}, "research_material": {"time": 210}, "research_time": {"time": 210}}, "maxProductionLimit": 300}
+          : row
+      )
+  );
+  entries = replaceEntryRows(entries, "npcCharacters.jsonl", (rows) =>
+    (rows as SdeRow[]).map((row) =>
+      row._key === 3012068 ? { ...row, agent: { agentTypeID: 2, divisionID: 24, isLocator: true, level: 5 } } : row
+    )
+  );
+  return entries;
+}
+
+/** Captures the importer's sde_imported log lines while `body` runs. */
+async function importLogLines(body: () => Promise<unknown>): Promise<Array<Record<string, unknown>>> {
+  const lines: Array<Record<string, unknown>> = [];
+  const original = console.log;
+  console.log = (...args: unknown[]) => {
+    const text = String(args[0]);
+    if (text.includes('"event":"sde_imported"')) lines.push(JSON.parse(text) as Record<string, unknown>);
+    else original(...args);
+  };
+  try {
+    await body();
+  } finally {
+    console.log = original;
+  }
+  return lines;
+}
+
+test("importSde of a later build writes only the rows that changed and leaves every table as a full rewrite did", async () => {
+  const buildA = writeArchive("eve-sde-diff-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-diff-b-", laterBuildEntries());
+  const fresh = new Database(":memory:");
+  migrate(fresh);
+  await importSde(fresh, { archivePath: buildB, archiveUrl: "file://b.zip" });
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+  const afterA = sdeDump(db);
+
+  const reader = await openSdeArchive({ archivePath: buildB, archiveUrl: "file://b.zip" });
+  const prepared = await prepareSdeImport(reader, db);
+  const changed = Object.fromEntries(
+    prepared.tables
+      .filter((table) => table.upserts.length > 0 || table.deletes.length > 0)
+      .map((table) => [
+        table.table,
+        {
+          upserts: table.upserts.map((row) => row.slice(0, replacedSdeTables.has(table.table) ? 2 : 1)),
+          deletes: [...table.deletes].sort((a, b) => Number(a[0]) - Number(b[0]) || Number(a[1]) - Number(b[1]))
+        }
+      ])
+  );
+  assert.deepEqual(changed, {
+    types: { upserts: [[34], [35]], deletes: [] },
+    systems: { upserts: [[30000144]], deletes: [] },
+    // Caldari Navy's headquarters is in Perimeter. Nugoeihuvi and Sisters of EVE are written on
+    // every import: their agent flags from the static lists differ from the ones the stored agents
+    // give them, which applySdeImport sets back in the same transaction.
+    corporations: { upserts: [[1000035], [1000130], [1000017]], deletes: [] },
+    blueprint_products: { upserts: [], deletes: [[91860, 91857]] },
+    blueprint_materials: {
+      upserts: [[681, 38]],
+      deletes: [[91860, 34], [91860, 35], [91860, 36], [91860, 37], [91860, 38], [91860, 39], [91860, 40], [91860, 57478], [91860, 57486]]
+    },
+    npc_agents: { upserts: [[3012068]], deletes: [] }
+  });
+
+  const [line] = await importLogLines(() => importSde(db, { archivePath: buildB, archiveUrl: "file://b.zip" }));
+  assert.equal(line?.rows_written, 8);
+  assert.equal(line?.rows_deleted, 10);
+  assert.equal(line?.prepared_on, "calling_thread");
+  assert.deepEqual(sdeDump(db), rewriteResult(afterA, sdeDump(fresh)));
+  assert.equal(
+    db.prepare("SELECT name FROM types WHERE type_id=165").pluck().get(),
+    "Clone Grade Beta",
+    "a type CCP dropped keeps its row, as it did when every row was upserted"
+  );
+  assert.equal(readSdeImportRecord(db)?.buildNumber, 3772125);
+  fresh.close();
+  db.close();
+});
+
+test("importSde of the build already imported changes no SDE row and still records the import", async () => {
+  const archivePath = writeArchive("eve-sde-same-", realSdeEntries());
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+  const before = sdeDump(db);
+  const recordedBefore = sourceImportRow(db);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const reader = await openSdeArchive({ archivePath, archiveUrl: "file://fixture.zip" });
+  const prepared = await prepareSdeImport(reader, db);
+  // Only the two corporations whose static agent flags differ from their stored, agent-derived
+  // ones (see the later-build test); on production build 3772124 there are none.
+  assert.deepEqual(
+    prepared.tables.filter((table) => table.upserts.length > 0 || table.deletes.length > 0).map((table) => [table.table, table.upserts.map((row) => row[0])]),
+    [["corporations", [1000130, 1000017]]]
+  );
+  const [line] = await importLogLines(() => importSde(db, { archivePath, archiveUrl: "file://fixture.zip" }));
+
+  assert.equal(line?.rows_written, 2);
+  assert.equal(line?.rows_deleted, 0);
+  assert.deepEqual(sdeDump(db), before);
+  const recordedAfter = sourceImportRow(db);
+  assert.notEqual(recordedAfter?.imported_at, recordedBefore?.imported_at, "the import is recorded again");
+  assert.equal(recordedAfter?.metadata_json, recordedBefore?.metadata_json);
+  db.close();
+});
+
+function fileDb(prefix: string): { db: Database.Database; dbPath: string } {
+  const dbPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), prefix)), "lp.db");
+  const db = new Database(dbPath);
+  db.pragma("journal_mode = WAL");
+  migrate(db);
+  return { db, dbPath };
+}
+
+test("an SDE import prepared on a worker thread writes the same tables as one prepared on the calling thread", async () => {
+  const buildA = writeArchive("eve-sde-worker-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-worker-b-", laterBuildEntries());
+  const onWorker = fileDb("eve-sde-worker-");
+  const inProcess = fileDb("eve-sde-inprocess-");
+  const prepare = sdeImportWorkerPreparer(onWorker.dbPath);
+  for (const archivePath of [buildA, buildB]) {
+    const [line] = await importLogLines(() => importSde(onWorker.db, { archivePath, archiveUrl: "file://fixture.zip", prepare }));
+    assert.equal(line?.prepared_on, "worker");
+    await importSde(inProcess.db, { archivePath, archiveUrl: "file://fixture.zip" });
+  }
+  assert.deepEqual(sdeDump(onWorker.db), sdeDump(inProcess.db));
+  const { imported_at: _workerAt, ...workerRecord } = sourceImportRow(onWorker.db)!;
+  const { imported_at: _inProcessAt, ...inProcessRecord } = sourceImportRow(inProcess.db)!;
+  assert.deepEqual(workerRecord, inProcessRecord);
+  onWorker.db.close();
+  inProcess.db.close();
+});
+
+test("the SDE import worker reads without the write lock, so a writer holding it never waits for the worker", async () => {
+  const archivePath = writeArchive("eve-sde-lock-", realSdeEntries());
+  const { db, dbPath } = fileDb("eve-sde-lock-");
+  const writer = new Database(dbPath);
+  writer.exec("BEGIN IMMEDIATE");
+  writer.prepare("INSERT INTO kv(key, value) VALUES ('harness', 'held')").run();
+  try {
+    const reader = await openSdeArchive({ archivePath, archiveUrl: "file://fixture.zip" });
+    const started = Date.now();
+    const prepared = await sdeImportWorkerPreparer(dbPath)(reader);
+    assert.ok(Date.now() - started < 5000, "the worker never waited out a busy timeout");
+    assert.equal(prepared.comparedWithImportAt, null);
+    assert.ok(prepared.tables.some((table) => table.table === "types" && table.upserts.length === 5));
+  } finally {
+    writer.exec("ROLLBACK");
+    writer.close();
+  }
+  db.close();
+});
+
+/**
+ * Holds the write lock of the database at `dbPath` from a worker thread with its own connection,
+ * as the recompute worker or a CLI command does: BEGIN IMMEDIATE and one write, then COMMIT
+ * `holdMs` later. Resolves once the lock is held. The worker releases it on its own clock, so the
+ * main thread can block meanwhile; `released` resolves once it has committed and exited.
+ */
+async function holdWriteLock(dbPath: string, holdMs: number): Promise<{ released: Promise<void> }> {
+  const worker = new Worker(
+    `const { parentPort, workerData } = require("node:worker_threads");
+     const Database = require(workerData.driver);
+     const db = new Database(workerData.dbPath);
+     db.exec("BEGIN IMMEDIATE");
+     db.prepare("INSERT INTO kv(key, value) VALUES ('lock-holder', 'committed')").run();
+     parentPort.postMessage("locked");
+     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.holdMs);
+     db.exec("COMMIT");
+     db.close();`,
+    { eval: true, workerData: { driver: createRequire(import.meta.url).resolve("better-sqlite3"), dbPath, holdMs } }
+  );
+  const exited = once(worker, "exit");
+  await once(worker, "message");
+  return {
+    released: exited.then(([code]) => {
+      if (code !== 0) throw new Error(`the worker holding the write lock exited with ${String(code)}`);
+    })
+  };
+}
+
+test("applySdeImport waits for a write lock another connection holds instead of failing with SQLITE_BUSY", async () => {
+  const buildA = writeArchive("eve-sde-wait-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-wait-b-", laterBuildEntries());
+  const { db, dbPath } = fileDb("eve-sde-wait-");
+  db.pragma("busy_timeout = 5000"); // the app connection's (configureConnection)
+  await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+  const reader = await openSdeArchive({ archivePath: buildB, archiveUrl: "file://b.zip" });
+  const prepared = await prepareSdeImport(reader, db);
+
+  // The write transaction's first statement reads source_imports. Begun deferred, it would take a
+  // read snapshot there, and its first write would then fail at once with SQLITE_BUSY instead of
+  // waiting in busy_timeout.
+  const holder = await holdWriteLock(dbPath, 400);
+  const started = performance.now();
+  const applied = applySdeImport(db, prepared, reader);
+  const waitedMs = performance.now() - started;
+  await holder.released;
+
+  assert.ok(waitedMs >= 100, `the write waited for the lock (${Math.round(waitedMs)} ms)`);
+  assert.equal(applied.rowsWritten, 8);
+  assert.equal(readSdeImportRecord(db)?.buildNumber, 3772125);
+  assert.equal(db.prepare("SELECT name FROM types WHERE type_id=34").pluck().get(), "Tritanium (renamed)");
+  assert.equal(db.prepare("SELECT value FROM kv WHERE key='lock-holder'").pluck().get(), "committed", "the other writer's commit stands");
+  db.close();
+});
+
+test("an SDE import that fails midway through its write leaves every table and the source_imports row as they were", async () => {
+  const buildA = writeArchive("eve-sde-midway-a-", realSdeEntries());
+  // Build B plus a station in a solar system mapSolarSystems.jsonl lacks (variant): the types and
+  // systems are written before the stations, whose foreign key then fails.
+  const broken = replaceEntryRows(laterBuildEntries(), "npcStations.jsonl", (rows) =>
+    (rows as SdeRow[]).map((row) => (row._key === 60003760 ? { ...row, solarSystemID: 30009999 } : row))
+  );
+  const buildBroken = writeArchive("eve-sde-midway-b-", broken);
+  for (const onWorker of [false, true]) {
+    const { db, dbPath } = fileDb("eve-sde-midway-");
+    await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+    const before = sdeDump(db);
+    const recordedBefore = sourceImportRow(db);
+
+    await assert.rejects(
+      importSde(db, {
+        archivePath: buildBroken,
+        archiveUrl: "file://broken.zip",
+        ...(onWorker ? { prepare: sdeImportWorkerPreparer(dbPath) } : {})
+      }),
+      /FOREIGN KEY constraint failed/
+    );
+
+    assert.deepEqual(sdeDump(db), before, "Tritanium keeps its name and Pyerite is not there");
+    assert.deepEqual(sourceImportRow(db), recordedBefore);
+    db.close();
+  }
+});
+
+test("an SDE import whose worker fails writes nothing and names the archive", async () => {
+  const buildA = writeArchive("eve-sde-workerfail-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-workerfail-b-", laterBuildEntries());
+  const { db, dbPath } = fileDb("eve-sde-workerfail-");
+  await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+  const before = sdeDump(db);
+  const recordedBefore = sourceImportRow(db);
+
+  await assert.rejects(
+    importSde(db, { archivePath: buildB, archiveUrl: "file://b.zip", prepare: sdeImportWorkerPreparer(dbPath, { failWith: "test: worker failed" }) }),
+    (error: Error) => error.message.includes(buildB) && error.message.includes("test: worker failed")
+  );
+  assert.deepEqual(sdeDump(db), before);
+  assert.deepEqual(sourceImportRow(db), recordedBefore);
+  db.close();
+});
+
+test("applySdeImport refuses an import prepared before another SDE import was recorded, and importSde prepares again", async (t) => {
+  const buildA = writeArchive("eve-sde-race-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-race-b-", laterBuildEntries());
+  const buildC = writeArchive("eve-sde-race-c-", sdeEntriesOfBuild(3772126));
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+
+  // Prepared against build A; build B is recorded before it is written.
+  const readerC = await openSdeArchive({ archivePath: buildC, archiveUrl: "file://c.zip" });
+  const stale = await prepareSdeImport(readerC, db);
+  await importSde(db, { archivePath: buildB, archiveUrl: "file://b.zip" });
+  const afterB = sdeDump(db);
+  assert.throws(() => applySdeImport(db, stale, readerC), SdeImportOutdatedError);
+  assert.deepEqual(sdeDump(db), afterB, "nothing was written");
+  assert.equal(readSdeImportRecord(db)?.buildNumber, 3772125);
+
+  // importSde meets the same race (another process records an import while it prepares) and
+  // prepares once more against the tables as they are then.
+  const warn = t.mock.method(console, "warn", () => undefined);
+  let first = true;
+  const racingPrepare: SdeImportPreparer = async (reader) => {
+    const prepared = await prepareSdeImport(reader, db);
+    if (first) {
+      first = false;
+      await importSde(db, { archivePath: buildB, archiveUrl: "file://b.zip" });
+    }
+    return prepared;
+  };
+  const db2Before = sdeDump(db);
+  await importSde(db, { archivePath: buildC, archiveUrl: "file://c.zip", prepare: racingPrepare });
+  const warnings = warn.mock.calls.map((call) => String(call.arguments[0])).filter((text) => text.includes("sde_import_reprepared"));
+  assert.equal(warnings.length, 1);
+  assert.equal(readSdeImportRecord(db)?.buildNumber, 3772126);
+  assert.equal(
+    db.prepare("SELECT name FROM types WHERE type_id=34").pluck().get(),
+    "Tritanium",
+    "the second prepare saw build B's rename and wrote build C's name back"
+  );
+  assert.notDeepEqual(sdeDump(db), db2Before);
+  db.close();
+});
+
+test("the scheduler's SDE jobs prepare on a worker thread: the 12:03 check (also run by the catch-up) and the warmup import", async () => {
+  const archivePath = writeArchive("eve-sde-scheduler-", realSdeEntries());
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-scheduler-cache-"));
+  // The HEAD fails, so the check cannot tell the remote build and imports the archive given.
+  const archive = { archivePath, archiveUrl: "file://fixture.zip", fetchImpl: failingFetch, cacheDir };
+
+  const warmup = fileDb("eve-sde-scheduler-warmup-");
+  const warmupLines = await importLogLines(() => schedulerSdeJobs(warmup.db, warmup.dbPath, {}, archive).warmupImport(warmup.db));
+  assert.deepEqual(
+    warmupLines.map((line) => line.prepared_on),
+    ["worker"]
+  );
+
+  const scheduled = fileDb("eve-sde-scheduler-refresh-");
+  const changed: string[] = [];
+  const jobs = schedulerSdeJobs(scheduled.db, scheduled.dbPath, { computeInputsChanged: (source) => changed.push(source) }, archive);
+  let imported: boolean | undefined;
+  const refreshLines = await importLogLines(async () => {
+    imported = (await jobs.refreshJob()).imported;
+  });
+  assert.deepEqual(
+    refreshLines.map((line) => line.prepared_on),
+    ["worker"]
+  );
+  assert.equal(imported, true);
+  assert.equal(readSdeRefreshStatus(scheduled.db)?.outcome, "imported", "the run is recorded in kv sde_refresh_status");
+  assert.deepEqual(changed, ["sde-refresh"]);
+  assert.deepEqual(sdeDump(scheduled.db), sdeDump(warmup.db));
+  warmup.db.close();
+  scheduled.db.close();
 });

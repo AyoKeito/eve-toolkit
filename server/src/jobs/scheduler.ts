@@ -12,7 +12,16 @@ import { fetchPrices } from "../fetchers/esi-prices.js";
 import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty, readKvString } from "../lib/compute-generation.js";
 import { RefreshLockLostError, tryAcquireRefreshLock, withRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
 import { errorMessage } from "../lib/parse.js";
-import { importSde, refreshSde, runRecordedSdeRefresh, type SdeRefreshResult } from "../fetchers/sde.js";
+import {
+  importSde,
+  refreshSde,
+  runRecordedSdeRefresh,
+  type SdeImportRunOptions,
+  type SdeImportSummary,
+  type SdeRefreshResult
+} from "../fetchers/sde.js";
+import type { OpenSdeArchiveOptions } from "../fetchers/sde-archive.js";
+import { sdeImportWorkerPreparer } from "../fetchers/sde-import-worker.js";
 import { readSdeRefreshStatus, type SdeRefreshStatus } from "../lib/sde-refresh-status.js";
 import { purgeMissionsAgentsEdge } from "../lib/cloudflare-purge.js";
 import { createSchedulerLogger, runLoggedJob, type SchedulerLogger } from "./scheduler-log.js";
@@ -843,6 +852,27 @@ export async function runSdeRefreshJob(
   return result;
 }
 
+export interface SchedulerSdeJobs {
+  /** The 12:03 sde-refresh job, which the hourly catch-up also runs. */
+  refreshJob: () => Promise<SdeRefreshResult>;
+  /** The startup warmup's import, when no SDE has been imported yet. */
+  warmupImport: (db: Db) => Promise<SdeImportSummary>;
+}
+
+/**
+ * The SDE jobs startScheduler runs. Both read, parse and compare the archive on a worker thread
+ * (sde-import-worker.ts) against the database file at `dbPath`, so the HTTP thread runs only the
+ * transaction that writes the changed rows. `archive` sets where the archive comes from (tests);
+ * startScheduler passes none, so the archive is CCP's latest or the cached copy of it.
+ */
+export function schedulerSdeJobs(db: Db, dbPath: string, hooks: SchedulerHooks, archive: OpenSdeArchiveOptions = {}): SchedulerSdeJobs {
+  const sdeImport: SdeImportRunOptions = { ...archive, prepare: sdeImportWorkerPreparer(dbPath) };
+  return {
+    refreshJob: () => runSdeRefreshJob(db, hooks, (database) => refreshSde(database, sdeImport)),
+    warmupImport: (database) => importSde(database, sdeImport)
+  };
+}
+
 /**
  * The lock the 12:03 sde-refresh run, its hourly catch-up and `npm run refresh-sde` share: the
  * job's scheduler lock, scheduler-sde-refresh.lock under `lockRoot` (dataDir in production).
@@ -903,6 +933,9 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
   // Aborted by stop(): long batched jobs (killmail-retention) finish their current batch and return.
   const stopping = new AbortController();
   const onFetcherRan = (fetcher: ScheduledFetcher): void => reportFetcherRan(hooks, fetcher);
+  // SDE imports started here read, parse and compare the archive on a worker thread; the HTTP
+  // thread runs only the transaction that writes the changed rows.
+  const sdeJobs = schedulerSdeJobs(db, dbPath, hooks);
 
   for (const { cron: expression, job, marksComputeDirty } of fetcherSchedule) {
     tasks.push(
@@ -923,14 +956,14 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
     },
     "fetcher-catch-up": {
       action: () =>
-        runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan, sdeRefreshRun: () => runSdeRefreshJob(db, hooks) }),
+        runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan, sdeRefreshRun: sdeJobs.refreshJob }),
       locked: true
     },
     "killmail-retention": {
       action: () => runKillmailRetentionJob(db, logger, hooks, { signal: stopping.signal }),
       locked: true
     },
-    "sde-refresh": { action: () => runSdeRefreshJob(db, hooks), locked: true },
+    "sde-refresh": { action: sdeJobs.refreshJob, locked: true },
     snapshot: {
       action: async () => {
         const result = await runSnapshot(db, dbPath);
@@ -946,7 +979,11 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
     tasks.push(scheduleCron(logger, job, expression, safeCron(logger, inFlight, job, action, locked ? { lock: {} } : {})));
   }
 
-  const warmupDeps: StartupWarmupDeps = { ...defaultStartupWarmupDeps, recomputeAndPersist: hooks.recompute ?? inProcessRecompute };
+  const warmupDeps: StartupWarmupDeps = {
+    ...defaultStartupWarmupDeps,
+    importSde: sdeJobs.warmupImport,
+    recomputeAndPersist: hooks.recompute ?? inProcessRecompute
+  };
   void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db, { lockRoot: dataDir, logger, deps: warmupDeps }), {
     lock: {}
   })();

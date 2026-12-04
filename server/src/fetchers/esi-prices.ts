@@ -1,3 +1,4 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { esiFetchConcurrency } from "../config.js";
@@ -102,36 +103,87 @@ function collectTypeIds(db: Db, tier: Tier): number[] {
 }
 
 /**
+ * Rows of `fits` read per slice by fitMarketTypeIds. On a production copy (2026-12-04) the longest
+ * block of the sliced read was 28 ms with 100,165 fits and 22 ms with the 199,633 stored before
+ * killmail retention; one read of all of them blocked the HTTP thread for 274 to 341 ms and 556 ms.
+ */
+export const fitsReadSliceRows = 5000;
+
+/** How many malformed module lists fitMarketTypeIds names in its log line. */
+const malformedFitExamples = 5;
+
+export interface FitMarketTypeIdsOptions {
+  /** Rows per slice (fitsReadSliceRows); tests use small slices. */
+  sliceRows?: number;
+}
+
+/**
  * Hull + fitted-module type_ids referenced by the killmail `fits` dictionary. The cold
  * region-bulk fetch already downloads the entire Jita order book, so adding these to the
  * kept-type universe gives the trending-fits page live sell prices at no extra ESI cost —
  * it just widens which buckets are persisted. Deliberately NOT folded into
  * `collectTypeIds`/`referencedTypeIds`, because those also drive the per-type history
  * fetcher (`esi-history`); fit modules want spot prices, not a history-call explosion.
+ *
+ * Reads the table in rowid order, `sliceRows` rows at a time, and yields to the event loop between
+ * slices, so the HTTP thread is never blocked for the whole table. The slices are separate reads:
+ * a fit stored or deleted while it runs (killmails, retention) may or may not be counted, which
+ * only moves one hourly run's universe by that fit's types. A module list that is not a JSON array
+ * of {type_id: integer} entries is counted and logged once per run with up to 5 fit_hash values;
+ * its hull and any readable entries still count, and the price run goes on.
  */
-function fitMarketTypeIds(db: Db): number[] {
-  try {
-    const rows = db.prepare("SELECT ship_type_id, module_list_json FROM fits").all() as Array<{
-      ship_type_id: number;
-      module_list_json: string;
-    }>;
-    const ids = new Set<number>();
-    for (const row of rows) {
-      if (Number.isInteger(row.ship_type_id)) ids.add(row.ship_type_id);
-      try {
-        const mods = JSON.parse(row.module_list_json) as Array<{ type_id?: number }>;
-        for (const mod of mods) {
-          if (mod && Number.isInteger(mod.type_id)) ids.add(mod.type_id as number);
-        }
-      } catch {
-        // Skip a fit with malformed module JSON rather than abort the whole price run.
+export async function fitMarketTypeIds(db: Db, options: FitMarketTypeIdsOptions = {}): Promise<number[]> {
+  const sliceRows = options.sliceRows ?? fitsReadSliceRows;
+  const readSlice = db
+    .prepare("SELECT rowid, fit_hash, ship_type_id, module_list_json FROM fits WHERE rowid > ? ORDER BY rowid LIMIT ?")
+    .raw(true);
+  const ids = new Set<number>();
+  let malformed = 0;
+  const examples: string[] = [];
+  let lastRowid = 0;
+  for (;;) {
+    const rows = readSlice.all(lastRowid, sliceRows) as Array<[number, string, number, string]>;
+    for (const [, fitHash, shipTypeId, moduleListJson] of rows) {
+      if (Number.isInteger(shipTypeId)) ids.add(shipTypeId);
+      if (!addModuleTypeIds(moduleListJson, ids)) {
+        malformed += 1;
+        if (examples.length < malformedFitExamples) examples.push(fitHash);
       }
     }
-    return filterKnownTypeIds(db, [...ids]);
-  } catch {
-    // `fits` table absent (e.g. a minimal unit-test db) — nothing extra to price.
-    return [];
+    if (rows.length < sliceRows) break;
+    lastRowid = rows[rows.length - 1]![0];
+    await nextTurn();
   }
+  if (malformed > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "esi-prices",
+        event: "fits_module_list_malformed",
+        count: malformed,
+        fit_hashes: examples,
+        message: `${malformed} fits rows have a module_list_json that is not an array of {type_id: integer}; their readable types are still priced`
+      })
+    );
+  }
+  return filterKnownTypeIds(db, [...ids]);
+}
+
+/** Adds the type_ids of one fit's module list to `ids`; false when the list is malformed. */
+function addModuleTypeIds(moduleListJson: string, ids: Set<number>): boolean {
+  let modules: unknown;
+  try {
+    modules = JSON.parse(moduleListJson);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(modules)) return false;
+  let wellFormed = true;
+  for (const module of modules) {
+    const typeId = (module as { type_id?: unknown } | null)?.type_id;
+    if (typeof typeId === "number" && Number.isInteger(typeId)) ids.add(typeId);
+    else wellFormed = false;
+  }
+  return wellFormed;
 }
 
 function mergeUniqueTypeIds(base: number[], extra: number[]): number[] {
@@ -440,7 +492,7 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
     // Cold runs price the full offer universe plus the killmail fit hulls/modules so the
     // trending-fits valuation reads live Jita sell orders; hot stays the lean offer-hot list.
     const baseTypeIds = collectTypeIds(db, tier);
-    const universe = tier === "cold" ? mergeUniqueTypeIds(baseTypeIds, fitMarketTypeIds(db)) : baseTypeIds;
+    const universe = tier === "cold" ? mergeUniqueTypeIds(baseTypeIds, await fitMarketTypeIds(db)) : baseTypeIds;
     const typeIds = universe.slice(0, limit ?? Number.POSITIVE_INFINITY);
     const bulk = tier === "cold" && limit === undefined;
     if (typeIds.length === 0) {

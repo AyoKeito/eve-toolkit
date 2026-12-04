@@ -9,7 +9,7 @@ import { integerValue, stringValue } from "../lib/sde-row.js";
 
 const officialSdeJsonlUrl = "https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip";
 
-interface SdeArchiveMetadata {
+export interface SdeArchiveMetadata {
   buildNumber: number | null;
   releaseDate: string | null;
   archiveUrl: string;

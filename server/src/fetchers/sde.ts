@@ -5,7 +5,7 @@ import {
   hasLevel4Or5SecurityBasicAgent,
   hasLevel5BasicAgent
 } from "../reference/level5-agent-corps.js";
-import { nowIso, recordSourceImport as recordSourceImportDb, syncAgentDerivedCorpFlags } from "../db.js";
+import { inReadTransaction, nowIso, recordSourceImport as recordSourceImportDb, syncAgentDerivedCorpFlags } from "../db.js";
 import { bumpSnapshotDataVersion, markComputeDirty } from "../lib/compute-generation.js";
 import { errorMessage } from "../lib/parse.js";
 import { readSdeImportRecord, sdeImporterVersion, type SdeImportRecord } from "../lib/sde-import-record.js";
@@ -45,7 +45,7 @@ interface StationInfo {
   ownerCorpId: number | null;
 }
 
-interface SdeImportSummary {
+export interface SdeImportSummary {
   types: number;
   systems: number;
   stations: number;
@@ -338,14 +338,101 @@ function constructStationName(
   return `${place} - ${[corpName, operationName].filter(Boolean).join(" ")}`;
 }
 
-// -- Synchronous write functions (called inside the single outer transaction) --
+// -- The import plan: every row the import writes, built from the archive rows --
+//
+// Each builder turns archive rows into the rows of one table, in the order the importer used to
+// upsert them one by one. A key listed twice keeps its last row, as the upserts did (in a blueprint
+// table it aborts the import, as the plain INSERTs did). The plan is
+// compared with the stored tables (diffSdeTable) and only the differences are written
+// (applySdeImport), so the tables end up as a full rewrite would leave them.
 
-function writeTypes(
-  appDb: Db,
+type SqlValue = number | string | null;
+
+interface SdeTableShape {
+  /** Column names, the primary-key columns first. */
+  columns: readonly string[];
+  /** How many leading columns form the primary key. */
+  keyColumns: number;
+  /**
+   * upsert: a stored row the archive no longer lists stays as it is (nothing deletes types,
+   * systems, corporations or agents CCP removes). replace: the table ends up holding exactly the
+   * archive's rows (the blueprint tables).
+   */
+  mode: "upsert" | "replace";
+}
+
+/**
+ * Every table the import writes. The SQL is built from these static names only; applySdeImport
+ * refuses a table name that is not listed here.
+ */
+const sdeTableShapes = {
+  types: {
+    columns: ["type_id", "name", "group_id", "group_name", "category_id", "category_name", "volume", "packaged_volume"],
+    keyColumns: 1,
+    mode: "upsert"
+  },
+  regions: { columns: ["region_id", "name"], keyColumns: 1, mode: "upsert" },
+  constellations: { columns: ["constellation_id", "name"], keyColumns: 1, mode: "upsert" },
+  systems: {
+    columns: ["system_id", "name", "security_status", "risk_tier", "region_id", "constellation_id"],
+    keyColumns: 1,
+    mode: "upsert"
+  },
+  stations: {
+    columns: ["station_id", "name", "system_id", "owner_corp_id", "operation_id", "type_id"],
+    keyColumns: 1,
+    mode: "upsert"
+  },
+  corporations: {
+    columns: [
+      "corp_id",
+      "name",
+      "faction_id",
+      "hq_station_id",
+      "hq_station_name",
+      "hq_system_id",
+      "hq_system_name",
+      "hq_security_status",
+      "risk_tier",
+      "access_risk_tier",
+      "lp_source_tier",
+      "has_lp_store",
+      "has_earnable_lp_source",
+      "has_level5_agent",
+      "has_l4_l5_security_agent"
+    ],
+    keyColumns: 1,
+    mode: "upsert"
+  },
+  factions: { columns: ["faction_id", "name"], keyColumns: 1, mode: "upsert" },
+  blueprint_products: { columns: ["blueprint_type_id", "product_type_id", "quantity"], keyColumns: 2, mode: "replace" },
+  blueprint_materials: { columns: ["blueprint_type_id", "material_type_id", "quantity"], keyColumns: 2, mode: "replace" },
+  npc_agent_types: { columns: ["agent_type_id", "name"], keyColumns: 1, mode: "upsert" },
+  npc_corp_divisions: { columns: ["division_id", "name", "display_name", "internal_name"], keyColumns: 1, mode: "upsert" },
+  npc_agents: {
+    columns: ["agent_id", "name", "corp_id", "station_id", "system_id", "level", "division_id", "agent_type_id", "is_locator", "in_space"],
+    keyColumns: 1,
+    mode: "upsert"
+  }
+} as const satisfies Record<string, SdeTableShape>;
+
+export type SdeTableName = keyof typeof sdeTableShapes;
+
+export interface SdeTablePlan {
+  table: SdeTableName;
+  /** One array per row, in the column order of sdeTableShapes. */
+  rows: SqlValue[][];
+}
+
+function tablePlan(table: SdeTableName, rows: SqlValue[][]): SdeTablePlan {
+  return { table, rows };
+}
+
+function buildTypes(
   categoryRows: Array<Record<string, unknown>>,
   groupRows: Array<Record<string, unknown>>,
   typeRows: Array<Record<string, unknown>>
-): number {
+): { plan: SdeTablePlan; count: number } {
   const categories = new Map<number, string>();
   for (const row of categoryRows) {
     const categoryId = integerValue(row, ["categoryID", "category_id", "_key"]);
@@ -365,27 +452,14 @@ function writeTypes(
     });
   }
 
-  const insert = appDb.prepare(`
-    INSERT INTO types(type_id, name, group_id, group_name, category_id, category_name, volume, packaged_volume)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(type_id) DO UPDATE SET
-      name=excluded.name,
-      group_id=excluded.group_id,
-      group_name=excluded.group_name,
-      category_id=excluded.category_id,
-      category_name=excluded.category_name,
-      volume=excluded.volume,
-      packaged_volume=excluded.packaged_volume
-  `);
-
-  let count = 0;
+  const rows: SqlValue[][] = [];
   for (const row of typeRows) {
     const typeId = integerValue(row, ["typeID", "type_id", "_key"]);
     if (typeId === null) continue;
     const groupId = integerValue(row, ["groupID", "group_id"]);
     const group = groupId === null ? null : groups.get(groupId);
     const volume = numberValue(row, ["volume"]);
-    insert.run(
+    rows.push([
       typeId,
       rowName(row, ["name", "typeName", "type_name"], `Type ${typeId}`),
       groupId,
@@ -394,27 +468,17 @@ function writeTypes(
       group?.categoryName ?? null,
       volume,
       numberValue(row, ["packagedVolume", "packaged_volume"]) ?? volume
-    );
-    count += 1;
+    ]);
   }
-  return count;
+  return {
+    plan: tablePlan("types", rows),
+    count: rows.length
+  };
 }
 
-function writeSystems(
-  appDb: Db,
-  systemRows: Array<Record<string, unknown>>
-): Map<number, SystemInfo> {
+function buildSystems(systemRows: Array<Record<string, unknown>>): { plan: SdeTablePlan; systems: Map<number, SystemInfo> } {
   const systems = new Map<number, SystemInfo>();
-  const insert = appDb.prepare(`
-    INSERT INTO systems(system_id, name, security_status, risk_tier, region_id, constellation_id)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(system_id) DO UPDATE SET
-      name=excluded.name,
-      security_status=excluded.security_status,
-      risk_tier=excluded.risk_tier,
-      region_id=excluded.region_id,
-      constellation_id=excluded.constellation_id
-  `);
+  const rows: SqlValue[][] = [];
   for (const row of systemRows) {
     const systemId = integerValue(row, ["solarSystemID", "solar_system_id", "systemID", "system_id", "_key"]);
     if (systemId === null) continue;
@@ -426,102 +490,68 @@ function writeSystems(
       riskTier
     };
     systems.set(systemId, info);
-    insert.run(
+    rows.push([
       systemId,
       info.name,
       security,
       riskTier,
       integerValue(row, ["regionID", "region_id"]),
       integerValue(row, ["constellationID", "constellation_id"])
-    );
+    ]);
   }
-  return systems;
+  return {
+    plan: tablePlan("systems", rows),
+    systems
+  };
 }
 
 interface IdNameTable {
-  table: string;
-  idColumn: string;
+  table: "regions" | "constellations" | "npc_agent_types";
   idKeys: string[];
   nameKeys: string[];
   fallbackPrefix: string;
 }
 
-// Shared id+name upsert for the structurally identical region/constellation/agent-type
-// tables: one integer id column + a name column, "keep the latest name" on conflict. The
-// `idColumn` is interpolated into both the insert column list and the ON CONFLICT target;
-// it comes from this module's static table config (never user input). `writeCorpDivisions`
-// stays separate because it carries extra display/internal name columns.
-function writeIdNameRows(appDb: Db, config: IdNameTable, rows: Array<Record<string, unknown>>): number {
-  const insert = appDb.prepare(`
-    INSERT INTO ${config.table}(${config.idColumn}, name)
-    VALUES (?, ?)
-    ON CONFLICT(${config.idColumn}) DO UPDATE SET name=excluded.name
-  `);
-  let count = 0;
+// Shared id+name rows for the structurally identical region/constellation/agent-type tables:
+// one integer id column + a name column, "keep the latest name". `buildCorpDivisions` stays
+// separate because it carries extra display/internal name columns.
+function buildIdNameRows(config: IdNameTable, rows: Array<Record<string, unknown>>): { plan: SdeTablePlan; count: number } {
+  const planRows: SqlValue[][] = [];
   for (const row of rows) {
     const id = integerValue(row, config.idKeys);
     if (id === null) continue;
-    insert.run(id, rowName(row, config.nameKeys, `${config.fallbackPrefix} ${id}`));
-    count += 1;
+    planRows.push([id, rowName(row, config.nameKeys, `${config.fallbackPrefix} ${id}`)]);
   }
-  return count;
+  return { plan: tablePlan(config.table, planRows), count: planRows.length };
 }
 
-function writeCorpDivisions(appDb: Db, corpDivisionRows: Array<Record<string, unknown>>): number {
-  const insert = appDb.prepare(`
-    INSERT INTO npc_corp_divisions(division_id, name, display_name, internal_name)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(division_id) DO UPDATE SET
-      name=excluded.name,
-      display_name=excluded.display_name,
-      internal_name=excluded.internal_name
-  `);
-  let count = 0;
+function buildCorpDivisions(corpDivisionRows: Array<Record<string, unknown>>): { plan: SdeTablePlan; count: number } {
+  const rows: SqlValue[][] = [];
   for (const row of corpDivisionRows) {
     const divisionId = integerValue(row, ["divisionID", "division_id", "_key"]);
     if (divisionId === null) continue;
-    insert.run(
+    rows.push([
       divisionId,
       rowName(row, ["name"], `Division ${divisionId}`),
       stringValue(row, ["displayName", "display_name"]),
       stringValue(row, ["internalName", "internal_name"])
-    );
-    count += 1;
+    ]);
   }
-  return count;
+  return { plan: tablePlan("npc_corp_divisions", rows), count: rows.length };
 }
 
-function writeAgents(
-  appDb: Db,
+function buildAgents(
   npcCharacterRows: Array<Record<string, unknown>>,
   agentsInSpaceRows: Array<Record<string, unknown>>,
   stations: Map<number, StationInfo>
-): number {
+): { plan: SdeTablePlan; count: number } {
   const inSpaceAgentIds = new Set<number>();
   for (const row of agentsInSpaceRows) {
     const agentId = integerValue(row, ["agentID", "agent_id", "_key"]);
     if (agentId !== null) inSpaceAgentIds.add(agentId);
   }
 
-  const insert = appDb.prepare(`
-    INSERT INTO npc_agents(
-      agent_id, name, corp_id, station_id, system_id,
-      level, division_id, agent_type_id, is_locator, in_space
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(agent_id) DO UPDATE SET
-      name=excluded.name,
-      corp_id=excluded.corp_id,
-      station_id=excluded.station_id,
-      system_id=excluded.system_id,
-      level=excluded.level,
-      division_id=excluded.division_id,
-      agent_type_id=excluded.agent_type_id,
-      is_locator=excluded.is_locator,
-      in_space=excluded.in_space
-  `);
-
-  let count = 0;
+  const rows: SqlValue[][] = [];
   let skipped = 0;
   for (const row of npcCharacterRows) {
     // npcCharacters also carries non-agent NPCs; only rows with an agent block matter here.
@@ -554,7 +584,7 @@ function writeAgents(
       continue;
     }
 
-    insert.run(
+    rows.push([
       agentId,
       rowName(row, ["name"], `Agent ${agentId}`),
       corpId,
@@ -565,33 +595,25 @@ function writeAgents(
       agentTypeId,
       agentRecord.isLocator === true ? 1 : 0,
       inSpaceAgentIds.has(agentId) ? 1 : 0
-    );
-    count += 1;
+    ]);
   }
   if (skipped > 0) {
     console.warn(JSON.stringify({ component: "sde-import", event: "agents_skipped", count: skipped }));
   }
-  return count;
+  return {
+    plan: tablePlan("npc_agents", rows),
+    count: rows.length
+  };
 }
 
-function writeStations(
-  appDb: Db,
+function buildStations(
   stationRows: Array<Record<string, unknown>>,
   systems: Map<number, SystemInfo>,
   corpNames: Map<number, string>,
   operationNames: Map<number, string>
-): Map<number, StationInfo> {
+): { plan: SdeTablePlan; stations: Map<number, StationInfo> } {
   const stations = new Map<number, StationInfo>();
-  const insert = appDb.prepare(`
-    INSERT INTO stations(station_id, name, system_id, owner_corp_id, operation_id, type_id)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(station_id) DO UPDATE SET
-      name=excluded.name,
-      system_id=excluded.system_id,
-      owner_corp_id=excluded.owner_corp_id,
-      operation_id=excluded.operation_id,
-      type_id=excluded.type_id
-  `);
+  const rows: SqlValue[][] = [];
   for (const row of stationRows) {
     const stationId = integerValue(row, ["stationID", "station_id", "_key"]);
     const systemId = integerValue(row, ["solarSystemID", "solar_system_id", "systemID", "system_id"]);
@@ -605,48 +627,31 @@ function writeStations(
       constructStationName(row, stationId, systemName, ownerCorpId, corpNames, operationNames)
     );
     stations.set(stationId, { name, systemId, ownerCorpId });
-    insert.run(
+    rows.push([
       stationId,
       name,
       systemId,
       ownerCorpId,
       integerValue(row, ["operationID", "operation_id"]),
       integerValue(row, ["stationTypeID", "station_type_id", "typeID", "type_id"])
-    );
+    ]);
   }
-  return stations;
+  return {
+    plan: tablePlan("stations", rows),
+    stations
+  };
 }
 
-function writeCorporations(
-  appDb: Db,
+/**
+ * The agent flags here come from the static reference lists; applySdeImport then derives them
+ * from the stored npc_agents rows (syncAgentDerivedCorpFlags), in the same transaction.
+ */
+function buildCorporations(
   corporationRows: Array<Record<string, unknown>>,
   systems: Map<number, SystemInfo>,
   stations: Map<number, StationInfo>
-): number {
-  const insert = appDb.prepare(`
-    INSERT INTO corporations(
-      corp_id, name, faction_id, hq_station_id, hq_station_name,
-      hq_system_id, hq_system_name, hq_security_status, risk_tier, access_risk_tier,
-      lp_source_tier, has_lp_store, has_earnable_lp_source, has_level5_agent, has_l4_l5_security_agent
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(corp_id) DO UPDATE SET
-      name=excluded.name,
-      faction_id=excluded.faction_id,
-      hq_station_id=excluded.hq_station_id,
-      hq_station_name=excluded.hq_station_name,
-      hq_system_id=excluded.hq_system_id,
-      hq_system_name=excluded.hq_system_name,
-      hq_security_status=excluded.hq_security_status,
-      risk_tier=excluded.risk_tier,
-      access_risk_tier=excluded.access_risk_tier,
-      lp_source_tier=excluded.lp_source_tier,
-      has_lp_store=excluded.has_lp_store,
-      has_earnable_lp_source=excluded.has_earnable_lp_source,
-      has_level5_agent=excluded.has_level5_agent,
-      has_l4_l5_security_agent=excluded.has_l4_l5_security_agent
-  `);
-  let count = 0;
+): { plan: SdeTablePlan; count: number } {
+  const rows: SqlValue[][] = [];
   for (const row of corporationRows) {
     const corpId = integerValue(row, ["corporationID", "corporation_id", "_key"]);
     if (corpId === null) continue;
@@ -657,7 +662,7 @@ function writeCorporations(
     const system = systemId === null ? undefined : systems.get(systemId);
     const security = system?.security ?? null;
     const riskTier = system?.riskTier ?? riskTierFromSecurity(security);
-    insert.run(
+    rows.push([
       corpId,
       name,
       integerValue(row, ["factionID", "faction_id"]),
@@ -673,22 +678,21 @@ function writeCorporations(
       hasEarnableLpSource(corpId) ? 1 : 0,
       hasLevel5BasicAgent(corpId) ? 1 : 0,
       hasLevel4Or5SecurityBasicAgent(corpId) ? 1 : 0
-    );
-    count += 1;
+    ]);
   }
-  return count;
+  return {
+    plan: tablePlan("corporations", rows),
+    count: rows.length
+  };
 }
 
-function writeFactionNames(appDb: Db, factions: FactionNameRow[]): number {
+function buildFactionNames(factions: FactionNameRow[]): SdeTablePlan {
   // Upsert, like the other id-name tables: a faction CCP drops keeps its last name, and no
   // listed corporation can point at it anyway (canonicalCorps lists factions through them).
-  const insert = appDb.prepare(`
-    INSERT INTO factions(faction_id, name)
-    VALUES (?, ?)
-    ON CONFLICT(faction_id) DO UPDATE SET name=excluded.name
-  `);
-  for (const faction of factions) insert.run(faction.factionId, faction.name);
-  return factions.length;
+  return tablePlan(
+    "factions",
+    factions.map((faction) => [faction.factionId, faction.name])
+  );
 }
 
 interface CorporationWithoutFactionName {
@@ -714,33 +718,299 @@ function corporationsWithoutFactionName(appDb: Db): CorporationWithoutFactionNam
     .all() as CorporationWithoutFactionName[];
 }
 
-function writeBlueprints(appDb: Db, recipes: BlueprintRecipeRow[]): number {
-  // Only an empty blueprints.jsonl gets here with no recipes (parseBlueprintRecipes throws
-  // for a non-empty file that yields none): keep the existing tables instead of wiping them.
-  if (recipes.length === 0) return 0;
-  // Plain INSERTs: parseBlueprintRecipes already refused duplicate blueprint ids and repeated
-  // types, so a primary-key conflict here would be a bug and must abort the import too.
-  const insertProduct = appDb.prepare(
-    "INSERT INTO blueprint_products(blueprint_type_id, product_type_id, quantity) VALUES (?, ?, ?)"
-  );
-  const insertMaterial = appDb.prepare(
-    "INSERT INTO blueprint_materials(blueprint_type_id, material_type_id, quantity) VALUES (?, ?, ?)"
-  );
-  appDb.prepare("DELETE FROM blueprint_products").run();
-  appDb.prepare("DELETE FROM blueprint_materials").run();
+function buildBlueprintTables(recipes: BlueprintRecipeRow[]): SdeTablePlan[] {
+  // Only an empty blueprints.jsonl gets here with no recipes (parseBlueprintRecipes throws for a
+  // non-empty file that yields none): the stored tables are kept instead of emptied.
+  if (recipes.length === 0) return [];
+  const products: SqlValue[][] = [];
+  const materials: SqlValue[][] = [];
   for (const recipe of recipes) {
-    for (const product of recipe.products) insertProduct.run(recipe.blueprintTypeId, product.typeId, product.quantity);
-    for (const material of recipe.materials) insertMaterial.run(recipe.blueprintTypeId, material.typeId, material.quantity);
+    for (const product of recipe.products) products.push([recipe.blueprintTypeId, product.typeId, product.quantity]);
+    for (const material of recipe.materials) materials.push([recipe.blueprintTypeId, material.typeId, material.quantity]);
   }
-  // bp_manufacture is the frozen pre-JSONL (Fuzzwork-era) recipe table that the calculator
-  // used to fall back to. Nothing reads it any more. Dropping it in the transaction that
-  // fills its replacement means a failed import rolls back with the table still present, so
-  // a rollback to the previous app version keeps its fallback.
-  appDb.exec("DROP TABLE IF EXISTS bp_manufacture");
-  return recipes.length;
+  return [tablePlan("blueprint_products", products), tablePlan("blueprint_materials", materials)];
 }
 
-function recordSourceImport(appDb: Db, reader: SdeArchiveReader, counts: Omit<SdeImportSummary, "source">): void {
+type SdeImportCounts = Omit<SdeImportSummary, "source">;
+
+interface SdeImportPlan {
+  /** In write order: systems before the stations that reference them. */
+  tables: SdeTablePlan[];
+  counts: SdeImportCounts;
+  /** blueprints.jsonl gave recipes: the blueprint tables are replaced and bp_manufacture dropped. */
+  replacesBlueprints: boolean;
+}
+
+const regionTable: IdNameTable = {
+  table: "regions",
+  idKeys: ["regionID", "region_id", "_key"],
+  nameKeys: ["name", "regionName", "region_name"],
+  fallbackPrefix: "Region"
+};
+
+const constellationTable: IdNameTable = {
+  table: "constellations",
+  idKeys: ["constellationID", "constellation_id", "_key"],
+  nameKeys: ["name", "constellationName", "constellation_name"],
+  fallbackPrefix: "Constellation"
+};
+
+const agentTypeTable: IdNameTable = {
+  table: "npc_agent_types",
+  idKeys: ["agentTypeID", "agent_type_id", "_key"],
+  nameKeys: ["name"],
+  fallbackPrefix: "AgentType"
+};
+
+function buildSdeImportPlan(rowSets: SdeRowSets, recipes: BlueprintRecipeRow[], factions: FactionNameRow[]): SdeImportPlan {
+  const types = buildTypes(rowSets.categoryRows, rowSets.groupRows, rowSets.typeRows);
+  const regions = buildIdNameRows(regionTable, rowSets.regionRows);
+  const constellations = buildIdNameRows(constellationTable, rowSets.constellationRows);
+  const systems = buildSystems(rowSets.systemRows);
+  const corpNames = buildNameMap(rowSets.corporationRows, ["corporationID", "corporation_id", "_key"], ["name", "corporationName", "corporation_name"]);
+  const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
+  const stations = buildStations(rowSets.stationRows, systems.systems, corpNames, operationNames);
+  const corporations = buildCorporations(rowSets.corporationRows, systems.systems, stations.stations);
+  const blueprintTables = buildBlueprintTables(recipes);
+  const agentTypes = buildIdNameRows(agentTypeTable, rowSets.agentTypeRows);
+  const corpDivisions = buildCorpDivisions(rowSets.corpDivisionRows);
+  const agents = buildAgents(rowSets.npcCharacterRows, rowSets.agentsInSpaceRows, stations.stations);
+  return {
+    tables: [
+      types.plan,
+      regions.plan,
+      constellations.plan,
+      systems.plan,
+      stations.plan,
+      corporations.plan,
+      buildFactionNames(factions),
+      ...blueprintTables,
+      agentTypes.plan,
+      corpDivisions.plan,
+      agents.plan
+    ],
+    // Key order is part of source_imports.metadata_json.
+    counts: {
+      types: types.count,
+      systems: systems.systems.size,
+      stations: stations.stations.size,
+      corporations: corporations.count,
+      factions: factions.length,
+      blueprints: recipes.length,
+      regions: regions.count,
+      constellations: constellations.count,
+      agentTypes: agentTypes.count,
+      corpDivisions: corpDivisions.count,
+      agents: agents.count
+    },
+    replacesBlueprints: blueprintTables.length > 0
+  };
+}
+
+// -- Comparing the plan with the stored tables, and writing the difference --
+
+/** What one table needs written so that it holds what the archive gives it. */
+export interface SdeTableChanges {
+  table: SdeTableName;
+  /** Rows the table does not have, or holds with other values: upserted. */
+  upserts: SqlValue[][];
+  /** Primary keys of stored rows a replace table no longer has: deleted. */
+  deletes: SqlValue[][];
+}
+
+function rowKey(row: readonly unknown[], keyColumns: number): unknown {
+  return keyColumns === 1 ? row[0] : JSON.stringify(row.slice(0, keyColumns));
+}
+
+/**
+ * Whether a stored row already holds `planned`. better-sqlite3 returns the numbers and strings
+ * SQLite stored, so an unchanged row compares equal column by column (=== also takes -0 for the 0
+ * SQLite stores for it). A value SQLite converts on the way in would compare unequal, which only
+ * costs rewriting that row with the same value.
+ */
+function sameRow(stored: readonly unknown[], planned: readonly SqlValue[]): boolean {
+  for (let index = 0; index < planned.length; index += 1) {
+    if (stored[index] !== planned[index]) return false;
+  }
+  return true;
+}
+
+/**
+ * The rows of `plan` the stored table lacks or holds with other values, and for a replace table
+ * the stored keys the plan no longer has. Exported for its test.
+ */
+export function diffSdeTable(db: Db, plan: SdeTablePlan): { changes: SdeTableChanges; storedRows: number } {
+  const shape = sdeTableShapes[plan.table];
+  const planned = new Map<unknown, SqlValue[]>();
+  for (const row of plan.rows) {
+    const key = rowKey(row, shape.keyColumns);
+    // An upsert table keeps the last row of a key listed twice, as one upsert after another did.
+    // A replace table (the blueprint tables) was written with plain INSERTs, where a key listed
+    // twice aborted the import. parseBlueprintRecipes refuses such input with a message that names
+    // the blueprint; this keeps the abort for a duplicate that gets past it.
+    if (shape.mode === "replace" && planned.has(key)) {
+      throw new Error(`SDE import: ${plan.table} would get the key (${row.slice(0, shape.keyColumns).join(", ")}) twice`);
+    }
+    planned.set(key, row);
+  }
+  const stored = db.prepare(`SELECT ${shape.columns.join(", ")} FROM ${plan.table}`).raw(true).all() as unknown[][];
+  const storedByKey = new Map<unknown, unknown[]>();
+  for (const row of stored) storedByKey.set(rowKey(row, shape.keyColumns), row);
+  const upserts: SqlValue[][] = [];
+  for (const [key, row] of planned) {
+    const current = storedByKey.get(key);
+    if (current === undefined || !sameRow(current, row)) upserts.push(row);
+  }
+  const deletes =
+    shape.mode === "replace"
+      ? stored.filter((row) => !planned.has(rowKey(row, shape.keyColumns))).map((row) => row.slice(0, shape.keyColumns) as SqlValue[])
+      : [];
+  return { changes: { table: plan.table, upserts, deletes }, storedRows: stored.length };
+}
+
+function readSdeImportedAt(db: Db): string | null {
+  const row = db.prepare("SELECT imported_at FROM source_imports WHERE source='ccp-jsonl-sde'").get() as
+    | { imported_at: string }
+    | undefined;
+  return row?.imported_at ?? null;
+}
+
+/** An import worked out and ready to write: what prepareSdeImport returns. */
+export interface PreparedSdeImport {
+  counts: SdeImportCounts;
+  /** Every table's changes, in write order. */
+  tables: SdeTableChanges[];
+  replacesBlueprints: boolean;
+  /** imported_at of the SDE import the tables were compared against; null when there was none. */
+  comparedWithImportAt: string | null;
+  /** Stored rows read for the comparison. */
+  rowsCompared: number;
+  /** Reading and parsing the archive and building the rows. */
+  parseMs: number;
+  /** Reading the stored rows and comparing them. */
+  compareMs: number;
+  /** Set when a worker thread prepared it (sde-import-worker.ts). */
+  worker?: { startMs: number; heapPeakMb: number };
+}
+
+/**
+ * Prepares an import: reads, parses and compares on some thread, and resolves to what
+ * applySdeImport writes. prepareSdeImport does it on the calling thread; sdeImportWorkerPreparer
+ * (sde-import-worker.ts) does it on a worker thread with its own read-only connection.
+ */
+export type SdeImportPreparer = (reader: SdeArchiveReader) => Promise<PreparedSdeImport>;
+
+/**
+ * Reads every JSONL member the import uses, parses the blueprints and faction names (which throw
+ * on a format change, naming the row), builds every row the import writes, and compares them with
+ * the tables in `db`, all in one read transaction so every table is compared with the same version
+ * of the database. Writes nothing.
+ */
+export async function prepareSdeImport(reader: SdeArchiveReader, db: Db): Promise<PreparedSdeImport> {
+  const started = performance.now();
+  const rowSets = await readAllRows(reader);
+  const blueprintRecipes = parseBlueprintRecipes(rowSets.blueprintRows);
+  const factionNames = parseFactionNames(rowSets.factionRows);
+  const plan = buildSdeImportPlan(rowSets, blueprintRecipes, factionNames);
+  const parsed = performance.now();
+  const compared = inReadTransaction(db, () => {
+    const comparedWithImportAt = readSdeImportedAt(db);
+    const diffs = plan.tables.map((table) => diffSdeTable(db, table));
+    return { comparedWithImportAt, diffs };
+  });
+  return {
+    counts: plan.counts,
+    tables: compared.diffs.map((diff) => diff.changes),
+    replacesBlueprints: plan.replacesBlueprints,
+    comparedWithImportAt: compared.comparedWithImportAt,
+    rowsCompared: compared.diffs.reduce((sum, diff) => sum + diff.storedRows, 0),
+    parseMs: Math.round(parsed - started),
+    compareMs: Math.round(performance.now() - parsed)
+  };
+}
+
+function applyTableChanges(appDb: Db, changes: SdeTableChanges): void {
+  if (!Object.hasOwn(sdeTableShapes, changes.table)) throw new Error(`not an SDE table: ${String(changes.table)}`);
+  const shape = sdeTableShapes[changes.table];
+  const keys = shape.columns.slice(0, shape.keyColumns);
+  if (changes.deletes.length > 0) {
+    const remove = appDb.prepare(`DELETE FROM ${changes.table} WHERE ${keys.map((column) => `${column}=?`).join(" AND ")}`);
+    for (const key of changes.deletes) remove.run(...key);
+  }
+  if (changes.upserts.length > 0) {
+    const values = shape.columns.slice(shape.keyColumns);
+    const upsert = appDb.prepare(`
+      INSERT INTO ${changes.table}(${shape.columns.join(", ")})
+      VALUES (${shape.columns.map(() => "?").join(", ")})
+      ON CONFLICT(${keys.join(", ")}) DO UPDATE SET ${values.map((column) => `${column}=excluded.${column}`).join(", ")}
+    `);
+    for (const row of changes.upserts) upsert.run(...row);
+  }
+}
+
+/**
+ * applySdeImport refused a prepared import because another SDE import was recorded after the
+ * prepare compared the tables (a `npm run import-sde` in another process, for one). Nothing was
+ * written; importSde prepares once more against the tables as they are now.
+ */
+export class SdeImportOutdatedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SdeImportOutdatedError";
+  }
+}
+
+interface AppliedSdeImport {
+  unnamed: CorporationWithoutFactionName[];
+  rowsWritten: number;
+  rowsDeleted: number;
+  applyMs: number;
+}
+
+/**
+ * Writes a prepared import in one transaction on `appDb`: every table's changed rows, the
+ * corporation agent flags derived from the stored agents, and the source_imports row. Readers see
+ * the previous SDE until it commits, and a failure anywhere rolls all of it back. Throws, writing
+ * nothing, when another SDE import was recorded after `prepared` compared the tables: its changes
+ * were worked out against rows that may no longer be there.
+ *
+ * The transaction begins IMMEDIATE, taking the write lock before its first statement, which is a
+ * read. While another connection holds the lock (a recompute worker's write transaction, about
+ * 40 ms; a CLI command), BEGIN IMMEDIATE waits up to the connection's busy_timeout. A deferred
+ * transaction that reads first does not wait: in WAL mode its first write fails at once with
+ * SQLITE_BUSY, or with SQLITE_BUSY_SNAPSHOT when another connection committed after the read.
+ */
+export function applySdeImport(appDb: Db, prepared: PreparedSdeImport, reader: SdeArchiveReader): AppliedSdeImport {
+  const started = performance.now();
+  const unnamed = appDb.transaction(() => {
+    const importedAt = readSdeImportedAt(appDb);
+    if (importedAt !== prepared.comparedWithImportAt) {
+      throw new SdeImportOutdatedError(
+        `another SDE import was recorded (imported_at ${importedAt ?? "none"}) after this import compared the tables ` +
+          `with the import of ${prepared.comparedWithImportAt ?? "none"}; nothing was written`
+      );
+    }
+    for (const changes of prepared.tables) applyTableChanges(appDb, changes);
+    // bp_manufacture is the frozen pre-JSONL (Fuzzwork-era) recipe table that the calculator
+    // used to fall back to. Nothing reads it any more. Dropping it in the transaction that
+    // fills its replacement means a failed import rolls back with the table still present, so
+    // a rollback to the previous app version keeps its fallback.
+    if (prepared.replacesBlueprints) appDb.exec("DROP TABLE IF EXISTS bp_manufacture");
+    // Corp agent flags come from the stored agent rows (falls back to the static reference
+    // lists only when there are no agent rows at all).
+    syncAgentDerivedCorpFlags(appDb);
+    recordSourceImport(appDb, reader, prepared.counts);
+    return corporationsWithoutFactionName(appDb);
+  }).immediate();
+  return {
+    unnamed,
+    rowsWritten: prepared.tables.reduce((sum, changes) => sum + changes.upserts.length, 0),
+    rowsDeleted: prepared.tables.reduce((sum, changes) => sum + changes.deletes.length, 0),
+    applyMs: Math.round(performance.now() - started)
+  };
+}
+
+function recordSourceImport(appDb: Db, reader: SdeArchiveReader, counts: SdeImportCounts): void {
   recordSourceImportDb(
     appDb,
     "ccp-jsonl-sde",
@@ -753,7 +1023,16 @@ function recordSourceImport(appDb: Db, reader: SdeArchiveReader, counts: Omit<Sd
   );
 }
 
-export interface ImportSdeOptions extends OpenSdeArchiveOptions {
+export interface SdeImportRunOptions extends OpenSdeArchiveOptions {
+  /**
+   * Where the archive is read, parsed and compared with the stored tables. Default: on the calling
+   * thread, against appDb (prepareSdeImport). The scheduler passes sdeImportWorkerPreparer
+   * (sde-import-worker.ts) so the HTTP thread runs only the write transaction.
+   */
+  prepare?: SdeImportPreparer;
+}
+
+export interface ImportSdeOptions extends SdeImportRunOptions {
   /**
    * Refuse, before anything is written, an archive whose build number is lower than this or
    * missing. The re-import paths set it to the build recorded in source_imports.
@@ -776,84 +1055,47 @@ function assertBuildNotOlder(reader: SdeArchiveReader, minimumBuild: number): vo
   }
 }
 
+/**
+ * Imports an SDE archive. Every JSONL member is read and parsed, and every row compared with the
+ * stored tables, before anything is written (a corrupt member or a blueprints.jsonl format change
+ * throws with the database untouched). Then one transaction writes the rows that differ and the
+ * source_imports row, so readers see either the previous SDE or the new one, never a mix.
+ */
 export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Promise<SdeImportSummary> {
   const reader = await openSdeArchive(options);
   if (options.minimumBuild !== undefined) assertBuildNotOlder(reader, options.minimumBuild);
 
-  // Read all JSONL files before touching the database.
-  // This ensures that a streaming failure (e.g. corrupt archive member) leaves
-  // the database untouched, and that all writes commit or roll back atomically.
-  const rowSets = await readAllRows(reader);
-  // Same for blueprint parsing: a blueprints.jsonl format change throws here, before the
-  // transaction that deletes and rewrites the blueprint tables.
-  const blueprintRecipes = parseBlueprintRecipes(rowSets.blueprintRows);
-  const factionNames = parseFactionNames(rowSets.factionRows);
-
-  // All DB writes in one synchronous transaction — no partial SDE state possible.
-  const tx = appDb.transaction(() => {
-    const types = writeTypes(appDb, rowSets.categoryRows, rowSets.groupRows, rowSets.typeRows);
-    const regions = writeIdNameRows(
-      appDb,
-      {
-        table: "regions",
-        idColumn: "region_id",
-        idKeys: ["regionID", "region_id", "_key"],
-        nameKeys: ["name", "regionName", "region_name"],
-        fallbackPrefix: "Region"
-      },
-      rowSets.regionRows
-    );
-    const constellations = writeIdNameRows(
-      appDb,
-      {
-        table: "constellations",
-        idColumn: "constellation_id",
-        idKeys: ["constellationID", "constellation_id", "_key"],
-        nameKeys: ["name", "constellationName", "constellation_name"],
-        fallbackPrefix: "Constellation"
-      },
-      rowSets.constellationRows
-    );
-    const systems = writeSystems(appDb, rowSets.systemRows);
-    const corpNames = buildNameMap(rowSets.corporationRows, ["corporationID", "corporation_id", "_key"], ["name", "corporationName", "corporation_name"]);
-    const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
-    const stations = writeStations(appDb, rowSets.stationRows, systems, corpNames, operationNames);
-    const corporations = writeCorporations(appDb, rowSets.corporationRows, systems, stations);
-    const factions = writeFactionNames(appDb, factionNames);
-    const blueprints = writeBlueprints(appDb, blueprintRecipes);
-    const agentTypes = writeIdNameRows(
-      appDb,
-      {
-        table: "npc_agent_types",
-        idColumn: "agent_type_id",
-        idKeys: ["agentTypeID", "agent_type_id", "_key"],
-        nameKeys: ["name"],
-        fallbackPrefix: "AgentType"
-      },
-      rowSets.agentTypeRows
-    );
-    const corpDivisions = writeCorpDivisions(appDb, rowSets.corpDivisionRows);
-    const agents = writeAgents(appDb, rowSets.npcCharacterRows, rowSets.agentsInSpaceRows, stations);
-    // Corp agent flags come from the freshly imported agent rows (falls back to the static
-    // reference lists only when no agents were imported at all).
-    syncAgentDerivedCorpFlags(appDb);
-    const counts = {
-      types,
-      systems: systems.size,
-      stations: stations.size,
-      corporations,
-      factions,
-      blueprints,
-      regions,
-      constellations,
-      agentTypes,
-      corpDivisions,
-      agents
-    };
-    recordSourceImport(appDb, reader, counts);
-    return { counts, unnamed: corporationsWithoutFactionName(appDb) };
-  });
-  const { counts, unnamed } = tx();
+  const prepare = options.prepare ?? ((archive: SdeArchiveReader) => prepareSdeImport(archive, appDb));
+  let prepared = await prepare(reader);
+  let applied: AppliedSdeImport;
+  try {
+    applied = applySdeImport(appDb, prepared, reader);
+  } catch (error) {
+    if (!(error instanceof SdeImportOutdatedError)) throw error;
+    // Once: a second import recorded during the second prepare fails this one.
+    console.warn(JSON.stringify({ component: "sde-import", event: "sde_import_reprepared", message: error.message }));
+    prepared = await prepare(reader);
+    applied = applySdeImport(appDb, prepared, reader);
+  }
+  const { counts } = prepared;
+  const { unnamed } = applied;
+  console.log(
+    JSON.stringify({
+      component: "sde-import",
+      event: "sde_imported",
+      build: reader.metadata.buildNumber,
+      prepared_on: prepared.worker === undefined ? "calling_thread" : "worker",
+      parse_ms: prepared.parseMs,
+      compare_ms: prepared.compareMs,
+      rows_compared: prepared.rowsCompared,
+      rows_written: applied.rowsWritten,
+      rows_deleted: applied.rowsDeleted,
+      apply_ms: applied.applyMs,
+      ...(prepared.worker === undefined
+        ? {}
+        : { worker_start_ms: prepared.worker.startMs, worker_heap_peak_mb: prepared.worker.heapPeakMb })
+    })
+  );
 
   // Logged once per import, after the commit. Not a /api/health issue: the data is CCP's, the
   // operator cannot fix it, and those corporations keep working (see corporationsWithoutFactionName).
@@ -899,7 +1141,7 @@ export interface SdeImporterUpgrade {
 async function reimportRecordedBuild(
   appDb: Db,
   record: SdeImportRecord,
-  options: OpenSdeArchiveOptions
+  options: SdeImportRunOptions
 ): Promise<{ summary: SdeImportSummary; downloaded: boolean }> {
   const recordedBuild = record.buildNumber;
   const minimumBuild = recordedBuild ?? undefined;
@@ -935,7 +1177,7 @@ async function reimportRecordedBuild(
  */
 export async function reimportSdeIfImporterChanged(
   appDb: Db,
-  options: OpenSdeArchiveOptions = {}
+  options: SdeImportRunOptions = {}
 ): Promise<SdeImporterUpgrade | null> {
   const record = readSdeImportRecord(appDb);
   if (record === null || record.importerVersion === sdeImporterVersion) return null;
@@ -988,7 +1230,7 @@ function failureStage(error: unknown): SdeRefreshStage {
 // imported build (or without a build number) before writing anything.
 // Every failure is thrown as an SdeRefreshError naming its stage: "check" for that lower
 // number, "download" when the archive could not be fetched, "import" for everything else.
-export async function refreshSde(appDb: Db, options: OpenSdeArchiveOptions = {}): Promise<SdeRefreshResult> {
+export async function refreshSde(appDb: Db, options: SdeImportRunOptions = {}): Promise<SdeRefreshResult> {
   let latestBuild: number | null = null;
   try {
     const record = readSdeImportRecord(appDb);
