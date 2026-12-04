@@ -220,9 +220,10 @@ Hot prices cover the market types behind the first 100 rows of each of the eight
 default sorts, the rows the leaderboard page loads (426 types on a production copy in December
 2026, capped at 500). The cold run reads the whole Forge order book in bulk pages; if a page
 fails or comes back empty before the last page, the run fails and every type keeps its previous
-prices until the next hourly run. An ESI 5xx is retried once after 2 seconds, or after the
-error-limit window resets when fewer than 10 errors are left in it; a dropped connection or
-timeout is retried once.
+prices until the next hourly run. An ESI 5xx is retried up to three times, after 2, 4 and 8
+seconds. When a response reports fewer than 20 errors left in the error-limit window (the fetch
+concurrency of 15 plus 5), every request waits for the window to reset first. A dropped
+connection or timeout is retried once.
 
 `npm run fetch-contracts` scans The Forge's public contracts (configurable via
 `CONTRACT_PRICE_REGIONS`) and rolls scam-filtered ask aggregates into `contract_prices`, which

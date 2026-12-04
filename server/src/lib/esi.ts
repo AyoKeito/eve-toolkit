@@ -2,6 +2,7 @@ import { Db, nowIso } from "../db.js";
 import {
   buildUserAgent,
   esiCacheMaxRows,
+  esiFetchConcurrency,
   esiFetchAgentConnections,
   esiFetchAgentPipelining,
   esiRequestTimeoutMs,
@@ -14,12 +15,13 @@ import { sleep } from "./timers.js";
 const esiBaseUrl = "https://esi.evetech.net";
 const fallbackCacheTtlMs = 5 * 60 * 1000;
 
-// ESI 5xx (mostly the 504s CCP emits under load) are retried once after a 2 s backoff, as the
-// project's ESI rules require. Every 5xx also counts against ESI's error limit, so each extra
-// retry spends budget the rest of the run needs; with 15 requests in flight, the three retries
-// this client used to make could spend 60 of the 100 errors in one burst. A 5xx retry also
-// waits for the error-limit window to reset when the response says the budget is nearly spent.
-const serverErrorRetryLimit = 1;
+// ESI 5xx (mostly the 504s CCP emits under load) are retried up to three times, after 2, 4 and
+// 8 s (the owner's decision of 2026-12-04, over a single retry).
+// Every 5xx also counts against ESI's error limit of 100 per window: with 15 requests in flight,
+// one wave that fails all four attempts spends 60 of them. What keeps that from running the
+// budget out is errorLimitFloor below: a 5xx retry, like every other request, waits for the
+// error-limit window to reset once a response says the budget is under the floor.
+const serverErrorRetryLimit = 3;
 const defaultServerErrorBackoffMs = 2000;
 
 // 429 Too Many Requests is ESI's rate limit on routes such as market history, not an error the
@@ -34,8 +36,16 @@ const rateLimitRetryLimit = 3;
 // retry does not use up a 5xx retry and is counted in transport_retries, not retry_count.
 const transportRetryLimit = 1;
 
-// Remaining error-limit budget below which the client pauses until the window resets.
-const errorLimitFloor = 10;
+/**
+ * Remaining error-limit budget below which the client pauses until the window resets. The pause
+ * stops new requests, not the ones already in flight, and each of those can still come back as
+ * an error. So the floor is the fetch concurrency plus 5 (20 at the default of 15): a full wave
+ * of failures arriving after the pause is set still leaves the budget above zero. A fixed floor
+ * of 10 under 15 concurrent requests could be overrun into a 420.
+ */
+export function errorLimitFloor(): number {
+  return Math.max(10, esiFetchConcurrency() + 5);
+}
 
 /** Retries one request has made so far, per cause; each cause has its own limit above. */
 interface RetryCounts {
@@ -101,8 +111,9 @@ export interface EsiClientOptions {
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
   /**
-   * Wait before a 5xx or transport retry (base * 2**retries so far; both are retried once, so
-   * the wait is the base). Tests override it to keep retries instant.
+   * Base wait before a 5xx or transport retry; each wait is base * 2**retries so far. A 5xx is
+   * retried up to three times (base, 2x base, 4x base), a transport failure once (base). Tests
+   * override it to keep retries instant.
    */
   serverErrorBackoffMs?: number;
 }
@@ -193,6 +204,7 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
   const usePackageFetch = options.fetchImpl === undefined && globalThis.fetch === nativeFetch;
   const requestTimeout = options.requestTimeoutMs ?? esiRequestTimeoutMs();
   const serverErrorBackoffMs = options.serverErrorBackoffMs ?? defaultServerErrorBackoffMs;
+  const errorFloor = errorLimitFloor();
   const stats: EsiClientStats = {
     cache_hits: 0,
     network_requests: 0,
@@ -359,7 +371,7 @@ export function createEsiClient(db: Db, options: EsiClientOptions = {}): EsiClie
     const remain = Number.parseInt(response.headers.get("x-esi-error-limit-remain") ?? "100", 10);
     const resetSeconds = Number.parseInt(response.headers.get("x-esi-error-limit-reset") ?? "0", 10);
     const retryAfter = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
-    const errorBudgetLow = remain < errorLimitFloor && resetSeconds > 0;
+    const errorBudgetLow = remain < errorFloor && resetSeconds > 0;
 
     if (response.status === 420 && retries.errorLimit < 1) {
       done();

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
-import { createEsiClient } from "../src/lib/esi.js";
+import { createEsiClient, errorLimitFloor } from "../src/lib/esi.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -48,7 +48,7 @@ test("ESI client retries a transient 5xx and then succeeds", async () => {
   });
 });
 
-test("ESI client retries a 5xx once, as the ESI rules require, then throws", async () => {
+test("ESI client retries a 5xx three times, waiting 1x, 2x and 4x the base, then throws", async (t) => {
   await withEsiEnv(async () => {
     const db = new Database(":memory:");
     migrate(db);
@@ -57,19 +57,94 @@ test("ESI client retries a 5xx once, as the ESI rules require, then throws", asy
       calls += 1;
       return new Response("gateway timeout", { status: 504, statusText: "Gateway Timeout" });
     };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
 
     try {
-      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
-      await assert.rejects(esi.getJson("/latest/status/?datasource=tranquility", { store: false }), /ESI 504/);
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 100 });
+      const pending = esi.getJson("/latest/status/?datasource=tranquility", { store: false });
+      const rejection = assert.rejects(pending, /ESI 504/);
+      await flush();
+      assert.equal(calls, 1);
+      // Each retry goes out only when its own wait has passed: 100, then 200, then 400 ms.
+      for (const [waitMs, callsAfter] of [[100, 2], [200, 3], [400, 4]] as const) {
+        t.mock.timers.tick(waitMs - 1);
+        await flush();
+        assert.equal(calls, callsAfter - 1, `retry ${callsAfter - 1} waits ${waitMs} ms`);
+        t.mock.timers.tick(1);
+        await flush();
+        assert.equal(calls, callsAfter);
+      }
+      await rejection;
       const stats = esi.getStats();
-      // Before: three 5xx retries, four requests, each 504 spending ESI error budget.
-      assert.equal(stats.network_requests, 2, "original + 1 retry");
-      assert.equal(stats.retry_count, 1);
-      assert.equal(calls, 2);
+      assert.equal(stats.network_requests, 4, "original + 3 retries, and no fifth request");
+      assert.equal(stats.retry_count, 3);
+      assert.equal(calls, 4);
     } finally {
       db.close();
     }
   });
+});
+
+test("ESI client pauses for the error-limit reset while a full wave of in-flight requests can still fail", async (t) => {
+  await withEsiEnv(async () => {
+    const db = new Database(":memory:");
+    migrate(db);
+    // 15 requests run at once by default, so the floor is 20: after a response reporting 19
+    // errors left, 14 more failures already in flight still leave 5. Before: the floor was 10,
+    // a 5xx at 15 left was retried after the 1 ms backoff, and 15 in flight could reach a 420.
+    assert.equal(errorLimitFloor(), 20);
+    let calls = 0;
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("service unavailable", {
+          status: 503,
+          statusText: "Service Unavailable",
+          headers: { "x-esi-error-limit-remain": "15", "x-esi-error-limit-reset": "41" }
+        });
+      }
+      return new Response(JSON.stringify({ players: 21_000 }), {
+        status: 200,
+        headers: { "x-esi-error-limit-remain": "99", "x-esi-error-limit-reset": "41" }
+      });
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const flush = async () => {
+      for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+    };
+
+    try {
+      const esi = createEsiClient(db, { fetchImpl, serverErrorBackoffMs: 1 });
+      const pending = esi.getJson("/latest/status/?datasource=tranquility", { store: false });
+      await flush();
+      assert.equal(calls, 1);
+      t.mock.timers.tick(40_999);
+      await flush();
+      assert.equal(calls, 1, "the retry waits for the 41 s error-limit window");
+      t.mock.timers.tick(1);
+      await flush();
+      assert.equal(calls, 2);
+      assert.deepEqual(await pending, { players: 21_000 });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+test("the error-limit floor follows ESI_FETCH_CONCURRENCY and never drops under 10", () => {
+  const original = process.env.ESI_FETCH_CONCURRENCY;
+  try {
+    process.env.ESI_FETCH_CONCURRENCY = "50";
+    assert.equal(errorLimitFloor(), 55);
+    process.env.ESI_FETCH_CONCURRENCY = "1";
+    assert.equal(errorLimitFloor(), 10);
+  } finally {
+    if (original === undefined) delete process.env.ESI_FETCH_CONCURRENCY;
+    else process.env.ESI_FETCH_CONCURRENCY = original;
+  }
 });
 
 test("ESI client waits for the error-limit reset before retrying a 5xx when the budget is nearly spent", async (t) => {
@@ -116,12 +191,12 @@ test("ESI client waits for the error-limit reset before retrying a 5xx when the 
   });
 });
 
-test("ESI client keeps its 429 retries apart from the single 5xx retry", async (t) => {
+test("ESI client keeps its 429 retries apart from its 5xx retries", async (t) => {
   await withEsiEnv(async () => {
     const db = new Database(":memory:");
     migrate(db);
     // Market history answered 429 (rate limited, Retry-After 1 s) and then a 502 before the
-    // history arrived. The 429 must not use up the 5xx retry.
+    // history arrived. The 429 must not use up a 5xx retry.
     const replies: Array<() => Response> = [
       () => new Response("rate limited", { status: 429, statusText: "Too Many Requests", headers: { "retry-after": "1" } }),
       () => new Response("bad gateway", { status: 502, statusText: "Bad Gateway" }),
