@@ -44,6 +44,13 @@ export interface RefreshLockHandle {
    * running without exclusive access; withRefreshLock and the scheduler then report it failed.
    */
   readonly lost: boolean;
+  /**
+   * Run the heartbeat's ownership check now: true while this process still owns the lock, false
+   * once it is lost. The recompute asks before its first write and before it publishes, so a
+   * takeover between two heartbeats cannot publish a result. Throws when the lock file cannot be
+   * read or written.
+   */
+  verify(): boolean;
 }
 
 export type RefreshLockTryResult =
@@ -190,6 +197,10 @@ function createHandle(lockDir: string, owner: RefreshLockOwner, heartbeatMs: num
     get lost() {
       return lost;
     },
+    verify() {
+      if (!lost) touchHeartbeat();
+      return !lost;
+    },
     release() {
       if (heartbeat) clearInterval(heartbeat);
       heartbeat = null;
@@ -255,10 +266,10 @@ export async function acquireRefreshLock(options: RefreshLockOptions): Promise<R
   }
 }
 
-export async function withRefreshLock<T>(options: RefreshLockOptions, action: () => Promise<T> | T): Promise<T> {
+export async function withRefreshLock<T>(options: RefreshLockOptions, action: (lock: RefreshLockHandle) => Promise<T> | T): Promise<T> {
   const lock = await acquireRefreshLock(options);
   try {
-    const result = await action();
+    const result = await action(lock);
     if (lock.lost) throw new RefreshLockLostError(options.job);
     return result;
   } finally {

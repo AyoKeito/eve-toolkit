@@ -12,6 +12,7 @@ import { killmailWindowDays } from "../src/fetchers/killmails.js";
 import { migrate } from "../src/db.js";
 import { markComputeDirty, readComputeDirty } from "../src/lib/compute-generation.js";
 import { createSchedulerLogger, runLoggedJob } from "../src/jobs/scheduler-log.js";
+import { fetcherSchedule } from "../src/jobs/schedule.js";
 
 type StartupWarmupDeps = {
   importSde(db: Database.Database): Promise<unknown>;
@@ -665,6 +666,51 @@ test("scheduled fetchers report a run to fitsTrendingInputsChanged only when the
       /503/
     );
     assert.equal(changed.length, 3, "a failed run is not reported");
+  } finally {
+    db.close();
+  }
+});
+
+test("scheduled fetchers report a run to computeInputsChanged only when they mark compute dirty", async () => {
+  const db = memoryDb();
+  const changed: string[] = [];
+  const hooks = { computeInputsChanged: (source: string) => changed.push(source) };
+  try {
+    for (const entry of fetcherSchedule) {
+      await scheduler.runScheduledFetcher(db, { job: entry.job, marksComputeDirty: entry.marksComputeDirty }, hooks, async () => 1);
+    }
+    // The market snapshot follows every fetcher whose data the leaderboard reads; killmails is not one.
+    assert.deepEqual(changed, ["esi-prices-hot", "esi-prices-cold", "esi-lp", "esi-adjusted-prices", "esi-history", "esi-contracts"]);
+    assert.deepEqual(
+      changed,
+      fetcherSchedule.filter((entry) => entry.marksComputeDirty).map((entry) => entry.job)
+    );
+
+    await assert.rejects(
+      scheduler.runScheduledFetcher(db, { job: "esi-prices-hot", marksComputeDirty: true }, hooks, async () => {
+        throw new Error("ESI 504");
+      }),
+      /504/
+    );
+    assert.equal(changed.length, 6, "a failed run is not reported");
+  } finally {
+    db.close();
+  }
+});
+
+test("the SDE refresh reports an import to computeInputsChanged and marks compute dirty; a run that imported nothing does neither", async () => {
+  const db = memoryDb();
+  const changed: string[] = [];
+  const hooks = { computeInputsChanged: (source: string) => changed.push(source) };
+  const refreshed = (imported: boolean) => async () => ({ imported, build: 3772124, previousBuild: 3766037, latestBuild: 3772124, pruned: [] });
+  try {
+    await scheduler.runSdeRefreshJob(db, hooks, refreshed(false));
+    assert.deepEqual(changed, []);
+    assert.equal(readComputeDirty(db), null);
+
+    await scheduler.runSdeRefreshJob(db, hooks, refreshed(true));
+    assert.deepEqual(changed, ["sde-refresh"]);
+    assert.ok(readComputeDirty(db), "the debounced recompute picks the new build up");
   } finally {
     db.close();
   }

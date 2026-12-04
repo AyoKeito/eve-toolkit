@@ -77,13 +77,13 @@ export function rankHotTierTypes(
 }
 
 /**
- * Rewrite prices.rank_hot from the canonical default leaderboard lists (grouped, suspicious rows
- * hidden, best basis) that materializeCanonicalResponses just built: the n=100 list of every
- * materialized sort (hotTierLists), ranked by rankHotTierTypes up to hotTierTypeBudget types.
- * `rows` are the calc rows this recompute wrote; every list entry must be one of them. Returns
- * the number of ranked types.
+ * Rank the hot tier from the canonical default leaderboard lists (grouped, suspicious rows
+ * hidden, best basis) the recompute just built: the n=100 list of every materialized sort
+ * (hotTierLists), ranked by rankHotTierTypes up to hotTierTypeBudget types. `rows` are the calc
+ * rows of that recompute; every list entry must be one of them. Reads prices (which types have
+ * market orders); writes nothing (storeHotTierRanks does).
  */
-export function writeHotTierRanks(db: Db, rows: readonly OfferCalc[], materialized: readonly MaterializedList[]): number {
+export function rankHotTier(db: Db, rows: readonly OfferCalc[], materialized: readonly MaterializedList[]): number[] {
   const rowsById = new Map(rows.map((row) => [row.offer_id, row]));
   const lists = hotTierLists(materialized);
   const marketTypes = new Set(
@@ -91,7 +91,7 @@ export function writeHotTierRanks(db: Db, rows: readonly OfferCalc[], materializ
       (row) => row.type_id
     )
   );
-  const ranked = rankHotTierTypes(
+  return rankHotTierTypes(
     lists,
     (offerId) => {
       const row = rowsById.get(offerId);
@@ -101,12 +101,11 @@ export function writeHotTierRanks(db: Db, rows: readonly OfferCalc[], materializ
     marketTypes,
     hotTierTypeBudget
   );
+}
 
-  const tx = db.transaction(() => {
-    db.prepare("UPDATE prices SET rank_hot=NULL WHERE rank_hot IS NOT NULL").run();
-    const updateHot = db.prepare("UPDATE prices SET rank_hot=? WHERE type_id=?");
-    ranked.forEach((typeId, index) => updateHot.run(index + 1, typeId));
-  });
-  tx();
-  return ranked.length;
+/** Rewrite prices.rank_hot to `ranked` (rank 1 first). Call inside the caller's transaction. */
+export function storeHotTierRanks(db: Db, ranked: readonly number[]): void {
+  db.prepare("UPDATE prices SET rank_hot=NULL WHERE rank_hot IS NOT NULL").run();
+  const updateHot = db.prepare("UPDATE prices SET rank_hot=? WHERE type_id=?");
+  ranked.forEach((typeId, index) => updateHot.run(index + 1, typeId));
 }

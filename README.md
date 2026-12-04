@@ -188,6 +188,22 @@ SDE check 12:03, LP offers 12:09, adjusted prices 12:13, market history 12:17 (E
 previous day at 11:05), killmails 12:37 and public contracts 13:07. There is no VACUUM job; see
 [`docs/RETENTION.md`](docs/RETENTION.md) for why and for what the file size does instead.
 
+Each fetcher run that changed market or offer data marks the leaderboard for recompute, and the
+`compute-debounced` job recomputes it at the first 2-minute tick at least `COMPUTE_DEBOUNCE_MS`
+(default 30 s) after the first mark.
+The recompute runs on a worker thread with its own SQLite connection, so the HTTP thread keeps
+serving while it runs (5 to 8 s on a production copy in December 2026). It stores only the `calc`
+rows whose values changed, in write transactions of about 40 ms with an 80 ms pause between them,
+then publishes the new lists in one short transaction. A run that changes nothing still publishes
+and counts as a compute; `calc.computed_at` is when a row's values last changed. A failed run
+publishes nothing, leaves the leaderboard marked, and is retried at the next tick; the app log
+shows `recompute failed` with the error and `/api/health` shows it as `compute_failed`. A run with
+no result after 10 minutes is stopped and fails the same way. When the leaderboard has been marked
+for more than 30 minutes and no recompute has succeeded in those 30 minutes, `/api/health` shows
+`compute_stale`; a normal mark is computed within about 10 minutes, even with the longest
+`COMPUTE_DEBOUNCE_MS` (5 minutes). Each successful run logs one `{"component":"recompute",...}`
+line with the rows written, the longest write transaction and the duration.
+
 An hourly catch-up at :25 (not 11:25) reruns a daily fetcher or the backup whose last run failed,
 or whose slot passed without a successful run, and reruns killmails while days in their window
 are due. A job that starts more than a second after its slot logs `late` in `scheduler.log`; a
@@ -257,9 +273,17 @@ after deploying; the daily run afterwards only touches new contracts.
   version 3 or later), the last database backup (`backup_failed`, `stale_backup`,
   `backup_rotation_failed`), SDE metadata, the stored trending-fits result and its last refresh
   (`fits_trending`; issue `fits_trending_failed` when the last refresh failed, `fits_trending_missing`
-  when a window still has no stored result 10 minutes after startup), and the in-memory response
-  caches' entries and bytes (`memory_caches`). It reads a few indexed rows per request and scans no table.
-- `POST /api/refresh` — recomputes `calc`; requires `X-Admin-Token`.
+  when a window still has no stored result 10 minutes after startup), the last leaderboard
+  recompute (`last_full_compute` and `compute`: last attempt, trigger, last success, last error,
+  duration, rows, rows written and longest write transaction; issue `compute_failed` while the
+  latest attempt failed, `compute_stale` while the leaderboard has waited more than 30 minutes for
+  a recompute and none succeeded in that time), and the in-memory response caches' entries and
+  bytes (`memory_caches`).
+  It reads a few indexed rows per request and scans no table.
+- `POST /api/refresh` — recomputes the leaderboard now and answers `{ "status": "ok", "rows": n }`
+  once the result is published (about 5 to 8 s; other requests are served meanwhile). It answers
+  `409 refresh_busy` at once while a CLI data command or another recompute (scheduled, startup or
+  `npm run compute`) holds its lock. Requires `X-Admin-Token`.
 
 LP surfaces exclude SDE corporations without an earnable LP source. Default leaderboard guardrails
 show all risk tiers, standard LP only, `minVolume=0`, suspicious/vanity/blueprint-copy rows

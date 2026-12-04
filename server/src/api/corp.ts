@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { Db } from "../db.js";
-import { listOfferCalcs, summarizeOfferCalc } from "../calc/ratio.js";
+import { ensureMarketSnapshot, listOfferCalcs, summarizeOfferCalc } from "../calc/ratio.js";
 import { currentComputeGeneration, computeGenerationEtag, responseEtag } from "../lib/compute-generation.js";
 import { sendCachedResponse, sendNotModifiedIfFresh, setApiCacheHeaders } from "../lib/api-cache-headers.js";
 import type { ClientBudget } from "../lib/client-budget.js";
@@ -45,7 +45,8 @@ export async function registerCorpRoutes(app: FastifyInstance, db: Db, liveCompu
     const client = requestClientKey(request);
     const budget = liveComputes.admit(client);
     if (!budget.allowed) return sendLiveComputeLimited(reply, liveComputes, budget.retryAfterS);
-    const rows = liveComputes.spend(client, () => listOfferCalcs(db, query).map((row) => summarizeOfferCalc(row, query.basis)));
+    const snapshot = await ensureMarketSnapshot(db);
+    const rows = liveComputes.spend(client, () => listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis)));
     setApiCacheHeaders(reply, etag);
     return { corp, rows };
   });

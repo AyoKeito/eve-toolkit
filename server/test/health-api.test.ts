@@ -5,6 +5,8 @@ import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { migrate, recordFetcherFailure, recordFetcherSuccess } from "../src/db.js";
 import { fitsTrendingMissingGraceS, registerHealthRoutes } from "../src/api/health.js";
+import { markComputeDirty } from "../src/lib/compute-generation.js";
+import { computeStaleAfterMs, writeComputeStatus } from "../src/lib/compute-status.js";
 import { trendingWindowKeys } from "../src/calc/trending-fits.js";
 import { storeTrendingWindows } from "../src/jobs/fits-trending.js";
 
@@ -251,6 +253,64 @@ test("health flags missing trending fits windows once the process has run past t
   db.close();
 });
 
+test("health flags compute_stale when compute has waited longer than computeStaleAfterMs for a recompute and none succeeded in that time", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const nowMs = Date.parse("2026-12-04T12:00:00.000Z");
+  const app = Fastify();
+  await registerHealthRoutes(app, db, { nowMs: () => nowMs });
+  const stale = async (): Promise<boolean> => ((await app.inject("/api/health")).json() as { issues: string[] }).issues.includes("compute_stale");
+  const minutes = 60 * 1000;
+  const ago = (ms: number): Date => new Date(nowMs - ms);
+  const lastSuccess = (msAgo: number): void =>
+    writeComputeStatus(db, {
+      last_attempt_at: ago(msAgo).toISOString(),
+      last_trigger: "esi-prices-hot",
+      last_success_at: ago(msAgo).toISOString(),
+      last_error_at: null,
+      last_error: null,
+      duration_ms: 7000,
+      rows: 31_023,
+      rows_written: 20_762,
+      max_write_tx_ms: 81
+    });
+  const dirtySince = (msAgo: number | null): void => {
+    db.prepare("DELETE FROM kv WHERE key IN ('compute_dirty_seq', 'compute_dirty_since', 'compute_dirty_reason')").run();
+    if (msAgo !== null) markComputeDirty(db, "esi-prices-hot", ago(msAgo));
+  };
+
+  // Marked longer ago than the threshold, never computed: stale.
+  dirtySince(computeStaleAfterMs + 1);
+  assert.equal(await stale(), true);
+
+  // The last success is two hours old, but nothing changed since: nothing to compute.
+  lastSuccess(120 * minutes);
+  dirtySince(null);
+  assert.equal(await stale(), false);
+
+  // Marked two hours ago and no success for two hours: stale; exactly at the threshold not yet.
+  dirtySince(120 * minutes);
+  assert.equal(await stale(), true);
+  dirtySince(computeStaleAfterMs);
+  lastSuccess(computeStaleAfterMs);
+  assert.equal(await stale(), false);
+  dirtySince(computeStaleAfterMs + 1);
+  lastSuccess(computeStaleAfterMs + 1);
+  assert.equal(await stale(), true);
+
+  // Fresh: an old mark (newer marks arrived while runs computed keep its time) with a success
+  // 3 minutes ago, or a mark made 3 minutes ago after a quiet two hours.
+  dirtySince(120 * minutes);
+  lastSuccess(3 * minutes);
+  assert.equal(await stale(), false);
+  dirtySince(3 * minutes);
+  lastSuccess(120 * minutes);
+  assert.equal(await stale(), false);
+
+  await app.close();
+  db.close();
+});
+
 /**
  * Tables /api/health may read whole: one row per fetcher name, one per stored trending window.
  * Everything else (calc, prices, history, killmails, ...) grows with the data.
@@ -275,7 +335,7 @@ test("health scans no table that grows with the data: every statement finds its 
     db.prepare = original;
   }
 
-  assert.ok(prepared.some((sql) => /\bcalc\b/.test(sql)), "health reads calc (MAX(computed_at) and the empty-table probe)");
+  assert.ok(prepared.some((sql) => /\bcalc\b/.test(sql)), "health reads calc (the empty-table probe)");
   for (const sql of prepared) {
     // COUNT(*) reads every row (66 ms warm on a production copy when health counted six tables).
     assert.doesNotMatch(sql, /\bCOUNT\s*\(/i, sql);
@@ -291,10 +351,12 @@ test("health scans no table that grows with the data: every statement finds its 
       assert.doesNotMatch(sql, /\b(?:MAX|MIN|SUM|AVG|GROUP BY|ORDER BY)\b/i, `${sql}: ${detail}`);
     }
   }
-  const lastCompute = prepared.find((sql) => /MAX\(computed_at\)/.test(sql));
-  assert.ok(lastCompute, "health reads the last compute time");
-  const lastComputePlan = (db.prepare(`EXPLAIN QUERY PLAN ${lastCompute}`).all() as Array<{ detail: string }>).map((row) => row.detail);
-  assert.deepEqual(lastComputePlan, ["SEARCH calc USING COVERING INDEX idx_calc_computed_at"]);
+  // The last compute time is one kv row (compute_status), not MAX(computed_at) over calc.
+  assert.deepEqual(
+    prepared.filter((sql) => /\bcalc\b/.test(sql) && /computed_at/.test(sql)),
+    [],
+    "health reads no calc.computed_at"
+  );
 
   await app.close();
   db.close();

@@ -1,5 +1,5 @@
 import type { Db } from "../db.js";
-import { nowIso } from "../db.js";
+import { inReadTransaction, nowIso } from "../db.js";
 import { compressBrotli } from "./compress.js";
 import { type Basis, type OfferQuery, type OfferSummary, type SortBy } from "../calc/ratio.js";
 // Value imports come from the leaf modules, not the ratio.js barrel: the barrel
@@ -7,6 +7,7 @@ import { type Basis, type OfferQuery, type OfferSummary, type SortBy } from "../
 // through it would create a partial-export init cycle. (The ratio.js imports above
 // are type-only and erased at runtime, so they carry no such edge.)
 import { listOfferCalcs } from "../calc/offer-list.js";
+import type { MarketSnapshot } from "../calc/market-snapshot.js";
 import { SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../calc/offer-calc.js";
 // Value imports from the leaf modules (not the ratio.js barrel — see note above).
 import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis } from "../calc/offer-types.js";
@@ -24,7 +25,8 @@ type ResponseCacheRow = {
   etag: string;
 };
 
-interface BuiltResponseCacheRecord {
+/** One response_cache row as built: its body, brotli copy and generation ETag. */
+export interface BuiltResponseCacheRecord {
   cacheKey: string;
   generation: number;
   contentType: string;
@@ -468,13 +470,14 @@ const MANUFACTURER_PRESET: OfferQuery = {
 
 function materializeManufacturerPreset(
   db: Db,
-  addResponse: (cacheKey: string, contentType: string, bodyText: string) => void
+  addResponse: (cacheKey: string, contentType: string, bodyText: string) => void,
+  snapshot: MarketSnapshot | undefined
 ): void {
   // One live pass at the deepest n + landing sort; the shallower n bodies are slices
   // of the same iskPerLp-sorted, grouped, ranked list (listOfferCalcs groups before
   // the n-slice, so slicing the n=500 list yields exactly the n=100 / n=200 lists).
   // baseOfferIds restricts to manufacture rows, so this computes only buildable offers.
-  const ranked = listOfferCalcs(db, { ...MANUFACTURER_PRESET, n: 500, sortBy: "iskPerLp" });
+  const ranked = listOfferCalcs(db, { ...MANUFACTURER_PRESET, n: 500, sortBy: "iskPerLp" }, snapshot);
   for (const n of [100, 200, 500]) {
     const rows = ranked.slice(0, n).map((row, index) => summarizeOfferCalc({ ...row, rank: index + 1 }));
     const key = responseCacheKey("/api/offers/top", { ...MANUFACTURER_PRESET, n, sortBy: "iskPerLp" });
@@ -488,18 +491,30 @@ function materializeManufacturerPreset(
  */
 export type CanonicalListObserver = (sortBy: SortBy, n: number, offerIds: number[]) => void;
 
-export function materializeCanonicalResponses(
+export interface BuiltCanonicalResponses {
+  records: BuiltResponseCacheRecord[];
+  /** Building the bodies, without compression. */
+  buildMs: number;
+  compressMs: number;
+}
+
+/**
+ * Build every materialized response body (the canonical lists, CSV, /api/corps, the manufacturer
+ * preset) from the stored calc rows, for `generation`. Writes nothing. The manufacturer preset is
+ * computed live, priced from `snapshot` (default: `db`'s current market snapshot); the recompute
+ * passes the one it priced the calc rows from.
+ */
+export function buildCanonicalResponses(
   db: Db,
-  generation = currentComputeGeneration(db),
-  onCanonicalList?: CanonicalListObserver
-): string[] {
+  generation: number,
+  onCanonicalList?: CanonicalListObserver,
+  snapshot?: MarketSnapshot
+): BuiltCanonicalResponses {
   const startedAt = Date.now();
   let compressMs = 0;
   const records: BuiltResponseCacheRecord[] = [];
-  const keys: string[] = [];
 
   function addResponse(cacheKey: string, contentType: string, bodyText: string): void {
-    keys.push(cacheKey);
     records.push(
       buildResponseRecord(cacheKey, generation, contentType, bodyText, (ms) => {
         compressMs += ms;
@@ -527,10 +542,12 @@ export function materializeCanonicalResponses(
   const corpsKey = responseCacheKey("/api/corps", {});
   addResponse(corpsKey, "application/json; charset=utf-8", JSON.stringify(canonicalCorps(db)));
 
-  materializeManufacturerPreset(db, addResponse);
+  materializeManufacturerPreset(db, addResponse, snapshot);
 
-  const buildAndCompressMs = Date.now() - startedAt;
-  const insert = db.prepare(`
+  return { records, buildMs: Math.max(0, Date.now() - startedAt - compressMs), compressMs };
+}
+
+const upsertResponseSql = `
     INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(cache_key) DO UPDATE SET
@@ -540,35 +557,73 @@ export function materializeCanonicalResponses(
       body_brotli=excluded.body_brotli,
       etag=excluded.etag,
       computed_at=excluded.computed_at
-  `);
-  const dbStart = Date.now();
-  const tx = db.transaction(() => {
-    db.prepare("DELETE FROM response_cache").run();
-    for (const record of records) {
-      insert.run(
-        record.cacheKey,
-        record.generation,
-        record.contentType,
-        record.body,
-        record.bodyBrotli,
-        record.etag,
-        record.computedAt
-      );
+  `;
+
+/** A stored response body, for comparing with a newly built one. */
+export interface StoredResponseBody {
+  content_type: string;
+  body: Buffer;
+}
+
+/** Every stored response body by cache key. */
+export function readStoredResponseBodies(db: Db): Map<string, StoredResponseBody> {
+  const rows = db.prepare("SELECT cache_key, content_type, body FROM response_cache").all() as Array<StoredResponseBody & { cache_key: string }>;
+  return new Map(rows.map((row) => [row.cache_key, { content_type: row.content_type, body: row.body }]));
+}
+
+/**
+ * Make response_cache hold exactly `records`. A record whose body equals the stored one (`stored`,
+ * read earlier) only gets its generation and ETag moved on, which rewrites one small cell instead
+ * of the body's overflow pages; others are written whole; keys not in `records` are deleted.
+ * Call inside the caller's transaction. Returns the number of bodies written whole.
+ */
+export function writeResponseRecords(db: Db, records: readonly BuiltResponseCacheRecord[], stored: ReadonlyMap<string, StoredResponseBody>): number {
+  const upsert = db.prepare(upsertResponseSql);
+  const touch = db.prepare("UPDATE response_cache SET generation=?, etag=? WHERE cache_key=?");
+  let written = 0;
+  for (const record of records) {
+    const previous = stored.get(record.cacheKey);
+    if (previous && previous.content_type === record.contentType && previous.body.equals(record.body)) {
+      touch.run(record.generation, record.etag, record.cacheKey);
+      continue;
     }
-  });
-  tx();
+    upsert.run(record.cacheKey, record.generation, record.contentType, record.body, record.bodyBrotli, record.etag, record.computedAt);
+    written += 1;
+  }
+  const keys = records.map((record) => record.cacheKey);
+  db.prepare(`DELETE FROM response_cache WHERE cache_key NOT IN (${keys.map(() => "?").join(", ")})`).run(...keys);
+  return written;
+}
+
+/**
+ * Build every materialized response from the stored calc rows, in one read transaction, and
+ * replace response_cache with them, in one write transaction. The recompute calls
+ * buildCanonicalResponses and writeResponseRecords itself, to publish the bodies in the
+ * transaction that moves the generation (calc/offer-persist.ts); nothing in the app calls this.
+ */
+export function materializeCanonicalResponses(
+  db: Db,
+  generation = currentComputeGeneration(db),
+  onCanonicalList?: CanonicalListObserver
+): string[] {
+  const startedAt = Date.now();
+  const built = inReadTransaction(db, () => buildCanonicalResponses(db, generation, onCanonicalList));
+  const dbStart = Date.now();
+  db.transaction(() => {
+    writeResponseRecords(db, built.records, new Map());
+  })();
   const dbMs = Date.now() - dbStart;
   console.log(
     JSON.stringify({
       component: "response_materialize",
-      keys: keys.length,
-      build_ms: Math.max(0, buildAndCompressMs - compressMs),
-      compress_ms: compressMs,
+      keys: built.records.length,
+      build_ms: built.buildMs,
+      compress_ms: built.compressMs,
       db_ms: dbMs,
       duration_ms: Date.now() - startedAt
     })
   );
-  return keys;
+  return built.records.map((record) => record.cacheKey);
 }
 
 export function applyLpPerHour(body: Buffer, lpPerHour: number | undefined, basis: Basis = "best"): { body: Buffer; changed: boolean } {

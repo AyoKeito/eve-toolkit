@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir, loadConfig } from "./config.js";
+import { seedComputeStatusFromCalc } from "./lib/compute-status.js";
 import { errorMessage } from "./lib/parse.js";
 import {
   hasEarnableLpSource,
@@ -61,11 +62,31 @@ const calcColumnDefs: CalcColumn[] = [
   { name: "days_to_fill", definition: "REAL" },
   { name: "avg_daily_volume_28d", definition: "REAL" },
   { name: "cargo_m3", definition: "REAL" },
+  // Hash of every column above (calc/offer-persist.ts rowContentHash): a recompute rewrites only
+  // the rows whose hash changed. NULL on rows written before the column existed, so the first run
+  // after the upgrade rewrites every row once.
+  { name: "content_hash", definition: "TEXT" },
+  // When the row's stored values last changed (the run that wrote it). A run that changes no
+  // value leaves it; the time of the last compute is kv compute_status (lib/compute-status.ts).
   { name: "computed_at", definition: "TEXT NOT NULL", base: true }
 ];
 
 /** Names of all `calc` columns, in DDL order. Exported for schema tests. */
 export const calcColumnNames: readonly string[] = calcColumnDefs.map((column) => column.name);
+
+/**
+ * The CREATE statement of the offer search index under `name` (schema-qualified when needed).
+ * The recompute (calc/offer-persist.ts runRecompute) builds a replacement under another name and
+ * swaps it in.
+ */
+export function offerSearchFtsSql(name: string): string {
+  return `CREATE VIRTUAL TABLE ${name} USING fts5(
+      offer_name,
+      corp_name,
+      product_names,
+      content=''
+    )`;
+}
 
 export function nowIso(): string {
   return new Date().toISOString();
@@ -76,16 +97,53 @@ export function openDb(dbPath = loadConfig().dbPath): Db {
   fs.mkdirSync(dataDir, { recursive: true });
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");
+  configureConnection(db);
+  migrate(db);
+  return db;
+}
+
+/**
+ * WAL pages after which a commit checkpoints (copies the WAL into the database file) on the
+ * committing connection. RecomputeRunner turns it off on the HTTP thread's connection while a
+ * recompute runs, and back on after.
+ */
+export const walAutocheckpointPages = 1000;
+
+/**
+ * The per-connection settings of every read-write connection to the app database: openDb's, and
+ * the recompute worker's (jobs/recompute-worker.ts), which opens its own connection to a
+ * database openDb has already migrated. journal_mode is stored in the file, so openDb sets it once.
+ */
+export function configureConnection(db: Db): void {
   db.pragma("synchronous = NORMAL");
   db.pragma("foreign_keys = ON");
   db.pragma("cache_size = -262144");
   db.pragma("mmap_size = 1073741824");
   db.pragma("temp_store = MEMORY");
-  db.pragma("wal_autocheckpoint = 1000");
+  db.pragma(`wal_autocheckpoint = ${walAutocheckpointPages}`);
   db.pragma("journal_size_limit = 67108864");
   db.pragma("busy_timeout = 5000");
-  migrate(db);
-  return db;
+}
+
+/**
+ * Run `body` inside one read transaction on `db`, so every statement in it reads the same version
+ * of the database while other connections commit (the recompute worker commits calc rows every
+ * 120 ms for about 5 s per run). Inside a transaction the caller already opened, `body` runs in
+ * that one. The transaction ends on every exit, a throw included. `body` must not write, and
+ * must not await: a read transaction held across an await would hold back every WAL checkpoint.
+ */
+export function inReadTransaction<T>(db: Db, body: () => T): T {
+  if (db.inTransaction) return body();
+  db.exec("BEGIN");
+  let result: T;
+  try {
+    result = body();
+  } catch (error) {
+    if (db.inTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
+  db.exec("COMMIT");
+  return result;
 }
 
 /**
@@ -94,6 +152,8 @@ export function openDb(dbPath = loadConfig().dbPath): Db {
  * command) commits nothing and never waits for the write lock another process holds.
  */
 export function migrate(db: Db): void {
+  // Before dropRetiredSchema: the seed reads MAX(calc.computed_at) through idx_calc_computed_at.
+  seedComputeStatusFromCalc(db);
   dropRetiredSchema(db);
   migratePricesBook(db);
   migrateHistoryWindowColumns(db);
@@ -424,12 +484,7 @@ export function migrate(db: Db): void {
       FOREIGN KEY(offer_id) REFERENCES offers(offer_id) ON DELETE CASCADE
     );
 
-    CREATE VIRTUAL TABLE IF NOT EXISTS offer_search_fts USING fts5(
-      offer_name,
-      corp_name,
-      product_names,
-      content=''
-    );
+    ${offerSearchFtsSql("IF NOT EXISTS offer_search_fts")};
 
     CREATE TABLE IF NOT EXISTS calc(${calcColumns});
 
@@ -610,13 +665,7 @@ export function migrate(db: Db): void {
     CREATE INDEX IF NOT EXISTS idx_offer_market_types_offer ON offer_market_types(offer_id);
     CREATE INDEX IF NOT EXISTS idx_prices_rank_hot ON prices(rank_hot);
     CREATE INDEX IF NOT EXISTS idx_calc_instant ON calc(isk_per_lp_instant DESC, offer_id);
-    CREATE INDEX IF NOT EXISTS idx_calc_patient ON calc(isk_per_lp_patient DESC, offer_id);
-    CREATE INDEX IF NOT EXISTS idx_calc_roi ON calc(roi_instant DESC, offer_id);
-    CREATE INDEX IF NOT EXISTS idx_calc_days ON calc(days_of_supply ASC, offer_id);
     CREATE INDEX IF NOT EXISTS idx_calc_corp_instant ON calc(corp_id, isk_per_lp_instant DESC, offer_id);
-    -- /api/health reads MAX(computed_at) on every request; without this it scanned all of calc
-    -- (77 ms warm on a production copy, 2026-12-03).
-    CREATE INDEX IF NOT EXISTS idx_calc_computed_at ON calc(computed_at);
     CREATE INDEX IF NOT EXISTS idx_offer_meta_offer ON offer_meta(offer_id);
     CREATE INDEX IF NOT EXISTS idx_esi_cache_expires ON esi_cache(expires_at);
     CREATE INDEX IF NOT EXISTS idx_missions_arc_position ON missions(arc_id, arc_position, mission_id);
@@ -674,7 +723,6 @@ export function migrate(db: Db): void {
       has_manufactured_bpc,
       isk_per_lp_instant DESC
     );
-    CREATE INDEX IF NOT EXISTS idx_calc_volume ON calc(avg_daily_volume_28d DESC, offer_id);
   `);
   deleteCachedBulkOrderPages(db);
   updateCorporationsWhere(db, "lp_source_tier='STANDARD'", "lp_source_tier IS NULL OR lp_source_tier=''");
@@ -705,16 +753,29 @@ export function migrate(db: Db): void {
  * - idx_killmail_items_km: duplicated the leading column of killmail_items' primary key,
  *   which serves every lookup by killmail_id;
  * - idx_prices_book_type_side_rank: duplicated prices_book's primary key (type_id, side, rank).
- * On a production copy the four drops took about 0.2 s together.
+ * - idx_calc_patient, idx_calc_roi, idx_calc_days, idx_calc_volume: no query plan uses them. The
+ *   list queries order by an expression (offer-sort offerOrderBySql) that no index matches;
+ *   EXPLAIN QUERY PLAN of the 191 statements the list code runs over every sort, basis and
+ *   filter (2026-12-04) used idx_calc_fast_filters, idx_calc_corp_instant, idx_calc_instant or
+ *   the primary key, never these. They made a full-catalog rewrite of calc about 26% slower.
+ * - idx_calc_computed_at: served /api/health's MAX(computed_at); health reads kv compute_status
+ *   now (lib/compute-status.ts), seeded from it by seedComputeStatusFromCalc before this drop.
+ * On a production copy the four first drops took about 0.2 s together.
  */
 const retiredSchemaObjects: ReadonlyArray<{ type: "table" | "index"; name: string }> = [
   { type: "table", name: "calc_prev" },
   { type: "index", name: "idx_calc_default_filter" },
   { type: "index", name: "idx_killmail_items_km" },
-  { type: "index", name: "idx_prices_book_type_side_rank" }
+  { type: "index", name: "idx_prices_book_type_side_rank" },
+  { type: "index", name: "idx_calc_patient" },
+  { type: "index", name: "idx_calc_roi" },
+  { type: "index", name: "idx_calc_days" },
+  { type: "index", name: "idx_calc_volume" },
+  { type: "index", name: "idx_calc_computed_at" }
 ];
 
-function schemaObjectExists(db: Db, type: "table" | "index", name: string): boolean {
+/** Whether sqlite_master holds a `type` named `name` (an FTS5 table is a "table"). */
+export function schemaObjectExists(db: Db, type: "table" | "index", name: string): boolean {
   return db.prepare("SELECT 1 FROM sqlite_master WHERE type=? AND name=?").get(type, name) !== undefined;
 }
 

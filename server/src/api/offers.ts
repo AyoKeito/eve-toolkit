@@ -4,11 +4,12 @@ import {
   calculateOffer,
   createOfferCalcMemo,
   DEFAULT_LP_PER_HOUR,
-  getMarketSnapshot,
+  ensureMarketSnapshot,
   listOfferCalcs,
   summarizeOfferCalc,
   type OfferQuery
 } from "../calc/ratio.js";
+import type { MarketSnapshot } from "../calc/market-snapshot.js";
 import { currentComputeGeneration, responseEtag } from "../lib/compute-generation.js";
 import { sendCachedResponse, sendNotModifiedIfFresh, setApiCacheHeaders } from "../lib/api-cache-headers.js";
 import type { ClientBudget } from "../lib/client-budget.js";
@@ -77,9 +78,12 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
 
     const cacheKey = `${generation}:${key}`;
     const client = requestClientKey(request);
+    let snapshot: MarketSnapshot | undefined;
     if (!listResponseCache.has(cacheKey)) {
       const budget = liveComputes.admit(client);
       if (!budget.allowed) return sendLiveComputeLimited(reply, liveComputes, budget.retryAfterS);
+      // A stale market snapshot is rebuilt in slices off the request path first; the wait is not charged.
+      snapshot = await ensureMarketSnapshot(db);
     }
     const cacheQuery = { ...query, lpPerHour: DEFAULT_LP_PER_HOUR };
     // The fill runs only when no entry or fill exists, so a request that shares another's
@@ -87,7 +91,7 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     const cached = await listResponseCache.getOrCreate(cacheKey, () =>
       liveComputes.spend(client, () =>
         buildCachedResponse("application/json; charset=utf-8", etag, {
-          rows: listOfferCalcs(db, cacheQuery).map((row) => summarizeOfferCalc(row, query.basis))
+          rows: listOfferCalcs(db, cacheQuery, snapshot).map((row) => summarizeOfferCalc(row, query.basis))
         })
       )
     );
@@ -108,13 +112,15 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
 
     const cacheKey = `${generation}:${key}`;
     const client = requestClientKey(request);
+    let snapshot: MarketSnapshot | undefined;
     if (!listResponseCache.has(cacheKey)) {
       const budget = liveComputes.admit(client);
       if (!budget.allowed) return sendLiveComputeLimited(reply, liveComputes, budget.retryAfterS);
+      snapshot = await ensureMarketSnapshot(db);
     }
     const cached = await listResponseCache.getOrCreate(cacheKey, () =>
       liveComputes.spend(client, () => {
-        const rows = listOfferCalcs(db, query).map((row) => summarizeOfferCalc(row, query.basis));
+        const rows = listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis));
         return buildCachedResponse("text/csv; charset=utf-8", etag, offerRowsToCsv(rows));
       })
     );
@@ -139,9 +145,10 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     const cached = detailResponseCache.peek(key);
     if (cached) return sendCachedResponse(request, reply, cached, { etag });
 
+    const snapshot = await ensureMarketSnapshot(db);
     // Resolve the offer before populating the cache so a missing offer yields a
     // fresh 404 each time, instead of poisoning the cache with a not_found body.
-    const row = calculateOffer(db, offerId, query, createOfferCalcMemo(getMarketSnapshot(db)));
+    const row = calculateOffer(db, offerId, query, createOfferCalcMemo(snapshot));
     if (!row) {
       setApiCacheHeaders(reply, etag);
       reply.status(404);

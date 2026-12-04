@@ -29,6 +29,11 @@
  * the backup (VACUUM INTO) leaves them out, while an in-place VACUUM blocked the HTTP thread for
  * 40-70 s on production.
  *
+ * compute-debounced recomputes the leaderboard on a worker thread (jobs/recompute.ts) when
+ * compute was first marked dirty at least COMPUTE_DEBOUNCE_MS ago and no other recompute holds
+ * the compute lock. A run that fails or is stopped leaves the mark, so the next tick retries; a
+ * mark made while a run computes survives that run, so the next tick computes again.
+ *
  * EVE's daily downtime starts at 11:00 UTC. ESI answers 5xx through it and is unreliable until
  * about 11:45 (scheduler.log: hot runs at 11:00 and 11:15 failed ~11% of the time, at 11:30 and
  * 11:45 ~4-5%, at 12:00 and later 1-2%). The cold tier moved from :07 to :53: its 11:07 run failed
@@ -163,10 +168,13 @@ export function catchUpDecision(rule: CatchUpRule, state: FetcherRunState, nowMs
 
 /**
  * node-cron runs a slot whose timer fires late only within this tolerance and otherwise drops
- * it. Its default is 1 second, and this process blocks the event loop for seconds at a time
- * (recompute; the snapshot and VACUUM did too before the backup moved to a worker thread and
- * the VACUUM was removed), so slots were dropped without a trace. Ten minutes covers any
- * of those; the late start is logged (event "late"), and a slot dropped beyond it is logged
+ * it. Its default is 1 second, and this process used to block the event loop for seconds at a
+ * time (the recompute, 5-6 s, until it moved to a worker thread in December 2026; the snapshot
+ * and VACUUM before the backup moved to a worker thread and the VACUUM was removed), so slots
+ * were dropped without a trace. The longest measured blocks still on the HTTP thread are an SDE
+ * import (2.2 s in all on a production copy) and a 1,000-row live list (up to 1.2 s); ten
+ * minutes covers those and a process paused by the host. The late start is logged (event
+ * "late"), and a slot dropped beyond it is logged
  * (event "missed") and left to the catch-up.
  */
 export const cronMissedExecutionToleranceMs = 10 * 60 * 1000;

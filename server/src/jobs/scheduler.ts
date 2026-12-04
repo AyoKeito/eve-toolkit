@@ -9,10 +9,10 @@ import { fetchHistory } from "../fetchers/esi-history.js";
 import { countOutstandingKillmailDays, fetchKillmails } from "../fetchers/killmails.js";
 import { fetchLpOffers } from "../fetchers/esi-lp.js";
 import { fetchPrices } from "../fetchers/esi-prices.js";
-import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty } from "../lib/compute-generation.js";
+import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty, readKvString } from "../lib/compute-generation.js";
 import { RefreshLockLostError, tryAcquireRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
 import { errorMessage } from "../lib/parse.js";
-import { importSde, refreshSde } from "../fetchers/sde.js";
+import { importSde, refreshSde, type SdeRefreshResult } from "../fetchers/sde.js";
 import { purgeMissionsAgentsEdge } from "../lib/cloudflare-purge.js";
 import { createSchedulerLogger, runLoggedJob, type SchedulerLogger } from "./scheduler-log.js";
 import {
@@ -27,6 +27,7 @@ import {
   type ScheduledFetcher
 } from "./schedule.js";
 import { pruneOldKillmails, type KillmailRetentionOptions, type KillmailRetentionResult } from "./killmail-retention.js";
+import { computeLockDir, type RecomputeContext } from "./recompute.js";
 import { readBackupStatus, runSnapshot } from "./snapshot.js";
 
 interface ScheduledTask {
@@ -49,13 +50,23 @@ interface SafeCronOptions {
 
 type PriceTier = "hot" | "cold";
 
+/**
+ * A recompute run by the scheduler: the app's runs it on a worker thread (RecomputeRunner.run),
+ * so the returned promise is pending while the HTTP thread keeps serving. Resolves to the
+ * number of calc rows. The caller holds the compute lock (`context.lock`).
+ */
+export type SchedulerRecompute = (db: Db, context: RecomputeContext) => number | Promise<number>;
+
+/** In-process recompute (tests and tools without a runner): blocks the calling thread for the whole run. */
+const inProcessRecompute: SchedulerRecompute = (db, context) => recomputeAndPersist(db, { trigger: context.trigger });
+
 interface StartupWarmupDeps {
   importSde(db: Db): Promise<unknown>;
   fetchLpOffers(db: Db): Promise<number>;
   fetchPrices(db: Db, tier: PriceTier): Promise<number>;
   fetchAdjustedPrices(db: Db): Promise<number>;
   fetchHistory(db: Db): Promise<number>;
-  recomputeAndPersist(db: Db): number;
+  recomputeAndPersist: SchedulerRecompute;
 }
 
 interface StartupWarmupOptions {
@@ -74,7 +85,7 @@ interface StartupWarmupOptions {
 
 interface StartupWarmupResult {
   ran: string[];
-  /** Warmup fetches left to a scheduled run or the catch-up that held the fetcher's lock. */
+  /** Warmup fetches, and the warmup compute, left to the run that held their lock. */
   skipped: string[];
   recomputedRows: number | null;
 }
@@ -83,8 +94,8 @@ interface DebouncedComputeOptions {
   debounceMs?: number;
   lockDir?: string;
   nowMs?: number;
-  /** Replaces the real recompute (tests); a test's may be async so the lock heartbeat can run meanwhile. */
-  recomputeAndPersist?: (db: Db) => number | Promise<number>;
+  /** The recompute: startScheduler passes the worker runner's; without one it runs in-process. */
+  recomputeAndPersist?: SchedulerRecompute;
   /** Heartbeat interval of the compute lock (refresh-lock.ts default 30 s); tests shorten it. */
   lockHeartbeatMs?: number;
 }
@@ -105,7 +116,7 @@ const defaultStartupWarmupDeps: StartupWarmupDeps = {
   fetchPrices,
   fetchAdjustedPrices,
   fetchHistory,
-  recomputeAndPersist
+  recomputeAndPersist: inProcessRecompute
 };
 
 function hasRankedHotTypes(db: Db): boolean {
@@ -279,6 +290,41 @@ async function runWarmupFetch(options: StartupWarmupOptions, name: ScheduledFetc
   }
 }
 
+/**
+ * The warmup's recompute, under the compute lock like every other. It marks compute dirty first,
+ * so that if the lock is busy (a debounced run is going, which may predate the data the warmup
+ * just fetched) or this run fails, the next compute-debounced tick computes. Returns the number of
+ * calc rows, or null when it skipped.
+ */
+async function runWarmupCompute(db: Db, options: StartupWarmupOptions, recompute: SchedulerRecompute, nowMs: number): Promise<number | null> {
+  markComputeDirty(db, "startup-warmup", new Date(nowMs));
+  const lock = await tryAcquireRefreshLock({
+    job: "scheduler:startup-warmup:compute",
+    lockDir: computeLockDir(options.lockRoot),
+    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
+  });
+  if (!lock.acquired) {
+    options.logger?.write({
+      component: "scheduler",
+      job: "startup-warmup",
+      event: "warmup_skip",
+      fetcher: "compute",
+      reason: "refresh_lock_busy",
+      lock_owner: publicLockOwner(lock.owner)
+    });
+    return null;
+  }
+  try {
+    const observed = readComputeDirty(db);
+    const rows = await recompute(db, { trigger: "startup-warmup", lock: lock.lock });
+    if (lock.lock.lost) throw new RefreshLockLostError("scheduler:startup-warmup:compute");
+    if (observed) clearComputeDirtyIfUnchanged(db, observed.seq);
+    return rows;
+  } finally {
+    lock.lock.release();
+  }
+}
+
 export async function runStartupWarmup(db: Db, options: StartupWarmupOptions): Promise<StartupWarmupResult> {
   const deps = options.deps ?? defaultStartupWarmupDeps;
   const nowMs = options.nowMs ?? Date.now();
@@ -319,16 +365,22 @@ export async function runStartupWarmup(db: Db, options: StartupWarmupOptions): P
     }
   }
 
-  if (recomputeNeeded) {
-    recomputedRows = deps.recomputeAndPersist(db);
+  const compute = async (): Promise<void> => {
+    const rows = await runWarmupCompute(db, options, deps.recomputeAndPersist, nowMs);
+    if (rows === null) {
+      skipped.push("compute");
+      return;
+    }
+    recomputedRows = rows;
     ran.push("compute");
-  }
+  };
+
+  if (recomputeNeeded) await compute();
 
   if (hasRankedHotTypes(db) && fetcherNeedsWarmup(db, "esi-prices-hot", nowMs)) {
     if (await runWarmupFetch(options, "esi-prices-hot", () => deps.fetchPrices(db, "hot"))) {
       ran.push("esi-prices-hot");
-      recomputedRows = deps.recomputeAndPersist(db);
-      ran.push("compute");
+      await compute();
     } else {
       skipped.push("esi-prices-hot");
     }
@@ -423,17 +475,21 @@ export async function runDebouncedCompute(db: Db, options: DebouncedComputeOptio
 
   const result = await tryAcquireRefreshLock({
     job: "scheduler:compute-debounced",
-    lockDir: options.lockDir ?? perJobLockDir("compute-debounced"),
+    lockDir: options.lockDir ?? computeLockDir(dataDir),
     ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
   });
   if (!result.acquired) return null;
 
   try {
+    // Read before the run starts: a markComputeDirty during the run (a fetcher finishing) moves the
+    // seq past this one, so the clear below keeps the mark and the next tick computes again.
     const observed = readComputeDirty(db);
     if (!observed) return null;
     const observedSinceMs = Date.parse(observed.since);
     if (!Number.isFinite(observedSinceMs) || nowMs - observedSinceMs < debounce) return null;
-    const count = await (options.recomputeAndPersist ?? recomputeAndPersist)(db);
+    // The last dirty reason (the fetcher that ran), recorded in kv compute_status.
+    const trigger = readKvString(db, "compute_dirty_reason") ?? "compute-debounced";
+    const count = await (options.recomputeAndPersist ?? inProcessRecompute)(db, { trigger, lock: result.lock });
     // A lock taken over while the compute ran fails the run, as in runScheduledJob, and leaves
     // compute marked dirty so the next run computes again under its own lock.
     if (result.lock.lost) throw new RefreshLockLostError("scheduler:compute-debounced");
@@ -637,11 +693,27 @@ export interface SchedulerHooks {
    * records its own failures).
    */
   fitsTrendingInputsChanged?: (source: string) => void;
+  /**
+   * The data the leaderboard reads changed (a fetcher that marks compute dirty ran, or the SDE
+   * refresh imported): index.ts rebuilds the market snapshot off the request path. Must not throw.
+   */
+  computeInputsChanged?: (source: string) => void;
+  /**
+   * How the debounced job and the startup warmup recompute. index.ts passes RecomputeRunner.run,
+   * which computes on a worker thread; without it the recompute runs in-process and blocks the
+   * thread for its whole run (5 s on a production copy).
+   */
+  recompute?: SchedulerRecompute;
 }
 
-/** Tell `hooks` that `fetcher` ran successfully, when the trending fits read its data. */
+const computeDirtyFetchers: ReadonlySet<ScheduledFetcher> = new Set(
+  fetcherSchedule.filter((entry) => entry.marksComputeDirty).map((entry) => entry.job)
+);
+
+/** Tell `hooks` that `fetcher` ran successfully: the trending fits and the market snapshot follow their inputs. */
 function reportFetcherRan(hooks: SchedulerHooks, fetcher: ScheduledFetcher): void {
   if (fitsTrendingInputFetchers.has(fetcher)) hooks.fitsTrendingInputsChanged?.(fetcher);
+  if (computeDirtyFetchers.has(fetcher)) hooks.computeInputsChanged?.(fetcher);
 }
 
 /** One scheduled fetcher run: fetch, mark compute dirty when the calc reads its data, report it. */
@@ -654,6 +726,27 @@ export async function runScheduledFetcher(
   await runner(db);
   if (entry.marksComputeDirty) markComputeDirty(db, entry.job);
   reportFetcherRan(hooks, entry.job);
+}
+
+/**
+ * The sde-refresh job. On import, mark the compute generation dirty so the debounced recompute
+ * picks up new types/blueprints/corp data, report it (the market snapshot follows), and purge the
+ * missions/agents edge (best-effort) so SDE-driven agent/mission changes go live without waiting
+ * on the 24h backstop TTL. A cheap HEAD gates the ~100MB download; a missed or failed run is
+ * caught by the next day's run.
+ */
+export async function runSdeRefreshJob(
+  db: Db,
+  hooks: SchedulerHooks,
+  refresh: (db: Db) => Promise<SdeRefreshResult> = refreshSde
+): Promise<SdeRefreshResult> {
+  const result = await refresh(db);
+  if (result.imported) {
+    markComputeDirty(db, "sde-refresh");
+    hooks.computeInputsChanged?.("sde-refresh");
+    await purgeMissionsAgentsEdge(db, loadConfig().appUrl).catch(() => undefined);
+  }
+  return result;
 }
 
 /** The killmail-retention job: prune, log the counts, and report a deletion (trending fits change). */
@@ -689,27 +782,17 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
   }
 
   const maintenanceActions: Record<MaintenanceJob, { action: () => Promise<unknown> | unknown; locked: boolean }> = {
-    "compute-debounced": { action: () => runDebouncedCompute(db), locked: false },
+    // Not locked here: runDebouncedCompute takes the compute lock itself, after its debounce check.
+    "compute-debounced": {
+      action: () => runDebouncedCompute(db, hooks.recompute ? { recomputeAndPersist: hooks.recompute } : {}),
+      locked: false
+    },
     "fetcher-catch-up": { action: () => runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan }), locked: true },
     "killmail-retention": {
       action: () => runKillmailRetentionJob(db, logger, hooks, { signal: stopping.signal }),
       locked: true
     },
-    // On import, mark the compute generation dirty so the debounced recompute picks up new
-    // types/blueprints/corp data, and purge the missions/agents edge (best-effort) so SDE-driven
-    // agent/mission changes go live without waiting on the 24h backstop TTL. A cheap HEAD gates
-    // the ~100MB download; a missed or failed run is caught by the next day's run.
-    "sde-refresh": {
-      action: async () => {
-        const result = await refreshSde(db);
-        if (result.imported) {
-          markComputeDirty(db, "sde-refresh");
-          await purgeMissionsAgentsEdge(db, loadConfig().appUrl).catch(() => undefined);
-        }
-        return result;
-      },
-      locked: true
-    },
+    "sde-refresh": { action: () => runSdeRefreshJob(db, hooks), locked: true },
     snapshot: {
       action: async () => {
         const result = await runSnapshot(db, dbPath);
@@ -725,7 +808,10 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
     tasks.push(scheduleCron(logger, job, expression, safeCron(logger, inFlight, job, action, locked ? { lock: {} } : {})));
   }
 
-  void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db, { lockRoot: dataDir, logger }), { lock: {} })();
+  const warmupDeps: StartupWarmupDeps = { ...defaultStartupWarmupDeps, recomputeAndPersist: hooks.recompute ?? inProcessRecompute };
+  void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db, { lockRoot: dataDir, logger, deps: warmupDeps }), {
+    lock: {}
+  })();
 
   return {
     stop() {

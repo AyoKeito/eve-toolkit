@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate, calcColumnNames } from "../src/db.js";
+import { readComputeStatus } from "../src/lib/compute-status.js";
 
 function schemaObjectNames(db: Database.Database, type: "table" | "index"): Set<string> {
   const rows = db.prepare("SELECT name FROM sqlite_master WHERE type=?").all(type) as Array<{ name: string }>;
@@ -193,7 +194,7 @@ test("migration adds 28-day volume cache column before indexing existing calc ta
   const calcColumns = columnNames(db, "calc");
   assert.ok(calcColumns.has("avg_daily_volume_28d"));
   assert.equal(calcColumns.has("avg_daily_volume_30d"), false);
-  assert.ok(schemaObjectNames(db, "index").has("idx_calc_volume"));
+  assert.equal(schemaObjectNames(db, "index").has("idx_calc_volume"), false, "idx_calc_volume is retired: no query uses it");
   assert.equal(schemaObjectNames(db, "table").has("calc_prev"), false, "the legacy calc_prev table is dropped");
 
   db.close();
@@ -282,10 +283,8 @@ test("migration renames 30-day history and calc columns to 28-day columns", () =
     max_price_28d: 789
   });
   assert.equal(db.prepare("SELECT avg_daily_volume_28d FROM calc").pluck().get(), 321);
-  const indexSql = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_calc_volume'").pluck().get() as
-    | string
-    | null;
-  assert.match(indexSql ?? "", /avg_daily_volume_28d/);
+  // The legacy volume index is dropped with the other retired calc indexes, before the rename.
+  assert.equal(schemaObjectNames(db, "index").has("idx_calc_volume"), false);
 
   db.close();
 });
@@ -382,14 +381,61 @@ test("every query on the tables that lost an index still finds its rows through 
   db.close();
 });
 
-test("the last compute time /api/health reads is one entry of idx_calc_computed_at, not a scan of calc", () => {
+test("migration drops the calc indexes no query uses, after seeding compute_status from the last computed_at", () => {
   const db = new Database(":memory:");
   migrate(db);
-  const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT MAX(computed_at) AS computed_at FROM calc").all() as Array<{ detail: string }>).map(
-    (row) => row.detail
-  );
-  // Without the index: SCAN calc, 77 ms warm on a production copy (2026-12-03).
-  assert.deepEqual(plan, ["SEARCH calc USING COVERING INDEX idx_calc_computed_at"]);
+  // A database an older version computed: the four sort indexes and idx_calc_computed_at, calc
+  // rows stamped by its last recompute, and no kv compute_status.
+  db.exec(`
+    CREATE INDEX idx_calc_patient ON calc(isk_per_lp_patient DESC, offer_id);
+    CREATE INDEX idx_calc_roi ON calc(roi_instant DESC, offer_id);
+    CREATE INDEX idx_calc_days ON calc(days_of_supply ASC, offer_id);
+    CREATE INDEX idx_calc_volume ON calc(avg_daily_volume_28d DESC, offer_id);
+    CREATE INDEX idx_calc_computed_at ON calc(computed_at);
+    INSERT INTO calc(offer_id, corp_id, offer_name, isk_per_lp_instant, computed_at)
+      VALUES (3401, 1000180, 'Caldari Navy Antimatter Charge L', 1412.6, '2026-12-03T12:41:09.518Z'),
+             (3402, 1000180, 'Caldari Navy Iron Charge L', 980.2, '2026-12-03T12:41:09.611Z');
+  `);
+  const logs: string[] = [];
+  const originalLog = console.log;
+  console.log = (line: string) => logs.push(line);
+  try {
+    migrate(db);
+  } finally {
+    console.log = originalLog;
+  }
+
+  const indexes = schemaObjectNames(db, "index");
+  const retired = ["idx_calc_computed_at", "idx_calc_days", "idx_calc_patient", "idx_calc_roi", "idx_calc_volume"];
+  for (const name of retired) assert.equal(indexes.has(name), false, `${name} must be dropped`);
+  for (const name of ["idx_calc_instant", "idx_calc_corp_instant", "idx_calc_fast_filters"]) assert.ok(indexes.has(name), name);
+  const event = logs.map((line) => JSON.parse(line) as { event?: string; objects?: string[] }).find((entry) => entry.event === "retired_schema_dropped");
+  assert.deepEqual(event?.objects?.sort(), retired);
+
+  // /api/health keeps reporting the last compute of the old version until this version's first run.
+  assert.deepEqual(readComputeStatus(db), {
+    last_attempt_at: "2026-12-03T12:41:09.611Z",
+    last_trigger: "seeded-from-calc",
+    last_success_at: "2026-12-03T12:41:09.611Z",
+    last_error_at: null,
+    last_error: null,
+    duration_ms: null,
+    rows: null,
+    rows_written: null,
+    max_write_tx_ms: null
+  });
+
+  // Idempotent: a recorded status is never replaced by the seed.
+  db.prepare("UPDATE calc SET computed_at='2026-12-04T09:00:00.000Z'").run();
+  migrate(db);
+  assert.equal(readComputeStatus(db)?.last_success_at, "2026-12-03T12:41:09.611Z");
+  db.close();
+});
+
+test("migration seeds no compute status for a database that was never computed", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  assert.equal(readComputeStatus(db), null);
   db.close();
 });
 

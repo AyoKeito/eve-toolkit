@@ -30,7 +30,9 @@ import { registerAgentRoutes } from "./api/agents.js";
 import { registerContractPriceRoutes } from "./api/contract-prices.js";
 import { registerFitRoutes } from "./api/fits.js";
 import { registerBurnerRoutes } from "./api/burners.js";
-import { startScheduler } from "./jobs/scheduler.js";
+import { startScheduler, type SchedulerRecompute } from "./jobs/scheduler.js";
+import { RecomputeRunner } from "./jobs/recompute.js";
+import { MarketSnapshotWarmer, registerMarketSnapshotWarmer } from "./calc/market-snapshot.js";
 import { FitsTrendingRefresher } from "./jobs/fits-trending.js";
 import { createLiveComputeBudget } from "./lib/client-budget.js";
 import { reimportSdeIfImporterChanged } from "./fetchers/sde.js";
@@ -118,6 +120,19 @@ const missionAssetFiles = new Set([
 // One budget of uncached leaderboard computation time per client, shared by the / and /lp mounts.
 const liveComputes = createLiveComputeBudget();
 
+// The market snapshot live computations read is rebuilt in slices on a second, read-only
+// connection (the routes await it), and the recompute runs on a worker thread with its own
+// connection: neither blocks this thread for the length of its work.
+const snapshotWarmer = new MarketSnapshotWarmer({ db, dbPath: config.dbPath, logger: app.log.child({ component: "snapshot" }) });
+registerMarketSnapshotWarmer(db, snapshotWarmer);
+const recomputeRunner = new RecomputeRunner({
+  db,
+  dbPath: config.dbPath,
+  logger: app.log.child({ component: "recompute" }),
+  snapshotWarmer
+});
+const recompute: SchedulerRecompute = async (_db, context) => (await recomputeRunner.run(context)).rows;
+
 async function registerLpApiRoutes(target: FastifyInstance): Promise<void> {
   await registerOfferRoutes(target, db, liveComputes);
   await registerCorpRoutes(target, db, liveComputes);
@@ -126,7 +141,7 @@ async function registerLpApiRoutes(target: FastifyInstance): Promise<void> {
 
 async function registerApiRoutes(target: FastifyInstance): Promise<void> {
   await registerLpApiRoutes(target);
-  await registerRefreshRoutes(target, db);
+  await registerRefreshRoutes(target, db, { recompute });
   await registerMissionRoutes(target, db);
   await registerAgentRoutes(target, db);
   await registerContractPriceRoutes(target, db);
@@ -350,11 +365,15 @@ await app.register(fastifyStatic, {
   setHeaders: setStaticCacheHeaders
 });
 
-startEventLoopMonitor();
+const stopEventLoopMonitor = startEventLoopMonitor();
 // /api/fits/trending serves stored results; this recomputes them on a worker thread.
 const fitsTrending = new FitsTrendingRefresher({ db, dbPath: config.dbPath, logger: app.log.child({ component: "fits-trending" }) });
+// The startup warmup begins here; its fetches are network-bound and its recompute runs on the
+// worker, so neither holds up app.listen below or blocks requests after it.
 const scheduler = startScheduler(db, config.dbPath, {
-  fitsTrendingInputsChanged: (source) => void fitsTrending.refresh(source)
+  fitsTrendingInputsChanged: (source) => void fitsTrending.refresh(source),
+  computeInputsChanged: (source) => snapshotWarmer.refreshInBackground(source),
+  recompute
 });
 // A missing window (first start, or a new payload version) is computed now; until then the
 // route answers 503. A failure is logged and reported by /api/health, and startup goes on.
@@ -370,11 +389,17 @@ const close = async (signal: ShutdownReason): Promise<void> => {
   app.log.info({ signal }, "shutting down");
   try {
     scheduler.stop();
+    // Stops a running recompute worker at its next check (at most 3 s, then it is terminated);
+    // nothing is published and an open write transaction rolls back, so the compute job below
+    // settles without waiting out the run.
+    await recomputeRunner.close();
     await scheduler.waitForIdle();
     await fitsTrending.close();
     await app.close();
+    snapshotWarmer.close();
     db.close();
   } finally {
+    stopEventLoopMonitor();
     appLock.release();
   }
 };
@@ -408,3 +433,5 @@ try {
   appLock.release();
   throw error;
 }
+// Build the snapshot now rather than in the first live request.
+snapshotWarmer.refreshInBackground("startup");

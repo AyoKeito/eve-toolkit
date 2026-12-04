@@ -1,11 +1,11 @@
-import type { Db } from "../db.js";
+import { inReadTransaction, type Db } from "../db.js";
 import { escapeLike } from "../api/query.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { sqlPlaceholders } from "../lib/sql.js";
 import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortExpr } from "./offer-sort.js";
 import { ftsPrefixQuery, searchMatcher, type SearchableOffer } from "./offer-search.js";
 import { suspicious } from "./flags.js";
-import { getMarketSnapshot } from "./market-snapshot.js";
+import { getMarketSnapshot, type MarketSnapshot } from "./market-snapshot.js";
 import { riskAllowed, type RiskTier } from "./risk.js";
 import {
   DEFAULT_OFFER_LIST_SIZE,
@@ -428,25 +428,54 @@ function rowMatchesQuery(
   return !query.hideSuspicious || !suspicious(row.flags);
 }
 
+/** Paging of the cached path. Tests shrink the chunks and commit from another connection between two. */
+export interface CachedListPaging {
+  /** Candidates read per statement. Default 10 times the list size, at least 250. */
+  chunkSize?: number;
+  /** Called after each chunk of candidates is read, before its rows are computed. */
+  afterChunk?: () => void;
+}
+
+/**
+ * The cached path reads the candidates in chunks (LIMIT/OFFSET), one statement each, all inside
+ * one read transaction: the recompute worker commits calc rows while it runs, and a commit between
+ * two chunks that moves a row across a chunk boundary would make the list skip or repeat it.
+ */
 function listCachedOfferCalcs(
   db: Db,
   query: OfferQuery,
   maxRiskTier: RiskTier,
   sortBy: SortBy,
   hideVanity: boolean,
-  matchesSearch: (row: SearchableOffer) => boolean
+  matchesSearch: (row: SearchableOffer) => boolean,
+  snapshot: MarketSnapshot,
+  paging: CachedListPaging
 ): OfferCalc[] | null {
-  if (!cacheEligible(query) || !calcRowsExist(db)) return null;
+  if (!cacheEligible(query)) return null;
+  return inReadTransaction(db, () =>
+    calcRowsExist(db) ? cachedOfferCalcsInTransaction(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch, snapshot, paging) : null
+  );
+}
 
+function cachedOfferCalcsInTransaction(
+  db: Db,
+  query: OfferQuery,
+  maxRiskTier: RiskTier,
+  sortBy: SortBy,
+  hideVanity: boolean,
+  matchesSearch: (row: SearchableOffer) => boolean,
+  snapshot: MarketSnapshot,
+  paging: CachedListPaging
+): OfferCalc[] {
   const fts = query.search === undefined ? null : ftsPrefixQuery(query.search);
   const wanted = listSize(query);
   const rows: OfferCalc[] = [];
   const groups = new Map<string, OfferCalc>();
   const shouldGroup = groupDuplicateStores(query);
   const seen = new Set<number>();
-  const memo = createOfferCalcMemo(getMarketSnapshot(db));
+  const memo = createOfferCalcMemo(snapshot);
   let offset = 0;
-  const chunkSize = Math.max(250, wanted * 10);
+  const chunkSize = paging.chunkSize ?? Math.max(250, wanted * 10);
 
   // Duplicate-store rows share every persisted sort column, so all stores of a group tie in the
   // candidate order. Once `wanted` groups exist, no new group may start, but later candidates can
@@ -458,6 +487,7 @@ function listCachedOfferCalcs(
   let done = false;
   while (!done) {
     const candidates = cachedCandidates(db, query, maxRiskTier, sortBy, hideVanity, fts, chunkSize, offset);
+    paging.afterChunk?.();
     if (candidates.length === 0) break;
     offset += candidates.length;
 
@@ -496,7 +526,20 @@ function listCachedOfferCalcs(
 // Public export
 // ---------------------------------------------------------------------------
 
-export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
+/**
+ * The offers matching `query`, priced from `snapshot`: by default `db`'s current market snapshot.
+ * The recompute passes the snapshot it priced its calc rows from, so every body it publishes
+ * comes from one version of the market data even when a fetcher commits during the run.
+ *
+ * The cached path reads calc in one read transaction (listCachedOfferCalcs). The live path reads
+ * calc in one statement at most (baseOfferIds, blueprints-only mode), so it needs none.
+ */
+export function listOfferCalcs(
+  db: Db,
+  query: OfferQuery = {},
+  snapshot: MarketSnapshot = getMarketSnapshot(db),
+  paging: CachedListPaging = {}
+): OfferCalc[] {
   const maxRiskTier = query.maxRiskTier ?? "NULLSEC";
   const basis = valuationBasis(query);
   const sortBy = query.sortBy ?? defaultSortByForBasis(basis);
@@ -504,10 +547,10 @@ export function listOfferCalcs(db: Db, query: OfferQuery = {}): OfferCalc[] {
   // Tokenizes the search once for every row this list checks.
   const matchesSearch = query.search === undefined ? () => true : searchMatcher(query.search);
 
-  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch);
+  const cachedRows = listCachedOfferCalcs(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch, snapshot, paging);
   if (cachedRows) return cachedRows;
 
-  const memo = createOfferCalcMemo(getMarketSnapshot(db));
+  const memo = createOfferCalcMemo(snapshot);
   // Each base offer may carry a "(sell)" variant (direct contract sale of a BPC),
   // but only blueprint-product offers can — expand just those; calculateOffer
   // returns null for offers where the variant does not exist.

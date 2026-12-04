@@ -5,6 +5,8 @@ import { tableHasRows, type Db } from "../db.js";
 import { loadConfig } from "../config.js";
 import { setHealthCacheHeaders } from "../lib/api-cache-headers.js";
 import { readLastCloudflarePurge } from "../lib/cloudflare-purge.js";
+import { readComputeDirty } from "../lib/compute-generation.js";
+import { computeFailed, computeStale, readComputeStatus } from "../lib/compute-status.js";
 import { readBackupStatus } from "../jobs/snapshot.js";
 import { readFitsTrendingStatus, readTrendingStamps } from "../jobs/fits-trending.js";
 import { trendingWindowKeys } from "../calc/trending-fits.js";
@@ -42,6 +44,8 @@ export const fitsTrendingMissingGraceS = 10 * 60;
 export interface HealthRouteOptions {
   /** Seconds this process has run; tests pin it. Default process.uptime. */
   uptimeS?: () => number;
+  /** The current time in epoch milliseconds; tests pin it. Default Date.now. */
+  nowMs?: () => number;
 }
 
 type FetcherStatus = {
@@ -71,24 +75,27 @@ function memoryCaches() {
 
 /**
  * Every query here reads a handful of rows: no table is scanned per request (a probe of one row
- * per required table, MAX(computed_at) through idx_calc_computed_at, the 6-row fits_trending
+ * per required table, the kv compute_status and compute-dirty rows, the 6-row fits_trending
  * stamps). 0.4 ms warm and 14 ms cold on a production copy (2026-12-03), against 66 ms warm and
  * 86 ms cold when it counted every required table and scanned calc for MAX(computed_at).
  */
 export async function registerHealthRoutes(app: FastifyInstance, db: Db, options: HealthRouteOptions = {}): Promise<void> {
   const uptimeS = options.uptimeS ?? (() => process.uptime());
+  const nowMs = options.nowMs ?? (() => Date.now());
   app.get("/api/health", async (_request, reply) => {
     setHealthCacheHeaders(reply);
     const config = loadConfig();
     const fetchers = db.prepare("SELECT * FROM fetcher_status ORDER BY name").all() as FetcherStatus[];
-    const lastFullCompute = db.prepare("SELECT MAX(computed_at) AS computed_at FROM calc").get() as { computed_at: string | null };
+    // The last published recompute. Not MAX(calc.computed_at): a recompute that changes no value
+    // writes no calc row, and still counts.
+    const compute = readComputeStatus(db);
     const sde = db
       .prepare(
         "SELECT source, build_number, release_date, imported_at FROM source_imports WHERE source='ccp-jsonl-sde'"
       )
       .get() as SdeStatus | undefined;
     const dbSizeMb = fs.existsSync(config.dbPath) ? fs.statSync(config.dbPath).size / 1024 / 1024 : 0;
-    const now = Date.now();
+    const now = nowMs();
     const issues: string[] = [];
     const fetcherByName = new Map(fetchers.map((fetcher) => [fetcher.name, fetcher]));
 
@@ -117,6 +124,12 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
     for (const table of requiredTables) {
       if (!tableHasRows(db, table)) issues.push(`empty_table:${table}`);
     }
+
+    // The latest recompute failed (lib/compute-status.ts); the previous result is still served.
+    if (computeFailed(compute)) issues.push("compute_failed");
+    // Compute was marked dirty more than 30 minutes ago and no recompute has succeeded in those 30
+    // minutes (computeStaleAfterMs): recomputes stopped happening.
+    if (computeStale(compute, readComputeDirty(db)?.since ?? null, now)) issues.push("compute_stale");
 
     const cloudflarePurge = readLastCloudflarePurge(db);
     if (cloudflarePurge?.status === "error") issues.push("cloudflare_purge_failed");
@@ -149,7 +162,20 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
       issues,
       fetcher_status: fetchers,
       db_size_mb: Number(dbSizeMb.toFixed(2)),
-      last_full_compute: lastFullCompute.computed_at,
+      last_full_compute: compute?.last_success_at ?? null,
+      compute: compute
+        ? {
+            last_attempt_at: compute.last_attempt_at,
+            last_trigger: compute.last_trigger,
+            last_success_at: compute.last_success_at,
+            last_error_at: compute.last_error_at,
+            last_error: withoutDirectories(compute.last_error),
+            duration_ms: compute.duration_ms,
+            rows: compute.rows,
+            rows_written: compute.rows_written,
+            max_write_tx_ms: compute.max_write_tx_ms
+          }
+        : null,
       cloudflare_purge: cloudflarePurge,
       // The file name only: the endpoint is public and the directory is an internal detail.
       backup: backup

@@ -1,14 +1,10 @@
-import { recomputeAndPersist, waitForPendingCloudflarePurge } from "../calc/ratio.js";
-import { clearComputeDirtyIfUnchanged, readComputeDirty } from "../lib/compute-generation.js";
+import { waitForPendingCloudflarePurge } from "../calc/ratio.js";
+import { dataDir } from "../config.js";
+import { runCliRecompute } from "../jobs/recompute.js";
 import { runCliJob } from "./run-cli-job.js";
 
-await runCliJob(
-  "compute",
-  async (db) => {
-    const observedDirty = readComputeDirty(db);
-    const rows = recomputeAndPersist(db);
-    if (observedDirty) clearComputeDirtyIfUnchanged(db, observedDirty.seq);
-    return { calc: rows };
-  },
-  { postLock: waitForPendingCloudflarePurge }
-);
+// In this process, under refresh.lock (runCliJob) and the compute lock, waiting up to 60 s for a
+// scheduled recompute to finish; see runCliRecompute.
+await runCliJob("compute", (db) => runCliRecompute(db, { lockRoot: dataDir, waitMs: 60_000 }), {
+  postLock: waitForPendingCloudflarePurge
+});

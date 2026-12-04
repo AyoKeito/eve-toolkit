@@ -4,8 +4,9 @@
  * The offers and corp routes run the offer calculation on the HTTP thread when a request misses
  * every cache. Its cost depends on the query. On a production copy (2026-12-03) a corporation's
  * list took 2-7 ms, a search 2-115 ms, a 100-row list with a changed filter 45-430 ms and a
- * 1,000-row list 250-460 ms; a computation that finds the market snapshot out of date (market
- * data written since it was built) also rebuilds it, about 1.5 s. The shared API rate limit
+ * 1,000-row list 250-460 ms. The market snapshot these computations price from is rebuilt off
+ * the request path after each data change; a request that arrives during a rebuild waits for it
+ * without holding the thread, and that wait is not charged. The shared API rate limit
  * (cors.ts) counts requests, not their cost, and a budget that counted computations would either
  * stop a person typing searches early or let a client spend a 1 s computation per unit. This one
  * charges each computation the milliseconds it took.
