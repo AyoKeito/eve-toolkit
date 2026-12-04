@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
 import Database from "better-sqlite3";
 import { migrate, type Db } from "../src/db.js";
 import { markComputeDirty } from "../src/lib/compute-generation.js";
@@ -529,4 +535,49 @@ test("contract-priced rows sort last by ISK/hour but keep their real ISK/LP rank
   assert.deepEqual(cachedByHour, ["Plain Module", "Recipeless Blueprint"]);
 
   db.close();
+});
+
+test("rebuildContractPrices waits for a write lock another connection holds instead of failing with SQLITE_BUSY", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-contract-prices-lock-"));
+  const dbPath = path.join(dir, "lp.db");
+  const db = new Database(dbPath);
+  try {
+    db.pragma("journal_mode = WAL");
+    db.pragma("busy_timeout = 5000"); // the app connection's (configureConnection)
+    migrate(db);
+    seedContract(db, 1, 500, 100);
+    seedContract(db, 2, 500, 120);
+
+    // Another connection (in production, the recompute worker) holds the write lock for 300 ms and
+    // commits. The rebuild's transaction reads before it writes: begun deferred, its first write
+    // fails with SQLITE_BUSY as soon as the other writer commits.
+    const worker = new Worker(
+      `const { parentPort, workerData } = require("node:worker_threads");
+       const Database = require(workerData.driver);
+       const db = new Database(workerData.dbPath);
+       db.exec("BEGIN IMMEDIATE");
+       db.prepare("INSERT INTO kv(key, value) VALUES ('lock-holder', 'committed')").run();
+       parentPort.postMessage("locked");
+       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+       db.exec("COMMIT");
+       db.close();`,
+      { eval: true, workerData: { driver: createRequire(import.meta.url).resolve("better-sqlite3"), dbPath } }
+    );
+    const exited = once(worker, "exit");
+    await once(worker, "message");
+
+    const started = performance.now();
+    const published = rebuildContractPrices(db);
+    const waitedMs = performance.now() - started;
+    const [exitCode] = await exited;
+
+    assert.equal(exitCode, 0);
+    assert.ok(waitedMs >= 100, `the rebuild waited for the lock (${Math.round(waitedMs)} ms)`);
+    assert.equal(published, 1);
+    assert.equal(getContractPrice(db, 500)?.ask_min, 100);
+    assert.equal(db.prepare("SELECT value FROM kv WHERE key='lock-holder'").pluck().get(), "committed");
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -7,6 +7,7 @@ import { createEsiClient, EsiEmptyBodyError, isEsiClientError, type EsiClient, t
 import { runFetcher, settleEmptyBodySkips, type FetcherRun } from "../lib/fetcher.js";
 import { mapWithConcurrency } from "../lib/concurrency.js";
 import { errorMessage } from "../lib/parse.js";
+import { prepareCached } from "../lib/prepare-cache.js";
 import { chunk, sqlPlaceholders } from "../lib/sql.js";
 
 const jita44 = 60003760;
@@ -264,7 +265,9 @@ function writeOrdersForType(db: Db, typeId: number, orders: EsiOrder[], updatedA
   const buyMax = buy[0]?.price ?? null;
   const sellMinAtJita44 = sell[0]?.location_id === jita44 ? 1 : 0;
 
-  db.prepare(`
+  // Cached on the connection: compiling these three statements for each of 6,632 types took about
+  // a fifth of the cold run's write time on a production copy (2026-12-04).
+  prepareCached(db, `
     INSERT INTO prices(
       type_id, sell_min, buy_max, sell_order_count, buy_order_count,
       sell_top_qty_share, sell_min_at_jita_44, updated_at
@@ -280,8 +283,8 @@ function writeOrdersForType(db: Db, typeId: number, orders: EsiOrder[], updatedA
       updated_at=excluded.updated_at
   `).run(typeId, sellMin, buyMax, sell.length, buy.length, sellTopQtyShare, sellMinAtJita44, updatedAt);
 
-  db.prepare("DELETE FROM prices_book WHERE type_id=?").run(typeId);
-  const insertBook = db.prepare(`
+  prepareCached(db, "DELETE FROM prices_book WHERE type_id=?").run(typeId);
+  const insertBook = prepareCached(db, `
     INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
@@ -315,6 +318,20 @@ function writeOrdersForType(db: Db, typeId: number, orders: EsiOrder[], updatedA
         order.location_id === jita44 ? 1 : 0
       )
     );
+}
+
+/**
+ * Types written per transaction by the cold run's region-bulk write (fetchPricesRegionBulk), which
+ * yields to the event loop before each batch. On a production copy (2026-12-04: 6,632 types, a
+ * 416-page book) a batch took 10 to 27 ms, and up to 139 ms when its commit ran a WAL checkpoint
+ * (about 1,000 pages, which take about 70 ms on their own on the production disk). Written back
+ * to back, the 67 batches blocked the HTTP thread for 0.79 to 1.07 s.
+ */
+export const regionBulkWriteBatchTypes = 100;
+
+export interface FetchPricesOptions {
+  /** Types per write transaction of the cold region-bulk run (regionBulkWriteBatchTypes); tests change it. */
+  writeBatchTypes?: number;
 }
 
 function persistOrdersBatch(db: Db, run: FetcherRun, entries: Array<{ typeId: number; orders: EsiOrder[] }>): void {
@@ -398,8 +415,29 @@ function assertBulkPageNotEmpty(rows: EsiOrder[], page: number, totalPages: numb
  * Read the whole Forge order book page by page and write every known type from it. Nothing is
  * written until every page has been read, so a failure at any page leaves all stored prices as
  * they were.
+ *
+ * The write is `writeBatchTypes` types per transaction, with a turn of the event loop before each
+ * batch, so requests and timers run between batches instead of waiting for the whole write. Each
+ * type's prices row and book rows are written in one transaction, so a reader never sees a type
+ * half written; between batches some types carry this run's prices and the rest the previous
+ * run's, for as long as the write lasts (about a second). Nothing marks compute dirty or moves the
+ * snapshot data version until the whole write is done: runFetcher does that once after the work,
+ * the scheduler marks compute dirty once after runFetcher, and a failed run that committed batches
+ * marks it once in runFetcher. A batch that throws ends the run: the batches before it stay
+ * committed, the rest keep their previous prices, and the next run writes every type again.
+ *
+ * A live list an HTTP handler computes between batches, from a market snapshot rebuilt in that
+ * second, mixes the two runs' prices and stays in the list response cache until the recompute
+ * that follows the run publishes a new generation, like any list computed just before a data
+ * change.
  */
-async function fetchPricesRegionBulk(db: Db, esi: EsiClient, run: FetcherRun, typeIds: number[]): Promise<FetchPricesResult> {
+async function fetchPricesRegionBulk(
+  db: Db,
+  esi: EsiClient,
+  run: FetcherRun,
+  typeIds: number[],
+  writeBatchTypes: number
+): Promise<FetchPricesResult> {
   const knownTypeIds = new Set(typeIds);
   const ordersByType = new Map<number, EsiOrder[]>();
   let pagesTotal = 0;
@@ -424,9 +462,10 @@ async function fetchPricesRegionBulk(db: Db, esi: EsiClient, run: FetcherRun, ty
   }
 
   const entries = typeIds.map((typeId) => ({ typeId, orders: ordersByType.get(typeId) ?? [] }));
-  for (let index = 0; index < entries.length; index += 100) {
+  for (let index = 0; index < entries.length; index += writeBatchTypes) {
+    await nextTurn();
     const dbStart = Date.now();
-    persistOrdersBatch(db, run, entries.slice(index, index + 100));
+    persistOrdersBatch(db, run, entries.slice(index, index + writeBatchTypes));
     dbMs += Date.now() - dbStart;
   }
 
@@ -485,8 +524,12 @@ function logBulkFailure(tier: Tier, typeCount: number, stats: EsiClientStats, st
  * Hot reads the ranked hot set (prices.rank_hot, at most hotTierTypeBudget types) one type at
  * a time. Cold with a limit (CLI) also reads per type.
  */
-export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): Promise<number> {
+export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number, options: FetchPricesOptions = {}): Promise<number> {
   const name = tier === "hot" ? "esi-prices-hot" : "esi-prices-cold";
+  const writeBatchTypes = options.writeBatchTypes ?? regionBulkWriteBatchTypes;
+  if (!Number.isInteger(writeBatchTypes) || writeBatchTypes < 1) {
+    throw new Error(`writeBatchTypes must be a positive integer, got ${writeBatchTypes}`);
+  }
   return runFetcher(db, name, { feedsCalc: true }, async (run) => {
     const startedAt = Date.now();
     // Cold runs price the full offer universe plus the killmail fit hulls/modules so the
@@ -517,7 +560,7 @@ export async function fetchPrices(db: Db, tier: Tier = "cold", limit?: number): 
     let result: FetchPricesResult;
     if (bulk) {
       try {
-        result = await fetchPricesRegionBulk(db, esi, run, typeIds);
+        result = await fetchPricesRegionBulk(db, esi, run, typeIds, writeBatchTypes);
       } catch (error) {
         logBulkFailure(tier, typeIds.length, esi.getStats(), startedAt, error);
         throw error;

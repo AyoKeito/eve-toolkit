@@ -4,8 +4,15 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { bulkOrderPageCacheKeyPrefix, migrate } from "../src/db.js";
 import { hotTierTypeBudget } from "../src/calc/hot-tier.js";
-import { fetchPrices, fitMarketTypeIds, referencedTypeIds, regionBulkOrdersPath } from "../src/fetchers/esi-prices.js";
-import { readComputeDirty } from "../src/lib/compute-generation.js";
+import {
+  fetchPrices,
+  fitMarketTypeIds,
+  referencedTypeIds,
+  regionBulkOrdersPath,
+  regionBulkWriteBatchTypes
+} from "../src/fetchers/esi-prices.js";
+import { runScheduledFetcher } from "../src/jobs/scheduler.js";
+import { readComputeDirty, snapshotDataVersion } from "../src/lib/compute-generation.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -774,6 +781,232 @@ test("fetchPrices cold bulk accepts an empty last page", async () => {
     assert.equal(priceRow(db, 100).sell_min, 1000);
     // Type 200 has no orders anywhere in the book.
     assert.equal(priceRow(db, 200).sell_min, null);
+  } finally {
+    db.close();
+  }
+});
+
+// -- the cold run's write, in batches of regionBulkWriteBatchTypes with a turn between them --
+
+/** Type ids for the bulk-write fixtures, ascending, as collectTypeIds orders the universe. */
+function bulkTypeIds(count: number): number[] {
+  return Array.from({ length: count }, (_, index) => 20_000 + index * 7);
+}
+
+/**
+ * The Forge's book for `typeIds` as ESI's bulk pages send it (every field of
+ * /markets/10000002/orders/), spread over three pages with each type's orders split across pages.
+ * Per type: two asks at one price (Jita 4-4 and a Perimeter structure, different quantities) and a
+ * dearer Jita ask; a region bid and a smaller station bid at Jita, and a higher station-range bid
+ * at Amarr that cannot reach Jita 4-4. Every tenth type has no orders. A type outside the universe
+ * has an order on every page.
+ */
+function bulkBookPages(typeIds: number[]): unknown[][] {
+  let orderId = 7_484_000_000;
+  const order = (typeId: number, isBuy: boolean, price: number, volume: number, locationId: number, systemId: number, range: string) => ({
+    duration: 90,
+    is_buy_order: isBuy,
+    issued: "2026-12-03T18:21:07Z",
+    location_id: locationId,
+    min_volume: 1,
+    order_id: orderId++,
+    price,
+    range,
+    system_id: systemId,
+    type_id: typeId,
+    volume_remain: volume,
+    volume_total: volume * 2
+  });
+  const orders: unknown[] = [];
+  typeIds.forEach((typeId, index) => {
+    if (index % 10 === 9) return;
+    const ask = 1000 + index * 3.5;
+    orders.push(order(typeId, false, ask, 250, 60003760, 30000142, "region"));
+    orders.push(order(typeId, false, ask, 1200, 1044752365771, 30000144, "region"));
+    orders.push(order(typeId, false, ask * 1.02, 40, 60003760, 30000142, "region"));
+    orders.push(order(typeId, true, ask * 0.9, 500, 60003760, 30000142, "region"));
+    orders.push(order(typeId, true, ask * 0.88, 80, 60003760, 30000142, "station"));
+    orders.push(order(typeId, true, ask * 0.95, 10, 60008494, 30002187, "station"));
+  });
+  const pages: unknown[][] = [[], [], []];
+  orders.forEach((row, index) => pages[index % 3]!.push(row));
+  for (const page of pages) page.push(order(99_999_001, false, 5, 1, 60003760, 30000142, "region"));
+  return pages;
+}
+
+/** Answers the bulk page requests from `pages`; Expires is already past, so a second run reads them again. */
+function bulkBookFetch(pages: unknown[][]): typeof fetch {
+  return async (input) => {
+    const url = new URL(String(input));
+    if (url.searchParams.has("type_id")) throw new Error(`unexpected per-type request ${url}`);
+    const page = Number(url.searchParams.get("page") ?? "1");
+    return new Response(JSON.stringify(pages[page - 1] ?? []), {
+      status: 200,
+      headers: { expires: new Date(Date.now() - 1000).toUTCString(), "x-pages": String(pages.length) }
+    });
+  };
+}
+
+/** Calls `read` once per turn of the event loop (each setImmediate) until stop(). */
+function sampleEachTurn<T>(read: () => T): { samples: T[]; stop: () => void } {
+  const samples: T[] = [];
+  let sampling = true;
+  const tick = (): void => {
+    if (!sampling) return;
+    samples.push(read());
+    setImmediate(tick);
+  };
+  setImmediate(tick);
+  return { samples, stop: () => (sampling = false) };
+}
+
+test("fetchPrices cold bulk lets the event loop run between write batches and marks compute dirty once, after the last", async () => {
+  assert.equal(regionBulkWriteBatchTypes, 100);
+  const typeIds = bulkTypeIds(250);
+  const db = stalePricesDb(typeIds);
+  const written = db.prepare("SELECT COUNT(*) FROM prices WHERE updated_at <> 'stale'").pluck();
+  const inputsChanged: string[] = [];
+  const sampler = sampleEachTurn(() => ({
+    written: written.get() as number,
+    dirty: readComputeDirty(db) !== null,
+    snapshotVersion: snapshotDataVersion(db)
+  }));
+  try {
+    await withEsiFetch(bulkBookFetch(bulkBookPages(typeIds)), () =>
+      runScheduledFetcher(
+        db,
+        { job: "esi-prices-cold", marksComputeDirty: true },
+        { computeInputsChanged: (source) => inputsChanged.push(source) }
+      )
+    );
+    sampler.stop();
+
+    // 250 types are 3 batches; the event loop turned after the first and after the second.
+    const partial = sampler.samples.filter((sample) => sample.written > 0 && sample.written < typeIds.length);
+    assert.deepEqual([...new Set(partial.map((sample) => sample.written))], [100, 200]);
+    // A half-written run marks nothing: the snapshot version and the dirty mark move after the last batch.
+    for (const sample of partial) assert.deepEqual({ dirty: sample.dirty, snapshotVersion: sample.snapshotVersion }, { dirty: false, snapshotVersion: 0 });
+    assert.equal(written.get(), 250);
+    assert.equal(readComputeDirty(db)?.seq, 1, "compute is marked dirty exactly once");
+    // runFetcher bumps the snapshot version once after the work, markComputeDirty once more.
+    assert.equal(snapshotDataVersion(db), 2);
+    assert.deepEqual(inputsChanged, ["esi-prices-cold"]);
+  } finally {
+    sampler.stop();
+    db.close();
+  }
+});
+
+test("fetchPrices cold bulk stores the same rows written in batches as in one transaction", async () => {
+  const typeIds = bulkTypeIds(250);
+  const pages = bulkBookPages(typeIds);
+  const batched = stalePricesDb(typeIds);
+  const single = stalePricesDb(typeIds);
+  const stored = (db: Database.Database) => ({
+    prices: (db.prepare("SELECT * FROM prices ORDER BY type_id").all() as Array<Record<string, unknown>>).map(
+      ({ updated_at: _updatedAt, ...row }) => row
+    ),
+    book: db.prepare("SELECT * FROM prices_book ORDER BY type_id, side, rank").all()
+  });
+  try {
+    assert.equal(await withEsiFetch(bulkBookFetch(pages), () => fetchPrices(batched, "cold")), 250);
+    assert.equal(
+      await withEsiFetch(bulkBookFetch(pages), () => fetchPrices(single, "cold", undefined, { writeBatchTypes: 250 })),
+      250
+    );
+    const fromBatches = stored(batched);
+    assert.deepEqual(fromBatches, stored(single));
+
+    // The fixture reaches the parts of the write that order and filter: the Amarr station bid is
+    // dropped, the larger of two equal asks ranks first, and a type with no orders is written empty.
+    const first = typeIds[0]!;
+    assert.deepEqual(
+      fromBatches.prices.find((row) => row.type_id === first),
+      {
+        type_id: first,
+        sell_min: 1000,
+        buy_max: 900,
+        sell_order_count: 3,
+        buy_order_count: 2,
+        sell_top_qty_share: 1200 / 1490,
+        sell_min_at_jita_44: 0,
+        rank_hot: null
+      }
+    );
+    assert.deepEqual(
+      batched.prepare("SELECT side, rank, qty, location_id FROM prices_book WHERE type_id=? ORDER BY side, rank").all(first),
+      [
+        { side: "buy", rank: 0, qty: 500, location_id: 60003760 },
+        { side: "buy", rank: 1, qty: 80, location_id: 60003760 },
+        { side: "sell", rank: 0, qty: 1200, location_id: 1044752365771 },
+        { side: "sell", rank: 1, qty: 250, location_id: 60003760 },
+        { side: "sell", rank: 2, qty: 40, location_id: 60003760 }
+      ]
+    );
+    assert.equal(fromBatches.prices.find((row) => row.type_id === typeIds[9])?.sell_order_count, 0);
+    assert.equal(fromBatches.book.length, 225 * 5);
+  } finally {
+    batched.close();
+    single.close();
+  }
+});
+
+test("fetchPrices cold bulk keeps the batches before a failing one, records the failure, and the next run repairs it", async (t) => {
+  const errorLog = t.mock.method(console, "error", () => undefined);
+  const typeIds = bulkTypeIds(250);
+  const pages = bulkBookPages(typeIds);
+  const db = stalePricesDb(typeIds);
+  // A write error in the second batch (type 150 of 250), as SQLite would raise one.
+  db.exec(`
+    CREATE TRIGGER fail_one_price BEFORE UPDATE ON prices WHEN NEW.type_id = ${typeIds[150]}
+    BEGIN SELECT RAISE(ABORT, 'injected write failure'); END
+  `);
+  const refreshed = () => typeIds.filter((typeId) => priceRow(db, typeId).updated_at !== "stale");
+  try {
+    await assert.rejects(withEsiFetch(bulkBookFetch(pages), () => fetchPrices(db, "cold")), /injected write failure/);
+
+    // The first batch stays committed; the second rolled back as a whole and the third never ran.
+    assert.deepEqual(refreshed(), typeIds.slice(0, 100));
+    assert.equal(
+      db.prepare("SELECT COUNT(DISTINCT type_id) FROM prices_book").pluck().get(),
+      90,
+      "book rows only for the first batch's 90 types that have orders"
+    );
+    const status = db
+      .prepare("SELECT last_success, last_error_msg FROM fetcher_status WHERE name='esi-prices-cold'")
+      .get() as { last_success: string | null; last_error_msg: string | null };
+    assert.equal(status.last_success, null);
+    assert.match(status.last_error_msg ?? "", /injected write failure/);
+    // The committed batch reaches calc: the failed run marks compute dirty, once.
+    assert.equal(readComputeDirty(db)?.seq, 1);
+    assert.equal(errorLog.mock.calls.filter((call) => String(call.arguments[0]).includes('"event":"bulk_failed"')).length, 1);
+
+    db.exec("DROP TRIGGER fail_one_price");
+    assert.equal(await withEsiFetch(bulkBookFetch(pages), () => fetchPrices(db, "cold")), 250);
+    assert.deepEqual(refreshed(), typeIds);
+    assert.equal(db.prepare("SELECT COUNT(DISTINCT type_id) FROM prices_book").pluck().get(), 225);
+  } finally {
+    db.close();
+  }
+});
+
+test("fetchPrices refuses a write batch size that is not a positive integer", async () => {
+  const db = stalePricesDb([100]);
+  const requests: string[] = [];
+  try {
+    await withEsiFetch(
+      async (input) => {
+        requests.push(String(input));
+        throw new Error("no request expected");
+      },
+      async () => {
+        for (const writeBatchTypes of [0, -1, 2.5, Number.NaN]) {
+          await assert.rejects(fetchPrices(db, "cold", undefined, { writeBatchTypes }), /writeBatchTypes must be a positive integer/);
+        }
+      }
+    );
+    assert.deepEqual(requests, []);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM fetcher_status").pluck().get(), 0, "no run was started");
   } finally {
     db.close();
   }

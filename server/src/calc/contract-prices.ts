@@ -173,7 +173,11 @@ export function rebuildContractPrices(db: Db, now = new Date()): number {
     }
     db.prepare("DELETE FROM contract_prices WHERE updated_at < ?").run(cutoff);
   });
-  tx();
+  // IMMEDIATE: the transaction's first statement is a read (recipeCapPerRun). Begun deferred, it
+  // would take a read snapshot there, and its first write would fail at once with SQLITE_BUSY
+  // when another connection (the recompute worker) committed or held the write lock in between,
+  // instead of waiting in busy_timeout. That failed the whole contracts run.
+  tx.immediate();
   return published;
 }
 

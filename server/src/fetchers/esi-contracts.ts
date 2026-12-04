@@ -1,3 +1,4 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { contractScanRegions, esiFetchConcurrency } from "../config.js";
@@ -136,7 +137,26 @@ export function computeContractFit(
   return { fitHash, shipTypeId: hull.type_id! };
 }
 
-export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
+/**
+ * Listed contracts upserted per transaction (fetchContracts), with a turn of the event loop before
+ * each chunk. On a production copy (2026-12-04) replaying one day's changes, The Forge listed 34,730
+ * contracts. Upserting them in one transaction took 194 to 254 ms (once 452 ms). The same block
+ * held the read of the region's active rows (about 31 ms) and the read of its 330,000 stored
+ * contract ids with the Set built from them (175 to 230 ms), which the run no longer does: the
+ * block lasted 0.43 to 0.69 s. A chunk of 5,000 took 17 to 64 ms.
+ */
+export const contractUpsertChunkRows = 5000;
+
+export interface FetchContractsOptions {
+  /** Listed contracts per upsert transaction (contractUpsertChunkRows); tests change it. */
+  upsertChunkRows?: number;
+}
+
+export async function fetchContracts(db: Db, options: FetchContractsOptions = {}): Promise<ContractsFetchSummary> {
+  const upsertChunkRows = options.upsertChunkRows ?? contractUpsertChunkRows;
+  if (!Number.isInteger(upsertChunkRows) || upsertChunkRows < 1) {
+    throw new Error(`upsertChunkRows must be a positive integer, got ${upsertChunkRows}`);
+  }
   const esi = createEsiClient(db);
   return runFetcher(db, "esi-contracts", { feedsCalc: true }, async (run) => {
     const summary: ContractsFetchSummary = {
@@ -161,6 +181,22 @@ export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
         gone_at=NULL,
         gone_before_expiry=NULL
     `);
+    const upsertChunk = db.transaction((contracts: EsiPublicContract[], regionId: number, nowTs: string) => {
+      for (const contract of contracts) {
+        upsert.run(
+          contract.contract_id,
+          regionId,
+          contract.type ?? "unknown",
+          contract.price ?? 0,
+          contract.date_issued ?? nowTs,
+          contract.date_expired ?? nowTs,
+          contract.start_location_id ?? null,
+          nowTs,
+          nowTs
+        );
+      }
+    });
+    const storedInRegion = db.prepare("SELECT 1 FROM contracts WHERE contract_id=? AND region_id=?").pluck();
     const markGone = db.prepare("UPDATE contracts SET gone_at=?, gone_before_expiry=? WHERE contract_id=?");
     const markVanishedBeforeItems = db.prepare(
       "UPDATE contracts SET gone_at=?, gone_before_expiry=?, items_fetched=1 WHERE contract_id=?"
@@ -205,41 +241,42 @@ export async function fetchContracts(db: Db): Promise<ContractsFetchSummary> {
       const nowTs = nowIso();
       const nowMs = Date.parse(nowTs);
 
-      const known = new Set(
-        (db.prepare("SELECT contract_id FROM contracts WHERE region_id=?").all(regionId) as Array<{ contract_id: number }>).map(
-          (row) => row.contract_id
-        )
-      );
       const active = (
         db.prepare("SELECT contract_id, date_expired FROM contracts WHERE region_id=? AND gone_at IS NULL").all(regionId) as Array<{
           contract_id: number;
           date_expired: string;
         }>
       );
+      const activeIds = new Set(active.map((row) => row.contract_id));
+      // A listed contract is new when the region had no row for it before this run. An active row
+      // rules that out, so only the listed ids without one are looked up (about 3,100 on a normal
+      // day), before anything is written.
+      for (const contract of listed) {
+        if (activeIds.has(contract.contract_id)) continue;
+        if (storedInRegion.get(contract.contract_id, regionId) === undefined) summary.new_contracts += 1;
+      }
 
+      // The listing is upserted in chunks, each its own transaction after a turn of the event loop,
+      // so requests run between chunks. Until the last chunk commits a reader sees some listed
+      // contracts with this run's last_seen_at and the rest with the previous run's, and the
+      // contracts that left the listing still active: the state before the run plus the new rows,
+      // which carry no items yet. Those are marked gone only after every chunk has committed, so a
+      // chunk that throws ends the run before a contract that is still listed can be marked gone.
+      for (let offset = 0; offset < listed.length; offset += upsertChunkRows) {
+        await nextTurn();
+        upsertChunk(listed.slice(offset, offset + upsertChunkRows), regionId, nowTs);
+        run.committed();
+      }
+      await nextTurn();
       const listedIds = new Set(listed.map((contract) => contract.contract_id));
-      const upsertTx = db.transaction(() => {
-        for (const contract of listed) {
-          if (!known.has(contract.contract_id)) summary.new_contracts += 1;
-          upsert.run(
-            contract.contract_id,
-            regionId,
-            contract.type ?? "unknown",
-            contract.price ?? 0,
-            contract.date_issued ?? nowTs,
-            contract.date_expired ?? nowTs,
-            contract.start_location_id ?? null,
-            nowTs,
-            nowTs
-          );
-        }
+      const markGoneTx = db.transaction(() => {
         for (const row of active) {
           if (listedIds.has(row.contract_id)) continue;
           markGone.run(nowTs, goneBeforeExpiry(row.date_expired, nowMs), row.contract_id);
           summary.gone_marked += 1;
         }
       });
-      upsertTx();
+      markGoneTx();
       run.committed();
 
       const pending = db

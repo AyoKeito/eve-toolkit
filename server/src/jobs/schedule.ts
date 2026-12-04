@@ -202,13 +202,15 @@ export function catchUpDecision(rule: CatchUpRule, state: FetcherRunState, nowMs
  * it. Its default is 1 second, and this process used to block the event loop for seconds at a
  * time (the recompute, 5-6 s, until it moved to a worker thread in December 2026; the snapshot
  * and VACUUM before the backup moved to a worker thread and the VACUUM was removed), so slots
- * were dropped without a trace. The longest measured blocks still on the HTTP thread are the cold
- * price run's write of every type (1.1 to 1.2 s on a production copy, 2026-12-04) and a 1,000-row
- * live list (up to 1.2 s). A scheduled SDE import reads and compares on a worker thread and blocks
- * the HTTP thread only for the transaction that writes the changed rows: 3 ms from build 3766037
- * to 3772124, 257 ms for a test build that changes every row. Ten minutes covers those and a
- * process paused by the host. The late start is logged (event "late"), and a slot dropped beyond
- * it is logged (event "missed") and left to the catch-up.
+ * were dropped without a trace. The longest measured block still on the HTTP thread is a
+ * 1,000-row live list (up to 1.2 s on a production copy, 2026-12-04). The cold price run's write
+ * blocked it for 0.8 to 1.2 s and the contracts write for 0.4 to 0.7 s; both now yield between
+ * their transactions, and their longest blocks were 52 to 154 ms and 107 to 118 ms. A scheduled
+ * SDE import reads and compares on a worker thread and blocks the HTTP thread only for the
+ * transaction that writes the changed rows: 3 ms from build 3766037 to 3772124, 257 ms for a test
+ * build that changes every row. Ten minutes covers those and a process paused by the host. The
+ * late start is logged (event "late"), and a slot dropped beyond it is logged (event "missed")
+ * and left to the catch-up.
  */
 export const cronMissedExecutionToleranceMs = 10 * 60 * 1000;
 

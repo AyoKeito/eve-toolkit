@@ -271,9 +271,20 @@ Hot prices cover the market types behind the first 100 rows of each of the eight
 default sorts, the rows the leaderboard page loads (426 types on a production copy in December
 2026, capped at 500). The cold run reads the whole Forge order book in bulk pages; if a page
 fails or comes back empty before the last page, the run fails and every type keeps its previous
-prices until the next hourly run. An ESI 5xx is retried up to three times, after 2, 4 and 8
-seconds. When a response reports fewer than 20 errors left in the error-limit window (the fetch
-concurrency of 15 plus 5), every request waits for the window to reset first. A dropped
+prices until the next hourly run. Once every page is read, the run writes 100 types per
+transaction and lets waiting requests run between transactions. A type's prices and order book
+rows are written in the same transaction, so for about a second some types carry the new prices
+and the rest the previous run's; the leaderboard is marked for recompute once, after the last
+transaction. If a write fails, the types already written keep their new prices, the others keep
+the previous ones, the run is recorded as failed, and the next hourly run writes every type
+again. On a copy of the production database on an NVMe disk (2026-12-04, 6,632 types) the
+longest block of the run was 52 to 154 ms, against 0.79 to 1.07 s when every type was written
+without a break. Reading and sorting the bulk pages blocks for 43 to 65 ms at a time and a write
+transaction for 11 to 30 ms. The longer blocks are transactions whose commit also copied the WAL
+into the database file: a copy of 1,000 pages took 67 to 120 ms on its own on the production
+disk, so expect blocks of about 90 to 150 ms there a few times per run. An ESI 5xx is retried up to three times, after 2,
+4 and 8 seconds. When a response reports fewer than 20 errors left in the error-limit window (the
+fetch concurrency of 15 plus 5), every request waits for the window to reset first. A dropped
 connection or timeout is retried once.
 
 `npm run fetch-contracts` scans The Forge's public contracts (configurable via
@@ -282,6 +293,17 @@ value contract-only LP products (faction blueprint copies) on the patient basis 
 `CONTRACT_PRICED` flag. The first run sweeps items for every active `item_exchange` contract
 (~34k requests, roughly 40 minutes) and is **not** part of startup warmup — run it manually once
 after deploying; the daily run afterwards only touches new contracts.
+
+Each run writes a region's listing 5,000 contracts per transaction and lets waiting requests run
+between transactions. Contracts that left a region's listing are marked gone only after that
+region's whole listing is written, so until then a reader sees the previous state plus the new
+contracts, which have no items yet. `contract_prices` is rebuilt once, at the end of the run. If
+a write fails, the contracts already written stay, none in that region is marked gone, and the
+hourly catch-up runs the job again. Regions scanned earlier in the same run keep the gone marks
+they already got. On a production copy replaying one day of changes (34,730 contracts listed in
+The Forge, 2,909 new, 3,093 gone), the longest block of the run fell from 0.43 to 0.69 s to 107
+to 118 ms; the longest one left is the `contract_prices` rebuild. The rebuild waits for the write
+lock when another connection holds it.
 
 ## API
 
