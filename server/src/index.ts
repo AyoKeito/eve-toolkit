@@ -36,6 +36,7 @@ import { MarketSnapshotWarmer, registerMarketSnapshotWarmer } from "./calc/marke
 import { FitsTrendingRefresher } from "./jobs/fits-trending.js";
 import { createLiveComputeBudget } from "./lib/client-budget.js";
 import { reimportSdeIfImporterChanged } from "./fetchers/sde.js";
+import { purgeMissionsAgentsEdge } from "./lib/cloudflare-purge.js";
 import { startEventLoopMonitor } from "./lib/event-loop-monitor.js";
 import { exitAfterClose, exitOnAppLockLost, type RuntimeShutdownDeps, type ShutdownReason } from "./lib/runtime-shutdown.js";
 
@@ -82,7 +83,16 @@ const app = Fastify({
 // re-import stops startup instead.
 try {
   const sdeUpgrade = await reimportSdeIfImporterChanged(db);
-  if (sdeUpgrade) app.log.info({ sdeUpgrade }, "re-imported cached SDE after importer change");
+  if (sdeUpgrade) {
+    app.log.info({ sdeUpgrade }, "re-imported cached SDE after importer change");
+    // /api/agents returns station names from the SDE and Cloudflare keeps it for 24 h. The
+    // scheduled refresh purges that prefix after an import (scheduler.ts runSdeRefreshJob); a
+    // re-import at startup changes the same rows. Best effort and not awaited: startup does not
+    // wait for Cloudflare, and the purge is a no-op without CF_ZONE_ID and CF_API_TOKEN.
+    void purgeMissionsAgentsEdge(db, config.appUrl).catch((error: unknown) => {
+      app.log.warn({ err: error }, "Cloudflare purge after the startup SDE re-import failed");
+    });
+  }
 } catch (error) {
   app.log.error({ err: error }, "SDE re-import after importer change failed; refusing to start");
   db.close();

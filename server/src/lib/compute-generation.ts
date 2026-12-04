@@ -28,7 +28,14 @@ import { prepareCached } from "./prepare-cache.js";
 // walking up the asks. v10 bodies carry the walked patient values (up to several times quantity x
 // cheapest ask at runs=10), INSUFFICIENT_DEPTH on short sell-order listings, and drawer source
 // orders that present listed units as consumed sell orders.
-const responsePayloadVersion = 11;
+// Bumped 11 -> 12: store_options are ordered least risk first (access tier, HQ tier, then
+// corporation name; lib/offer-grouping.ts) instead of by name, and a grouped row is named by the
+// first of them instead of by the store with the lowest offer id, so the row's offer_id, corp_*
+// and drawer store fields change on 19 of the 72 grouped rows of the default first page
+// (production copy, 2026-12-04). The same deploy re-imports the SDE (importer version 4), which
+// drops the operation name from 190 station names, among them the HQ stations of 10 LP-store
+// corporations that rows carry as corp_station and the drawer shows as the HQ station.
+const responsePayloadVersion = 12;
 
 export interface ComputeDirtyMarker {
   seq: number;

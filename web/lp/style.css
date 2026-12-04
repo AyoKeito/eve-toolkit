@@ -516,6 +516,14 @@ select {
   background: color-mix(in srgb, var(--warning) 15%, var(--panel-2));
 }
 
+/* A toggle that cannot change the current list ("Show duplicate stores" while one corporation is
+   selected; its title says so). The label keeps its colour so it stays readable, and the pressed
+   state still shows the kept setting. */
+.quality-toggle-grid button[aria-disabled="true"] {
+  border-style: dashed;
+  cursor: not-allowed;
+}
+
 .quality-label {
   display: block;
   max-width: 100%;

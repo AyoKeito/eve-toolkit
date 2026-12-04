@@ -24,6 +24,15 @@ export function normalizeRiskTier(tier: RiskTier): RiskTier {
   return tier === "WORMHOLE" ? "NULLSEC" : tier;
 }
 
+/**
+ * A tier's place in least-risk-first order: highsec 0, lowsec 1, nullsec and wormhole 2. Takes a
+ * string because SQL rows carry tiers as text, and throws on anything that is not a tier.
+ */
+export function riskTierRank(tier: string): number {
+  if (!Object.hasOwn(riskRank, tier)) throw new Error(`unknown risk tier ${JSON.stringify(tier)}`);
+  return riskRank[tier as RiskTier];
+}
+
 export function riskAllowed(tier: RiskTier, maxTier: RiskTier): boolean {
   return riskRank[tier] <= riskRank[maxTier];
 }

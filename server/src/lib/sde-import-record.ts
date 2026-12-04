@@ -13,8 +13,10 @@ import type { Db } from "../db.js";
  *            blueprint_products and blueprint_materials stayed empty.
  *   2        blueprints read their id from `_key`.
  *   3        factions.jsonl into the factions table (faction names for the LP faction filter).
+ *   4        station names leave out the operation name where npcStations.jsonl sets
+ *            useOperationName false (190 of 5,211 stations in build 3772124).
  */
-export const sdeImporterVersion = 3;
+export const sdeImporterVersion = 4;
 
 export interface SdeImportRecord {
   buildNumber: number | null;

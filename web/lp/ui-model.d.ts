@@ -278,6 +278,7 @@ export function resolveLinkedOwner(
   factionId: string | number | null | undefined,
   listState?: CorpListState
 ): LinkedOwner;
+export function duplicateStoresDisabledReason(corpId: string | number | null | undefined): string | null;
 export function corpListFromResponse(data: unknown): CorpList;
 export function offerRowKey(row: { offer_id?: number | string }): string;
 export function initiallyExpandedKey(rows: OfferRow[] | null | undefined, userKey: string | null | undefined): string | null;

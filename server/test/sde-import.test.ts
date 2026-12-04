@@ -587,6 +587,112 @@ test("importSde keeps a listed corporation whose faction has no name and logs it
   db.close();
 });
 
+// Real build 3772124 rows for four stations, their systems, owners and operations. Three set
+// useOperationName false; ESI (2026-12-04) names them without the operation name:
+//   60003454 "Maurasi VIII - Moon 14 - Caldari Business Tribunal" (Tribunal, on a moon)
+//   60015211 "Kanta IV - Royal Amarr Institute" (School, on a planet)
+//   60006922 "Somouh IX - Moon 1 - HZO Refinery" (Refinery)
+// 60007702 sets it true and ESI keeps the operation: "Emrayur III - Moon 1 - Royal Amarr Institute School".
+const useOperationNameStations = [
+  {"_key": 60003454, "celestialIndex": 8, "operationID": 40, "orbitID": 40008952, "orbitIndex": 14, "ownerID": 1000033, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30000140, "typeID": 1530, "useOperationName": false},
+  {"_key": 60006922, "celestialIndex": 9, "operationID": 8, "orbitID": 40222869, "orbitIndex": 1, "ownerID": 1000070, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30003511, "typeID": 1928, "useOperationName": false},
+  {"_key": 60007702, "celestialIndex": 3, "operationID": 37, "orbitID": 40106644, "orbitIndex": 1, "ownerID": 1000077, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30001672, "typeID": 1931, "useOperationName": true},
+  {"_key": 60015211, "celestialIndex": 4, "operationID": 37, "orbitID": 40509306, "ownerID": 1000077, "reprocessingEfficiency": 0.4, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30100080, "typeID": 1931, "useOperationName": false}
+];
+
+function useOperationNameEntries(stations: unknown[] = useOperationNameStations): ZipEntry[] {
+  let entries = realSdeEntries();
+  entries = replaceEntryRows(entries, "npcStations.jsonl", (rows) => [...rows, ...stations]);
+  entries = replaceEntryRows(entries, "mapSolarSystems.jsonl", (rows) => [
+    ...rows,
+    {"_key": 30000140, "border": true, "constellationID": 20000020, "corridor": true, "luminosity": 0.1636, "name": {"de": "Maurasi", "en": "Maurasi"}, "radius": 3419516436480.0, "regionID": 10000002, "securityClass": "B", "securityStatus": 0.912748, "starID": 40008920},
+    {"_key": 30001672, "border": true, "constellationID": 20000247, "hub": true, "luminosity": 0.04738, "name": {"de": "Emrayur", "en": "Emrayur"}, "radius": 1317534826496.0, "regionID": 10000020, "securityClass": "A", "securityStatus": 0.949, "starID": 40106640},
+    {"_key": 30003511, "constellationID": 20000512, "hub": true, "luminosity": 0.02897, "name": {"de": "Somouh", "en": "Somouh"}, "radius": 2729383297024.0, "regionID": 10000043, "securityClass": "B", "securityStatus": 0.869185, "starID": 40222799},
+    {"_key": 30100080, "constellationID": 20010009, "factionID": 500003, "hub": true, "luminosity": 1.889, "name": {"de": "Kanta", "en": "Kanta"}, "radius": 6570650894336.0, "regionID": 10001004, "securityClass": "A", "securityStatus": 1.0, "starID": 40509357}
+  ]);
+  entries = replaceEntryRows(entries, "npcCorporations.jsonl", (rows) => [
+    ...rows,
+    {"_key": 1000033, "allowedMemberRaces": [1], "ceoID": 3004057, "deleted": false, "enemyID": 1000031, "extent": "G", "factionID": 500001, "friendID": 1000030, "hasPlayerPersonnelManager": false, "iconID": 1611, "initialPrice": 20, "lpOfferTables": [6, 9, 58, 62], "mainActivityID": 15, "memberLimit": -1, "minSecurity": 1.0, "minimumJoinStanding": 1, "name": {"de": "Caldari Business Tribunal", "en": "Caldari Business Tribunal"}, "raceID": 1, "secondaryActivityID": 13, "sendCharTerminationMessage": false, "shares": 100000000, "size": "H", "sizeFactor": 1.75, "solarSystemID": 30000140, "stationID": 60003454, "taxRate": 0.0, "tickerName": "CBT", "uniqueName": true},
+    {"_key": 1000070, "allowedMemberRaces": [4], "ceoID": 3003917, "deleted": false, "enemyID": 1000081, "extent": "R", "factionID": 500003, "friendID": 1000123, "hasPlayerPersonnelManager": false, "iconID": 1486, "initialPrice": 25, "lpOfferTables": [3, 59, 61, 62], "mainActivityID": 3, "memberLimit": -1, "minSecurity": 0.0, "minimumJoinStanding": 1, "name": {"de": "HZO Refinery", "en": "HZO Refinery"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 2701869530, "size": "M", "sizeFactor": 1.25, "solarSystemID": 30003525, "stationID": 60006907, "taxRate": 0.0, "tickerName": "HZOR", "uniqueName": true},
+    {"_key": 1000077, "allowedMemberRaces": [4], "ceoID": 3003977, "deleted": false, "extent": "N", "factionID": 500003, "friendID": 1000064, "hasPlayerPersonnelManager": false, "iconID": 1449, "initialPrice": 200, "lpOfferTables": [3, 59, 61, 62], "mainActivityID": 18, "memberLimit": -1, "minSecurity": 1.0, "minimumJoinStanding": 1, "name": {"de": "Royal Amarr Institute", "en": "Royal Amarr Institute"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 100000000, "size": "T", "sizeFactor": 1.75, "solarSystemID": 30001672, "stationID": 60007702, "taxRate": 0.11, "tickerName": "RIN", "uniqueName": true}
+  ]);
+  return replaceEntryRows(entries, "stationOperations.jsonl", (rows) => [
+    ...rows,
+    {"_key": 8, "activityID": 3, "border": 0.45, "corridor": 0.1, "fringe": 0.0, "hub": 0.45, "manufacturingFactor": 0.98, "operationName": {"de": "Raffinerie", "en": "Refinery"}, "ratio": 0.15, "researchFactor": 0.98},
+    {"_key": 37, "activityID": 18, "border": 0.5, "corridor": 0.0, "fringe": 0.0, "hub": 0.5, "manufacturingFactor": 0.97, "operationName": {"de": "Schule", "en": "School"}, "ratio": 1.0, "researchFactor": 0.98},
+    {"_key": 40, "activityID": 15, "border": 0.5, "corridor": 0.0, "fringe": 0.0, "hub": 0.5, "manufacturingFactor": 0.98, "operationName": {"de": "Gericht", "en": "Tribunal"}, "ratio": 0.4, "researchFactor": 0.98}
+  ]);
+}
+
+function stationNames(db: Database.Database, ids: number[]): Record<number, string> {
+  const rows = db
+    .prepare(`SELECT station_id, name FROM stations WHERE station_id IN (${ids.map(() => "?").join(",")})`)
+    .all(...ids) as Array<{ station_id: number; name: string }>;
+  return Object.fromEntries(rows.map((row) => [row.station_id, row.name]));
+}
+
+function stationWarnings(warnings: string[]): Array<{ count: number; station_ids: number[] }> {
+  return warnings
+    .filter((line) => line.includes('"stations_without_use_operation_name"'))
+    .map((line) => JSON.parse(line) as { count: number; station_ids: number[] });
+}
+
+test("importSde names a station without its operation where useOperationName is false, as ESI does", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const archivePath = writeArchive("eve-sde-import-station-names-", useOperationNameEntries());
+  const db = new Database(":memory:");
+  migrate(db);
+
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+
+  // Before: every name ended in the operation ("... Caldari Business Tribunal Tribunal").
+  assert.deepEqual(stationNames(db, [60003454, 60006922, 60007702, 60015211, 60003760]), {
+    60003454: "Maurasi VIII - Moon 14 - Caldari Business Tribunal",
+    60006922: "Somouh IX - Moon 1 - HZO Refinery",
+    60007702: "Emrayur III - Moon 1 - Royal Amarr Institute School",
+    60015211: "Kanta IV - Royal Amarr Institute",
+    60003760: "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+  });
+  // The corporation's HQ station name, which the LP list and drawer show, follows.
+  assert.equal(
+    db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000033").pluck().get(),
+    "Maurasi VIII - Moon 14 - Caldari Business Tribunal"
+  );
+  assert.deepEqual(stationWarnings(warnings), [], "every station row of build 3772124 has the flag");
+  db.close();
+});
+
+test("importSde keeps the operation name of a station row without a boolean useOperationName and logs the rows once", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  // Variants: Kanta's row without the field, Maurasi's with a string.
+  const stations = useOperationNameStations.map((row) => {
+    if (row._key === 60015211) {
+      const { useOperationName: _dropped, ...rest } = row;
+      return rest;
+    }
+    return row._key === 60003454 ? { ...row, useOperationName: "false" } : row;
+  });
+  const archivePath = writeArchive("eve-sde-import-station-flag-", useOperationNameEntries(stations));
+  const db = new Database(":memory:");
+  migrate(db);
+
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+
+  assert.deepEqual(stationNames(db, [60003454, 60006922, 60015211]), {
+    60003454: "Maurasi VIII - Moon 14 - Caldari Business Tribunal Tribunal",
+    60006922: "Somouh IX - Moon 1 - HZO Refinery",
+    60015211: "Kanta IV - Royal Amarr Institute School"
+  });
+  assert.deepEqual(stationWarnings(warnings), [{ component: "sde-import", event: "stations_without_use_operation_name", count: 2, station_ids: [60003454, 60015211] }]);
+  db.close();
+});
+
 async function assertEntriesRejectedUntouched(entries: ZipEntry[], message: RegExp): Promise<void> {
   const archivePath = writeArchive("eve-sde-import-reject-", entries);
   const db = new Database(":memory:");
@@ -798,7 +904,7 @@ test("reimportSdeIfImporterChanged heals a database imported by the v1 importer,
   createLegacyBpManufacture(db);
   recordV1Import(db);
   assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: null });
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 3/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 4/);
   assert.equal(readComputeDirty(db), null);
 
   const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
@@ -840,14 +946,54 @@ test("a database imported by importer version 2 re-imports once on start and get
     })
   );
   assert.equal(db.prepare("SELECT COUNT(*) FROM factions").pluck().get(), 0);
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 2, the current importer is version 3/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 2, the current importer is version 4/);
 
   const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
 
   assert.equal(upgrade?.previousImporterVersion, 2);
   assert.equal(upgrade?.summary.factions, 4);
   assert.equal(db.prepare("SELECT name FROM factions WHERE faction_id=500001").pluck().get(), "Caldari State");
-  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: 3 });
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: sdeImporterVersion });
+  assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
+  assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
+  db.close();
+});
+
+test("a database imported by importer version 3 re-imports once on start and only the misnamed stations change", async () => {
+  const archivePath = writeArchive("eve-sde-upgrade-v3-", useOperationNameEntries(), "eve-online-static-data-3772124-jsonl.zip");
+  const cacheDir = path.dirname(archivePath);
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+  // Production after the faction import: importer version 3 wrote every name with the operation.
+  const v3Names: Record<number, string> = {
+    60003454: "Maurasi VIII - Moon 14 - Caldari Business Tribunal Tribunal",
+    60006922: "Somouh IX - Moon 1 - HZO Refinery Refinery",
+    60015211: "Kanta IV - Royal Amarr Institute School"
+  };
+  for (const [id, name] of Object.entries(v3Names)) db.prepare("UPDATE stations SET name=? WHERE station_id=?").run(name, Number(id));
+  db.prepare("UPDATE corporations SET hq_station_name=? WHERE corp_id=1000033").run(v3Names[60003454]);
+  db.prepare("UPDATE source_imports SET metadata_json=json_set(metadata_json, '$.importerVersion', 3) WHERE source='ccp-jsonl-sde'").run();
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 3, the current importer is version 4/);
+
+  const reader = await openSdeArchive({ archivePath, archiveUrl: "file://fixture.zip" });
+  const prepared = await prepareSdeImport(reader, db);
+  assert.deepEqual(prepared.tables.find((table) => table.table === "stations")?.upserts.map((row) => row[0]), [60003454, 60006922, 60015211]);
+  assert.ok(prepared.tables.find((table) => table.table === "corporations")?.upserts.some((row) => row[0] === 1000033));
+
+  const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
+
+  assert.equal(upgrade?.previousImporterVersion, 3);
+  assert.deepEqual(stationNames(db, [60003454, 60006922, 60015211]), {
+    60003454: "Maurasi VIII - Moon 14 - Caldari Business Tribunal",
+    60006922: "Somouh IX - Moon 1 - HZO Refinery",
+    60015211: "Kanta IV - Royal Amarr Institute"
+  });
+  assert.equal(
+    db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000033").pluck().get(),
+    "Maurasi VIII - Moon 14 - Caldari Business Tribunal"
+  );
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: 4 });
   assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
   assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
   db.close();

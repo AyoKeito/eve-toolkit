@@ -11,7 +11,8 @@ import {
   withStoreOptions
 } from "../src/calc/ratio.js";
 import { canonicalOfferQuery } from "../src/api/query.js";
-import type { Basis, OfferCalc, OfferQuery, SortBy } from "../src/calc/offer-types.js";
+import { readMaterializedResponse, responseCacheKey } from "../src/lib/response-materialize.js";
+import type { Basis, OfferCalc, OfferQuery, OfferSummary, SortBy } from "../src/calc/offer-types.js";
 import { offerMatchesSearch, searchTokens } from "../src/calc/offer-search.js";
 import { compareOfferRows } from "../src/calc/offer-sort.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -415,9 +416,11 @@ function summaries(rows: ReturnType<typeof listOfferCalcs>, basis: Basis): strin
 
 /**
  * The default list's grouping, rebuilt from an ungrouped list: rows with the same offer name, LP
- * and ISK cost, required standing, FW flag and source tier merge into the first of them, which
- * lists every store in list order. In seedFactionCatalog these fields separate exactly the rows
- * offer-list's economics signature separates.
+ * and ISK cost, required standing, FW flag and source tier form one group at the position of the
+ * first of them, named by the store with the safest access tier, then the safest HQ tier, then the
+ * first by corporation name (then corp id, then offer id), and list every store. In
+ * seedFactionCatalog these fields separate exactly the rows offer-list's economics signature
+ * separates.
  */
 function groupedByEconomics(rows: OfferCalc[]): OfferCalc[] {
   const groups = new Map<string, OfferCalc[]>();
@@ -425,9 +428,18 @@ function groupedByEconomics(rows: OfferCalc[]): OfferCalc[] {
     const key = JSON.stringify([row.offer_name, row.lp_cost, row.isk_cost, row.required_standing, row.is_fw, row.lp_source_tier]);
     groups.set(key, [...(groups.get(key) ?? []), row]);
   }
+  const tier = { HIGHSEC: 0, LOWSEC: 1, NULLSEC: 2, WORMHOLE: 2 };
   return [...groups.values()].map((stores, index) => {
+    const named = [...stores].sort(
+      (a, b) =>
+        tier[a.access_risk_tier] - tier[b.access_risk_tier] ||
+        tier[a.risk_tier] - tier[b.risk_tier] ||
+        a.corp_name.localeCompare(b.corp_name) ||
+        a.corp_id - b.corp_id ||
+        a.offer_id - b.offer_id
+    )[0]!;
     // Without its rank, so the rank lands last, where offer-list rankRows puts it.
-    const { rank: _rank, ...head } = stores[0]!;
+    const { rank: _rank, ...head } = named;
     return { ...withStoreOptions(head, stores.map(storeOption)), rank: index + 1 };
   });
 }
@@ -549,6 +561,286 @@ test("a faction list groups its corporations' identical offers, and with duplica
       `faction ${faction}: showDuplicateStores changes the list`
     );
   }
+
+  db.close();
+});
+
+/**
+ * Real rows of a production copy (2026-12-04): offer 4352, Gallente Drone Specialization for
+ * 3,000 LP, in the six of its eight stores that the default list includes, of three factions (the
+ * SDE puts both Syndicate corporations in Caldari State), and Federal Intelligence Office's Cybernetic Subprocessor - Basic (offer 3414), which
+ * costs more LP and earns less per LP, so the iskPerLp and lp sorts order the two rows oppositely.
+ * Federation Navy has the lowest offer id of the six stores and Syndicate Space Police the lower of
+ * the two Caldari State ones, so a list that named the first store it reached named those two.
+ * The prices are the top two levels of each saved book side.
+ */
+function seedSixStoreSkill(db: Db): void {
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State'), (500004, 'Gallente Federation'), (500020, 'Serpentis')").run();
+  const insertCorp = db.prepare(`
+    INSERT INTO corporations(
+      corp_id, name, faction_id, hq_station_id, hq_station_name, hq_system_id, hq_system_name, hq_security_status,
+      risk_tier, access_risk_tier, lp_source_tier, has_lp_store, has_earnable_lp_source, has_l4_l5_security_agent, has_level5_agent
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STANDARD', 1, 1, 1, ?)
+  `);
+  insertCorp.run(1000120, "Federation Navy", 500004, 60011734, "Algogille XIII - Federation Navy Testing Facilities", 30004972, "Algogille", 0.925366, "HIGHSEC", "HIGHSEC", 1);
+  insertCorp.run(1000121, "Federal Intelligence Office", 500004, 60011914, "Renyn IX - Moon 4 - Federal Intelligence Office Logistic Support", 30004970, "Renyn", 0.898199, "HIGHSEC", "HIGHSEC", 1);
+  insertCorp.run(1000122, "Federation Customs", 500004, 60012004, "Luminaire VII - Moon 1 - Federation Customs Testing Facilities", 30004967, "Luminaire", 0.949, "HIGHSEC", "HIGHSEC", 1);
+  insertCorp.run(1000135, "Serpentis Corporation", 500020, 60012859, "Serpentis Prime VIII - Moon 2 - Serpentis Corporation Chemical Refinery", 30004623, "Serpentis Prime", -0.124803, "NULLSEC", "NULLSEC", 0);
+  insertCorp.run(1000146, "Syndicate Space Police", 500001, 60013405, "Poitot VI - Moon 17 - Syndicate Space Police Assembly Plant", 30003271, "Poitot", -0.019552, "NULLSEC", "NULLSEC", 0);
+  insertCorp.run(1000147, "State Syndicate", 500001, 60013465, "Poitot V - Moon 14 - State Syndicate Bureau", 30003271, "Poitot", -0.019552, "NULLSEC", "NULLSEC", 0);
+
+  const insertType = db.prepare("INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES (?, ?, ?, ?, ?)");
+  insertType.run(12_486, "Gallente Drone Specialization", 16, "Skill", 0.01);
+  insertType.run(9_943, "Cybernetic Subprocessor - Basic", 20, "Implant", 1);
+  const insertPrice = db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+  `);
+  insertPrice.run(12_486, 1_701_000, 1_321_000, 38, 14, 0.002328288707799767, "2026-12-04T15:07:06.998Z");
+  insertPrice.run(9_943, 7_984_000, 7_616_000, 40, 26, 0.011363636363636364, "2026-12-04T15:15:01.731Z");
+  const insertBook = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertBook.run(12_486, "buy", 0, 7_479_824_009, 1_321_000, 9, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(12_486, "buy", 1, 7_484_489_093, 1_320_000, 1, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(12_486, "sell", 0, 7_484_212_880, 1_701_000, 2, 60003760, 30000142, 1);
+  insertBook.run(12_486, "sell", 1, 7_485_076_073, 1_702_000, 1, 60003760, 30000142, 1);
+  insertBook.run(9_943, "buy", 0, 7_485_027_110, 7_616_000, 40, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(9_943, "buy", 1, 7_484_206_881, 7_615_000, 4, 1_042_508_032_148, 30000144, 0);
+  insertBook.run(9_943, "sell", 0, 7_485_070_862, 7_984_000, 10, 60003760, 30000142, 1);
+  insertBook.run(9_943, "sell", 1, 7_485_070_863, 7_984_000, 10, 60003760, 30000142, 1);
+  const insertHistory = db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (?, ?, ?, ?, 28, '2026-12-04T11:20:00.013Z')
+  `);
+  insertHistory.run(12_486, 100.10714285714286, 2_224_712.125, 2_858_629.63);
+  insertHistory.run(9_943, 209.46428571428572, 8_187_000, 9_989_000);
+
+  const insertOffer = db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, ?, ?, ?, ?, '2026-12-04T12:09:00Z', '{}')"
+  );
+  const insertProduct = db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)");
+  for (const corpId of [1000120, 1000121, 1000122, 1000135, 1000146, 1000147]) {
+    const offerId = corpId * 1_000_000 + 4352;
+    insertOffer.run(offerId, 4352, corpId, 3_000, 0);
+    insertProduct.run(offerId, 12_486);
+  }
+  insertOffer.run(1000121003414, 3414, 1000121, 5_250, 5_250_000);
+  insertProduct.run(1000121003414, 9_943);
+}
+
+test("a grouped row names the store first in its store list, under every sort, and a faction list one of its stores", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedSixStoreSkill(db);
+  recomputeAndPersist(db);
+
+  const skill = <T extends { offer_name: string }>(rows: T[]): T[] => rows.filter((row) => row.offer_name === "Gallente Drone Specialization");
+  const cases: Array<[OfferQuery, { offerId: number; corp: string; station: string; stores: string[] }]> = [
+    [
+      {},
+      {
+        offerId: 1000121004352,
+        corp: "Federal Intelligence Office",
+        station: "Renyn IX - Moon 4 - Federal Intelligence Office Logistic Support",
+        stores: ["Federal Intelligence Office", "Federation Customs", "Federation Navy", "Serpentis Corporation", "State Syndicate", "Syndicate Space Police"]
+      }
+    ],
+    [
+      { faction: 500001 },
+      { offerId: 1000147004352, corp: "State Syndicate", station: "Poitot V - Moon 14 - State Syndicate Bureau", stores: ["State Syndicate", "Syndicate Space Police"] }
+    ],
+    [
+      { faction: 500004 },
+      {
+        offerId: 1000121004352,
+        corp: "Federal Intelligence Office",
+        station: "Renyn IX - Moon 4 - Federal Intelligence Office Logistic Support",
+        stores: ["Federal Intelligence Office", "Federation Customs", "Federation Navy"]
+      }
+    ]
+  ];
+  for (const [owner, expected] of cases) {
+    const orders: string[][] = [];
+    for (const sortBy of ["iskPerLp", "lp"] as const) {
+      for (const path of [{}, { runs: 1 }]) {
+        const label = `${JSON.stringify(owner)} ${sortBy} ${"runs" in path ? "live" : "cached"}`;
+        const rows = listOfferCalcs(db, { ...requestDefaults, ...owner, ...path, sortBy });
+        const [row, ...others] = skill(rows);
+        assert.ok(row, label);
+        assert.equal(others.length, 0, label);
+        assert.equal(row.offer_id, expected.offerId, label);
+        assert.equal(row.corp_name, expected.corp, label);
+        assert.equal(row.corp_station, expected.station, label);
+        assert.deepEqual(row.store_options?.map((store) => store.corp_name), expected.stores, label);
+        // The drawer's store block and the corporation cell's store list name the same store first.
+        const summary = summarizeOfferCalc(row);
+        assert.equal(summary.detail_summary.store.corpName, expected.corp, label);
+        assert.equal(summary.detail_summary.store.station, expected.station, label);
+        assert.equal(summary.detail_summary.store.storeNames, expected.stores.join(", "), label);
+        orders.push(rows.map((listed) => listed.offer_name));
+      }
+    }
+    if (owner.faction !== 500001) {
+      // The two sorts order the rows differently, so the named store did not follow from the order.
+      assert.notDeepEqual(orders[0], orders[2], JSON.stringify(owner));
+    }
+  }
+
+  // The materialized default bodies (the page's first request) and the CSV name the same store.
+  for (const sortBy of ["iskPerLp", "lp"] as const) {
+    const key = responseCacheKey("/api/offers/top", sortBy === "iskPerLp" ? {} : { sortBy });
+    const body = readMaterializedResponse(db, key);
+    assert.ok(body, key);
+    const rows = (JSON.parse(body.body.toString("utf8")) as { rows: OfferSummary[] }).rows;
+    const [row] = skill(rows);
+    assert.ok(row, key);
+    assert.equal(row.offer_id, 1000121004352, key);
+    assert.equal(row.corp_name, "Federal Intelligence Office", key);
+    assert.equal(row.detail_summary.store.corpName, "Federal Intelligence Office", key);
+    assert.equal(row.store_options?.[0]?.corp_name, "Federal Intelligence Office", key);
+  }
+  const csv = readMaterializedResponse(db, responseCacheKey("/api/offers/top.csv", { n: 100 }));
+  assert.ok(csv);
+  assert.match(csv.body.toString("utf8"), /\n\d+,1000121004352,Federal Intelligence Office,6,HIGHSEC,HIGHSEC,Gallente Drone Specialization,/);
+
+  db.close();
+});
+
+/**
+ * Real rows of a production copy (2026-12-04) whose stores differ in risk. Cybernetic Subprocessor -
+ * Basic (offer 3414, 5,250 LP) from the three Servant Sisters of EVE stores, which all have their HQ
+ * in nullsec X-7OMU; Sisters of EVE also has highsec stations (access tier HIGHSEC), Food Relief
+ * and The Sanctuary do not. Cybernetic Subprocessor - Standard (offer 3416, 12,000 LP) from two
+ * Minmatar Republic stores with highsec access: Brutor Tribe's HQ is in highsec Rens, Boundless
+ * Creation's in lowsec Hagilur. By name alone, Food Relief and Boundless Creation come first. The
+ * 3414 row earns more per LP and the 3416 row costs more LP, so the iskPerLp and lp sorts order
+ * them oppositely. The prices are the top two levels of each saved book side.
+ */
+function seedRiskTierStores(db: Db): void {
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500002, 'Minmatar Republic'), (500016, 'Servant Sisters of EVE')").run();
+  const insertCorp = db.prepare(`
+    INSERT INTO corporations(
+      corp_id, name, faction_id, hq_station_id, hq_station_name, hq_system_id, hq_system_name, hq_security_status,
+      risk_tier, access_risk_tier, lp_source_tier, has_lp_store, has_earnable_lp_source, has_l4_l5_security_agent, has_level5_agent
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'STANDARD', 1, 1, 1, ?)
+  `);
+  insertCorp.run(1000130, "Sisters of EVE", 500016, 60012595, "X-7OMU IV - Moon 3 - Sisters of EVE Academy", 30001978, "X-7OMU", -0.141435, "NULLSEC", "HIGHSEC", 0);
+  insertCorp.run(1000139, "Food Relief", 500016, 60013075, "X-7OMU IV - Moon 16 - Food Relief Plantation", 30001978, "X-7OMU", -0.141435, "NULLSEC", "NULLSEC", 0);
+  insertCorp.run(1000159, "The Sanctuary", 500016, 60014056, "X-7OMU II - Moon 7 - The Sanctuary School", 30001978, "X-7OMU", -0.141435, "NULLSEC", "NULLSEC", 0);
+  insertCorp.run(1000049, "Brutor Tribe", 500002, 60004588, "Rens VI - Moon 8 - Brutor Tribe Treasury", 30002510, "Rens", 0.894582, "HIGHSEC", "HIGHSEC", 1);
+  insertCorp.run(1000057, "Boundless Creation", 500002, 60005683, "Hagilur IV - Moon 3 - Boundless Creation Factory", 30002050, "Hagilur", 0.362024, "LOWSEC", "HIGHSEC", 0);
+
+  const insertType = db.prepare("INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES (?, ?, ?, ?, ?)");
+  insertType.run(9_943, "Cybernetic Subprocessor - Basic", 20, "Implant", 1);
+  insertType.run(10_221, "Cybernetic Subprocessor - Standard", 20, "Implant", 1);
+  const insertPrice = db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+  `);
+  insertPrice.run(9_943, 7_984_000, 7_616_000, 40, 26, 0.011363636363636364, "2026-12-04T15:15:01.731Z");
+  insertPrice.run(10_221, 18_110_000, 17_200_000, 29, 18, 0.0331325301204819, "2026-12-04T15:15:01.714Z");
+  const insertBook = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  insertBook.run(9_943, "buy", 0, 7_485_027_110, 7_616_000, 40, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(9_943, "buy", 1, 7_484_206_881, 7_615_000, 4, 1_042_508_032_148, 30000144, 0);
+  insertBook.run(9_943, "sell", 0, 7_485_070_862, 7_984_000, 10, 60003760, 30000142, 1);
+  insertBook.run(9_943, "sell", 1, 7_485_070_863, 7_984_000, 10, 60003760, 30000142, 1);
+  insertBook.run(10_221, "buy", 0, 7_483_853_114, 17_200_000, 9, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(10_221, "buy", 1, 7_483_113_186, 17_160_000, 14, 1_044_752_365_771, 30000144, 0);
+  insertBook.run(10_221, "sell", 0, 7_483_823_653, 18_110_000, 11, 60003760, 30000142, 1);
+  insertBook.run(10_221, "sell", 1, 7_485_037_134, 18_110_000, 2, 60003760, 30000142, 1);
+  const insertHistory = db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (?, ?, ?, ?, 28, '2026-12-04T11:20:00.013Z')
+  `);
+  insertHistory.run(9_943, 209.46428571428572, 8_187_000, 9_989_000);
+  insertHistory.run(10_221, 231.32142857142858, 18_420_000, 18_960_000);
+
+  const insertOffer = db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, ?, ?, ?, ?, '2026-12-04T11:10:00.003Z', '{}')"
+  );
+  const insertProduct = db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)");
+  for (const corpId of [1000130, 1000139, 1000159]) {
+    insertOffer.run(corpId * 1_000_000 + 3414, 3414, corpId, 5_250, 5_250_000);
+    insertProduct.run(corpId * 1_000_000 + 3414, 9_943);
+  }
+  for (const corpId of [1000049, 1000057]) {
+    insertOffer.run(corpId * 1_000_000 + 3416, 3416, corpId, 12_000, 12_000_000);
+    insertProduct.run(corpId * 1_000_000 + 3416, 10_221);
+  }
+}
+
+test("a grouped row names its least risky store (access tier, then HQ tier, then name) on every path, sort and faction list", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedRiskTierStores(db);
+  recomputeAndPersist(db);
+
+  type Named = { offerId: number; corp: string; station: string; stores: string[] };
+  const sisters: Named = {
+    offerId: 1000130003414,
+    corp: "Sisters of EVE",
+    station: "X-7OMU IV - Moon 3 - Sisters of EVE Academy",
+    stores: ["Sisters of EVE", "Food Relief", "The Sanctuary"]
+  };
+  const brutor: Named = { offerId: 1000049003416, corp: "Brutor Tribe", station: "Rens VI - Moon 8 - Brutor Tribe Treasury", stores: ["Brutor Tribe", "Boundless Creation"] };
+  const cases: Array<[OfferQuery, Record<string, Named>]> = [
+    [{}, { "Cybernetic Subprocessor - Basic": sisters, "Cybernetic Subprocessor - Standard": brutor }],
+    [{ faction: 500016 }, { "Cybernetic Subprocessor - Basic": sisters }],
+    [{ faction: 500002 }, { "Cybernetic Subprocessor - Standard": brutor }]
+  ];
+  for (const [owner, expected] of cases) {
+    const orders: string[][] = [];
+    for (const sortBy of ["iskPerLp", "lp"] as const) {
+      for (const path of [{}, { runs: 1 }]) {
+        const label = `${JSON.stringify(owner)} ${sortBy} ${"runs" in path ? "live" : "cached"}`;
+        const rows = listOfferCalcs(db, { ...requestDefaults, ...owner, ...path, sortBy });
+        assert.deepEqual(rows.map((row) => row.offer_name).sort(), Object.keys(expected).sort(), label);
+        for (const row of rows) {
+          const want = expected[row.offer_name]!;
+          assert.equal(row.offer_id, want.offerId, label);
+          assert.equal(row.corp_name, want.corp, label);
+          assert.equal(row.corp_station, want.station, label);
+          assert.equal(row.access_risk_tier, "HIGHSEC", label);
+          assert.deepEqual(row.store_options?.map((store) => store.corp_name), want.stores, label);
+          const summary = summarizeOfferCalc(row);
+          assert.equal(summary.detail_summary.store.corpName, want.corp, label);
+          assert.equal(summary.detail_summary.store.station, want.station, label);
+          assert.equal(summary.detail_summary.store.storeNames, want.stores.join(", "), label);
+        }
+        orders.push(rows.map((row) => row.offer_name));
+      }
+    }
+    if (Object.keys(expected).length > 1) assert.notDeepEqual(orders[0], orders[2], `${JSON.stringify(owner)}: the two sorts order the rows differently`);
+  }
+
+  // The materialized default bodies and the CSV name the same stores.
+  for (const sortBy of ["iskPerLp", "lp"] as const) {
+    const key = responseCacheKey("/api/offers/top", sortBy === "iskPerLp" ? {} : { sortBy });
+    const body = readMaterializedResponse(db, key);
+    assert.ok(body, key);
+    const rows = (JSON.parse(body.body.toString("utf8")) as { rows: OfferSummary[] }).rows;
+    assert.equal(rows.length, 2, key);
+    for (const row of rows) {
+      const want = row.offer_name === "Cybernetic Subprocessor - Basic" ? sisters : brutor;
+      assert.equal(row.offer_id, want.offerId, key);
+      assert.equal(row.corp_name, want.corp, key);
+      assert.equal(row.detail_summary.store.corpName, want.corp, key);
+      assert.equal(row.detail_summary.store.station, want.station, key);
+      assert.deepEqual(row.store_options?.map((store) => store.corp_name), want.stores, key);
+    }
+  }
+  const csv = readMaterializedResponse(db, responseCacheKey("/api/offers/top.csv", { n: 100 }));
+  assert.ok(csv);
+  const csvText = csv.body.toString("utf8");
+  assert.match(csvText, /\n\d+,1000130003414,Sisters of EVE,3,NULLSEC,HIGHSEC,Cybernetic Subprocessor - Basic,/);
+  assert.match(csvText, /\n\d+,1000049003416,Brutor Tribe,2,HIGHSEC,HIGHSEC,Cybernetic Subprocessor - Standard,/);
 
   db.close();
 });

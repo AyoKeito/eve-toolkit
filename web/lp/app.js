@@ -3,6 +3,7 @@ import {
   corpListFromResponse,
   DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
+  duplicateStoresDisabledReason,
   effectiveLpPerHour,
   factionOptionLabel,
   formatDailyVolume,
@@ -70,6 +71,9 @@ const mfgRibbonCollapsedKey = "lp:mfgRibbonCollapsed";
 
 const $ = (id) => document.getElementById(id);
 const defaultMaxRiskTier = "NULLSEC";
+// "Show duplicate stores" and the title the markup gives it while it can change the list.
+const duplicateStoresToggle = document.querySelector('[data-quality-toggle="showDuplicateStores"]');
+const duplicateStoresTitle = duplicateStoresToggle?.title ?? "";
 // Every key under "eve-lp-offers:" that the current cache index does not list is deleted
 // at start-up, including the unbounded v4 entries older pages wrote.
 const rowsCacheOwnedPrefix = "eve-lp-offers:";
@@ -295,6 +299,7 @@ function syncCorpSearchFromId() {
   factionInput.value = linked.factionId;
   if (linked.text || document.activeElement !== corpSearch) corpSearch.value = linked.text;
   renderCorpSearchStatus(linked.status);
+  syncDuplicateStoresToggle();
   return changed;
 }
 
@@ -314,7 +319,20 @@ function resolveCorpSelection() {
   corpInput.value = match.corp ? String(match.corp.corp_id) : "";
   factionInput.value = match.faction ? String(match.faction.faction_id) : "";
   renderCorpSearchStatus(ownerSearchStatus(match, corpListState));
+  syncDuplicateStoresToggle();
   return corpInput.value !== previousCorpId || factionInput.value !== previousFactionId;
+}
+
+// A corporation list cannot change with "Show duplicate stores" (duplicateStoresDisabledReason), so
+// the button is then aria-disabled with the reason as its title: it stays focusable and readable,
+// and its clicks do nothing. Its checkbox keeps its value, so the URL keeps the setting and it
+// applies again when the corporation filter is cleared or a faction is picked.
+function syncDuplicateStoresToggle() {
+  if (!duplicateStoresToggle) return;
+  const reason = duplicateStoresDisabledReason($("corp")?.value);
+  if (reason) duplicateStoresToggle.setAttribute("aria-disabled", "true");
+  else duplicateStoresToggle.removeAttribute("aria-disabled");
+  duplicateStoresToggle.title = reason ?? duplicateStoresTitle;
 }
 
 // status: { tone: "warn" | "info", text } or null (ownerSearchStatus, resolveLinkedOwner).
@@ -848,6 +866,7 @@ for (const button of document.querySelectorAll("[data-bpc-filter]")) {
 
 for (const button of document.querySelectorAll("[data-quality-toggle]")) {
   button.addEventListener("click", () => {
+    if (button.getAttribute("aria-disabled") === "true") return;
     const input = $(button.dataset.qualityToggle);
     if (!input) return;
     input.checked = !input.checked;

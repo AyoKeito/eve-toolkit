@@ -70,12 +70,16 @@ export function sourceOrderHtml(item) {
 }
 
 // days_to_fill is null when the primary output has no 28-day volume to fill against, or no ask to
-// list at. An output with no ask also makes product_value_patient null, so that names the second
-// cause. (With several products, product_value_patient is null when any of them has no ask.)
+// list at. product_value_patient is null when any output has no ask. With one output that is the
+// primary one; with history the missing ask must be the primary's. With several outputs and no
+// history, only the primary's own listing line (unpriced, on the sell-order bases) says whether it
+// has an ask, so without that line the reason names the missing history alone instead of guessing.
 function noFillReason(row) {
   const volume = row?.avg_daily_volume_28d;
   const noHistory = isNoValue(volume) || !(volume > 0);
-  const noAsk = row?.product_value_patient === null;
+  const outputs = row?.detail_summary?.products?.total ?? row?.sales_targets?.length ?? 1;
+  const primaryUnpriced = row?.detail_summary?.products?.items?.[0]?.unpriced === true || row?.sales_targets?.[0]?.walk?.ask === null;
+  const noAsk = row?.product_value_patient === null && (outputs <= 1 || !noHistory || primaryUnpriced);
   if (noAsk && noHistory) return "no sell orders, no market history";
   return noAsk ? "no sell orders" : "no market history";
 }

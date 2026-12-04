@@ -401,6 +401,17 @@ export function resolveLinkedOwner(corps, factions, corpId, factionId, listState
   return { corpId: "", ...resolveLinkedFaction(factions, factionId, listState) };
 }
 
+// "Show duplicate stores" changes the list only where the server groups stores (calc/offer-list.ts
+// groupDuplicateStores): the list of all corporations and a faction list. A corporation list holds
+// one store's rows and never groups, and the server leaves the parameter out of that list's cache
+// key, so the page disables the toggle and shows this as its title. `corpId` is the corp id the
+// rows are filtered by ("" for none). Returns null where the toggle can change the list.
+export function duplicateStoresDisabledReason(corpId) {
+  return String(corpId ?? "").trim()
+    ? "One corporation is selected, so every row comes from its store and there are no duplicate stores to show."
+    : null;
+}
+
 // The corporations and factions of a /api/corps body. `factions` is null when the body has
 // none, which a response cached before factions existed lacks: the caller then matches
 // corporations only and says so in the console. Anything else malformed throws, like a body

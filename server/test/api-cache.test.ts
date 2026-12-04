@@ -791,16 +791,72 @@ test("v10 bodies that walk sell-order listings up the asks are not served after 
 
   assert.equal(readMaterializedResponse(db, responseCacheKey("/api/offers/top", {})), null);
   assert.equal(readMaterializedResponse(db, responseCacheKey("/api/offers/top.csv", {})), null);
-  assert.match(computeGenerationEtag(generation), /-v11"$/);
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v10"$/);
 
   // A browser revalidating the v10 list with its list ETag gets the new body, not a 304.
   const app = Fastify();
   await registerOfferRoutes(app, db, createLiveComputeBudget());
   const listEtag = responseEtag(generation, offerListEtagInput(responseCacheKey("/api/offers/top", canonicalOfferQuery({})), {}));
-  const v10ListEtag = listEtag.replace(/-v11-/, "-v10-");
+  const v10ListEtag = listEtag.replace(/-v\d+-/, "-v10-");
   assert.notEqual(v10ListEtag, listEtag);
   const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": v10ListEtag } });
   assert.equal(response.statusCode, 200, "a browser holding the v10 body gets the new one");
+  assert.equal(response.headers.etag, listEtag);
+  assert.deepEqual(response.json(), { rows: [] });
+
+  await app.close();
+  db.close();
+});
+
+test("v11 bodies that name a grouped row by its lowest offer id are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // What the last v11 compute materialized for the default list (production copy, 2026-12-04): rank 1
+  // names Syndicate Bank, the store with the lowest offer id, while its store list starts with
+  // State Syndicate; its drawer shows Syndicate Bank's HQ station.
+  const v11Etag = `W/"gen-${generation}-v11"`;
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    responseCacheKey("/api/offers/top", {}),
+    generation,
+    Buffer.from(
+      JSON.stringify({
+        rows: [
+          {
+            rank: 1,
+            offer_id: 1000144016106,
+            corp_id: 1000144,
+            corp_name: "Syndicate Bank",
+            offer_name: "Surgical Warp Disrupt Probe",
+            store_count: 3,
+            store_options: [
+              { corp_id: 1000147, corp_name: "State Syndicate" },
+              { corp_id: 1000144, corp_name: "Syndicate Bank" },
+              { corp_id: 1000146, corp_name: "Syndicate Space Police" }
+            ],
+            detail_summary: { store: { corpName: "Syndicate Bank", station: "X-BV98 VIII - Moon 5 - Syndicate Bank Depository", storeCount: 3 } }
+          }
+        ]
+      })
+    ),
+    v11Etag
+  );
+
+  assert.equal(readMaterializedResponse(db, responseCacheKey("/api/offers/top", {})), null);
+  assert.notEqual(computeGenerationEtag(generation), v11Etag);
+
+  // A browser revalidating the v11 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const listEtag = responseEtag(generation, offerListEtagInput(responseCacheKey("/api/offers/top", canonicalOfferQuery({})), {}));
+  const v11ListEtag = listEtag.replace(/-v\d+-/, "-v11-");
+  assert.notEqual(v11ListEtag, listEtag);
+  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": v11ListEtag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v11 body gets the new one");
   assert.equal(response.headers.etag, listEtag);
   assert.deepEqual(response.json(), { rows: [] });
 

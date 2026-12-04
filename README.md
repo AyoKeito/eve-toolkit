@@ -107,6 +107,18 @@ npm test
 npm run lint
 ```
 
+`npm test` runs every `server/test/*.test.ts` file through `scripts/run-tests.mjs`, which points
+`TMPDIR` at a new `eve-test-run-*` directory under the system temp directory and deletes it when
+the run ends, including after Ctrl-C or SIGTERM, so the scratch directories the tests create do
+not pile up in `/tmp`. The wrapper passes a Ctrl-C or SIGTERM to every process the run started,
+waits for them all to exit before it deletes the directory, and sends SIGKILL to any still running
+10 s after the test runner ended. `KEEP_TEST_TMPDIR=1 npm test` keeps that directory and prints its path.
+Arguments after `--` go to the test runner before the file list, so
+`npm test -- --test-name-pattern="grouped row"` runs only the matching tests. A single file still
+runs without the wrapper, with the variables `npm test` sets so the checkout's `.env` is not read:
+`DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test npx tsx --test server/test/sde-import.test.ts`.
+Its scratch directories then stay in `/tmp`.
+
 If you develop from a network-mounted checkout, run dependency installs and final verification in
 the same OS that will run the app (the native `better-sqlite3` build is platform-specific).
 
@@ -182,6 +194,21 @@ the import with an error that names `factions.jsonl`, and so does a row without 
 once per run as a `corporations_without_faction_name` warning with each `corp_id` and
 `faction_id`, and that faction is left out of the `/api/corps` faction list. `/api/health` does
 not report it.
+
+`npcStations.jsonl` has no station names, so the import builds the in-game name: system, planet
+in Roman numerals, ` - Moon <n>` for a station on a moon, then ` - ` and the owner corporation.
+The operation name (`Assembly Plant`, `School`) follows the owner only where the row's
+`useOperationName` is true. Build 3772124 sets it false on 190 of 5,211 stations (155 School, 32
+Tribunal, 3 Refinery), and ESI names those without it: `Kanta IV - Royal Amarr Institute`, while
+the same corporation's `Emrayur III - Moon 1 - Royal Amarr Institute School` keeps it. A row
+without a boolean `useOperationName` keeps the operation name, and the import logs those rows
+once per run as a `stations_without_use_operation_name` warning with their count and up to 20
+station ids. The re-import that brings this rule (importer version 4) runs at startup. From a
+database already at importer version 3 it took 1.5 s on a production copy (2026-12-04) and
+rewrote 208 rows: the 190 station names and the HQ station names of 18 corporations, 10 of them
+with an LP store. Production had no importer version recorded, so its first start re-imports
+every table: 1.4 s and 32,257 rows on the same copy. After a startup re-import the app asks
+Cloudflare to purge the missions and agents API prefix, as the scheduled refresh does.
 
 Each import stores the importer version (`sdeImporterVersion` in
 `server/src/lib/sde-import-record.ts`) as `importerVersion` in its `source_imports` row. When a
@@ -319,8 +346,14 @@ lock when another connection holds it.
   id no listed corporation has returns no rows. A faction list groups identical offers into one
   row the way the full list does, counting only that faction's corporations: `store_count` is how
   many of them sell the offer, `store_options` names them, and a store of another faction that
-  sells the same offer is in no group. `showDuplicateStores=true` lists every store's row
-  instead. A corporation list holds one store's rows, so `showDuplicateStores` does nothing there
+  sells the same offer is in no group. `store_options` lists the stores least risk first: by
+  access tier (highsec, lowsec, then nullsec), then by the tier of the corporation's HQ, then by
+  corporation name. A grouped row takes its `offer_id`, `corp_id`, `corp_name`, `risk_tier` and HQ
+  station from the first of them, so the sort does not change which store a row names; in a
+  faction list that is the faction's first store. The three Servant Sisters of EVE stores that
+  sell Cybernetic Subprocessor - Basic all have their HQ in nullsec X-7OMU, and the row names
+  Sisters of EVE, the one of them with highsec stations. `showDuplicateStores=true` lists every
+  store's row instead. A corporation list holds one store's rows, so `showDuplicateStores` does nothing there
   and is dropped from its cache key. Faction lists are not precomputed. On a production copy
   (2026-12-03) the first 100 Caldari State rows took 44 ms from `calc` and 112 ms with a live
   parameter such as `acc=5`; they group 1,806 store rows from all 49 Caldari State corporations,

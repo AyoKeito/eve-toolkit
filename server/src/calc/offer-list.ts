@@ -1,5 +1,6 @@
 import { inReadTransaction, type Db } from "../db.js";
 import { escapeLike } from "../api/query.js";
+import { namesGroupBefore } from "../lib/offer-grouping.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { sqlPlaceholders } from "../lib/sql.js";
 import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortExpr } from "./offer-sort.js";
@@ -86,6 +87,11 @@ function offerEconomicsSignature(row: OfferCalc): string {
   });
 }
 
+/**
+ * Adds `row` to its economics group. The group keeps the list position of its first row, and is
+ * named by the store first in its store_options (namesGroupBefore): the economics are the same
+ * for every store, so only the store fields (offer_id, corp_*, risk_tier) follow the named one.
+ */
 function addGroupedRow(groups: Map<string, OfferCalc>, row: OfferCalc): void {
   const key = offerEconomicsSignature(row);
   const existing = groups.get(key);
@@ -94,7 +100,8 @@ function addGroupedRow(groups: Map<string, OfferCalc>, row: OfferCalc): void {
     return;
   }
 
-  groups.set(key, withStoreOptions(existing, [...(existing.store_options ?? [storeOption(existing)]), storeOption(row)]));
+  const named = namesGroupBefore(row, existing) ? row : existing;
+  groups.set(key, withStoreOptions(named, [...(existing.store_options ?? [storeOption(existing)]), storeOption(row)]));
 }
 
 function groupedRows(rows: OfferCalc[]): OfferCalc[] {

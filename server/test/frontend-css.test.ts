@@ -302,6 +302,12 @@ test("desktop CSS exposes visible quality filters as compact labeled buttons", (
   assert.match(style, /\.quality-toggle-grid\s+button\[aria-pressed="true"\]\s*\{/);
   assert.match(style, /\.quality-label\s*\{[\s\S]*overflow:\s*hidden[\s\S]*text-overflow:\s*ellipsis/);
   assert.match(style, /\.quality-icon\s*\{[\s\S]*width:\s*14px[\s\S]*height:\s*14px/);
+  // A disabled toggle (Show duplicate stores under a corporation filter) is marked by its border
+  // and cursor only; no rule dims its label, so the label stays as readable as an enabled one.
+  const disabled = style.match(/\.quality-toggle-grid button\[aria-disabled="true"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(disabled, /border-style:\s*dashed;/);
+  assert.match(disabled, /cursor:\s*not-allowed;/);
+  assert.doesNotMatch(style, /aria-disabled="true"\][^{]*\{[^}]*(opacity|color|filter)\s*:/);
 });
 
 test("mobile CSS stacks the workstation without a movers block", () => {

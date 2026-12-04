@@ -294,9 +294,17 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
 }
 
 // The official JSONL SDE ships npcStations.jsonl WITHOUT station names; the in-game name is
-// constructed as "<System> <Planet roman> [- Moon <n>] - <Owner corp> <Operation>"
+// constructed as "<System> <Planet roman> [- Moon <n>] - <Owner corp> [<Operation>]"
 // (e.g. "Aeschee X - Moon 20 - Sisters of EVE Academy"). These helpers rebuild it from
-// celestialIndex/orbitIndex/ownerID/operationID so the UI never shows raw station ids.
+// celestialIndex/orbitIndex/ownerID/operationID/useOperationName so the UI never shows raw
+// station ids.
+//
+// The operation name is part of the name only where the row's useOperationName is true. Build
+// 3772124 sets the field on all 5,211 rows and false on 190: 155 School, 32 Tribunal and 3
+// Refinery stations, whose owner's name already says what they are. ESI names them without the
+// operation ("Kanta IV - Royal Amarr Institute", "Somouh IX - Moon 1 - HZO Refinery"), and the
+// same owners' stations with the field true with it ("Emrayur III - Moon 1 - Royal Amarr Institute
+// School"). Checked against ESI for 13 false and 5 true rows on 2026-12-04.
 
 const romanOnes = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
 const romanTens = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX", "XC"];
@@ -323,13 +331,14 @@ function constructStationName(
   systemName: string,
   ownerCorpId: number | null,
   corpNames: Map<number, string>,
-  operationNames: Map<number, string>
+  operationNames: Map<number, string>,
+  useOperationName: boolean
 ): string {
   const celestialIndex = integerValue(row, ["celestialIndex", "celestial_index"]);
   const orbitIndex = integerValue(row, ["orbitIndex", "orbit_index"]);
   const operationId = integerValue(row, ["operationID", "operation_id"]);
   const corpName = ownerCorpId === null ? undefined : corpNames.get(ownerCorpId);
-  const operationName = operationId === null ? undefined : operationNames.get(operationId);
+  const operationName = operationId === null || !useOperationName ? undefined : operationNames.get(operationId);
   if (!corpName && !operationName) return `Station ${stationId} (${systemName})`;
 
   let place = systemName;
@@ -614,17 +623,21 @@ function buildStations(
 ): { plan: SdeTablePlan; stations: Map<number, StationInfo> } {
   const stations = new Map<number, StationInfo>();
   const rows: SqlValue[][] = [];
+  const withoutUseOperationName: number[] = [];
   for (const row of stationRows) {
     const stationId = integerValue(row, ["stationID", "station_id", "_key"]);
     const systemId = integerValue(row, ["solarSystemID", "solar_system_id", "systemID", "system_id"]);
     if (stationId === null || systemId === null) continue;
     const systemName = systems.get(systemId)?.name ?? `System ${systemId}`;
     const ownerCorpId = integerValue(row, ["corporationID", "corporation_id", "ownerCorpID", "owner_corp_id", "ownerID"]);
+    // A row without the boolean keeps the operation name, as most stations have it, and is logged below.
+    const flag = row.useOperationName;
+    if (typeof flag !== "boolean") withoutUseOperationName.push(stationId);
     // Prefer an explicit name if CCP ever re-adds one; otherwise rebuild the in-game name.
     const name = rowName(
       row,
       ["name", "stationName", "station_name"],
-      constructStationName(row, stationId, systemName, ownerCorpId, corpNames, operationNames)
+      constructStationName(row, stationId, systemName, ownerCorpId, corpNames, operationNames, flag !== false)
     );
     stations.set(stationId, { name, systemId, ownerCorpId });
     rows.push([
@@ -635,6 +648,16 @@ function buildStations(
       integerValue(row, ["operationID", "operation_id"]),
       integerValue(row, ["stationTypeID", "station_type_id", "typeID", "type_id"])
     ]);
+  }
+  if (withoutUseOperationName.length > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "sde-import",
+        event: "stations_without_use_operation_name",
+        count: withoutUseOperationName.length,
+        station_ids: withoutUseOperationName.slice(0, 20)
+      })
+    );
   }
   return {
     plan: tablePlan("stations", rows),

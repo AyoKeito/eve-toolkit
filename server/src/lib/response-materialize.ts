@@ -13,7 +13,7 @@ import { SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../calc/offer-calc.js";
 import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis } from "../calc/offer-types.js";
 import { offerOrderBySql } from "../calc/offer-sort.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "../calc/risk.js";
-import { uniqueStoreOptionsByCorpId } from "./offer-grouping.js";
+import { namesGroupBefore, uniqueStoreOptionsByCorpId } from "./offer-grouping.js";
 import { computeGenerationEtag, currentComputeGeneration } from "./compute-generation.js";
 import type { CachedResponse } from "./response-cache.js";
 
@@ -351,13 +351,17 @@ function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): Summar
 
 function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", basis: Basis = "best"): OfferSummary[] {
   // Group exactly as the live path does: the first `limit` economics groups in list order,
-  // each with every store that shares its economics, wherever those stores sit in the order.
+  // each with every store that shares its economics, wherever those stores sit in the order,
+  // and named by the store first in its store_options (namesGroupBefore, as offer-list's
+  // addGroupedRow). `head` is that store's row: its summary and ids are the row's.
   const groups = new Map<string, { head: SummaryCacheRow; stores: StoreOptionRow[] }>();
   for (const row of canonicalOfferRowsInOrder(db, sortBy, basis)) {
     const key = groupSignature(row);
     const existing = groups.get(key);
-    if (existing) existing.stores.push(storeOptionFromRow(row));
-    else if (groups.size < limit) groups.set(key, { head: row, stores: [storeOptionFromRow(row)] });
+    if (existing) {
+      existing.stores.push(storeOptionFromRow(row));
+      if (namesGroupBefore(row, existing.head)) existing.head = row;
+    } else if (groups.size < limit) groups.set(key, { head: row, stores: [storeOptionFromRow(row)] });
   }
 
   const summaryStmt = db.prepare("SELECT api_summary_json FROM calc WHERE offer_id=?");

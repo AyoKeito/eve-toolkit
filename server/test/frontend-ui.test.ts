@@ -16,6 +16,7 @@ import {
   cargoFlag,
   DEFAULT_LP_PER_HOUR as CLIENT_DEFAULT_LP_PER_HOUR,
   deriveOfferMetrics,
+  duplicateStoresDisabledReason,
   effectiveLpPerHour,
   formatDailyVolume,
   healthRefreshAction,
@@ -33,7 +34,7 @@ import {
 import { createRowCache, loadCachedThenNetwork, type RowCacheStorage } from "../../web/lp/row-cache.js";
 import { offerOrderBySql, sortExpr, sortValue } from "../src/calc/offer-sort.js";
 import { DEFAULT_LP_PER_HOUR as SERVER_DEFAULT_LP_PER_HOUR, type Basis, type OfferCalc } from "../src/calc/offer-types.js";
-import { parseOfferQuery } from "../src/api/query.js";
+import { canonicalOfferQuery, parseOfferQuery } from "../src/api/query.js";
 
 // The LP modules import the shared ones by their served path (/shared/...). Map that prefix
 // to web/shared so detail-drawer.js and health-chips.js load under node as they do in the page.
@@ -370,6 +371,40 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
     fillEstimateText({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5, product_value_patient: 1_320_000_000 }),
     "Est. patient fill: ~52 days, queue 3 units ahead, ~0/day sell-side"
   );
+
+  // Several outputs (a variant: no live offer has two products today). product_value_patient is
+  // null when any output has no ask, so it does not say whether the primary output has one.
+  const vehementLine = { name: "Vehement", quantity: 1, totalValue: 22_695_000_000, avgPrice: 22_695_000_000, insufficientDepth: false };
+  const autocannonLine = { name: "Republic Fleet 220mm Autocannon", quantity: 1, totalValue: null, avgPrice: null, insufficientDepth: false, unpriced: true };
+  const twoOutputs = (items: unknown[]) => ({
+    days_to_fill: null,
+    fill_queue_ahead: 0,
+    avg_daily_volume_28d: null,
+    product_value_patient: null,
+    detail_summary: { products: { items, remaining: 0, total: 2, names: "", totalCost: null, unpriced: true } }
+  });
+  // The primary output (the hull) has an ask but no history; the second output has no ask. Before:
+  // "no sell orders, no market history".
+  assert.equal(fillEstimateText(twoOutputs([vehementLine, autocannonLine])), "Est. patient fill: n/a (no market history)");
+  // The primary output's own line has no ask: both causes.
+  assert.equal(fillEstimateText(twoOutputs([autocannonLine, vehementLine])), "Est. patient fill: n/a (no sell orders, no market history)");
+  // The buy-order basis lists buy-order sales, which carry no ask: only the missing history is known.
+  const instantLines = [vehementLine, { ...autocannonLine, unpriced: undefined }];
+  assert.equal(fillEstimateText(twoOutputs(instantLines)), "Est. patient fill: n/a (no market history)");
+  // With history, a missing estimate can only be the primary output's missing ask.
+  assert.equal(
+    fillEstimateText({ ...twoOutputs([vehementLine, autocannonLine]), avg_daily_volume_28d: 3.82142857142857 }),
+    "Est. patient fill: n/a (no sell orders)"
+  );
+  // A full row (/api/offers/:id) carries the walks: the primary listing's ask decides.
+  const fullRow = (primaryAsk: null | { price: number }) => ({
+    days_to_fill: null,
+    avg_daily_volume_28d: null,
+    product_value_patient: null,
+    sales_targets: [{ walk: { ask: primaryAsk } }, { walk: { ask: null } }]
+  });
+  assert.equal(fillEstimateText(fullRow({ price: 22_695_000_000 })), "Est. patient fill: n/a (no market history)");
+  assert.equal(fillEstimateText(fullRow(null)), "Est. patient fill: n/a (no sell orders, no market history)");
 });
 
 test("the no-ask chip on a product opens Depth Walking, and a cost leg's chip the UNPRICED_INPUT row", async () => {
@@ -1112,6 +1147,76 @@ test("unresolved corp text is marked next to the box and leaves the corp id, URL
   assert.match(styleCss, /\.field-status\[data-tone="info"\] \{\s*color: var\(--muted\);\s*\}/);
   // A failed corporation list is not silent either.
   assert.match(appJs, /corpListState = "failed";/);
+});
+
+test("Show duplicate stores is disabled, with the reason as its title, only while one corporation is selected", () => {
+  const reason = "One corporation is selected, so every row comes from its store and there are no duplicate stores to show.";
+  assert.equal(duplicateStoresDisabledReason("1000035"), reason);
+  assert.equal(duplicateStoresDisabledReason(1000035), reason);
+  // No owner filter, unresolved text, or a faction (the corp id is then empty): the list groups.
+  for (const corpId of ["", "  ", undefined, null]) assert.equal(duplicateStoresDisabledReason(corpId), null);
+  // The server's rule: a corporation list drops the parameter from its query, a faction list and
+  // the full list keep it (calc/offer-list.ts groupDuplicateStores groups only those two).
+  assert.equal(canonicalOfferQuery({ corp: 1000035, showDuplicateStores: true }).showDuplicateStores, undefined);
+  assert.equal(canonicalOfferQuery({ faction: 500001, showDuplicateStores: true }).showDuplicateStores, true);
+  assert.equal(canonicalOfferQuery({ showDuplicateStores: true }).showDuplicateStores, true);
+
+  // The page applies it every time the corp id is set: from typed text and from the link.
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  for (const name of ["resolveCorpSelection", "syncCorpSearchFromId"]) {
+    const body = appJs.match(new RegExp(`function ${name}\\(\\) \\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
+    assert.match(body, /syncDuplicateStoresToggle\(\);\s*return /, name);
+  }
+  // A disabled toggle ignores clicks (and Enter or Space, which click a button).
+  assert.match(
+    appJs,
+    /for \(const button of document\.querySelectorAll\("\[data-quality-toggle\]"\)\) \{\s*button\.addEventListener\("click", \(\) => \{\s*if \(button\.getAttribute\("aria-disabled"\) === "true"\) return;/
+  );
+  // The checkbox value still goes into the URL as before, so a link keeps the setting.
+  assert.match(appJs, /if \(input\.type === "checkbox"\) \{\s*if \(input\.checked !== input\.defaultChecked\) params\.set\(id, String\(input\.checked\)\);/);
+
+  // Run the page's function against a stand-in button and checkbox.
+  const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
+  const button = loadHtml(html)('[data-quality-toggle="showDuplicateStores"]');
+  assert.equal(button.prop("tagName"), "BUTTON");
+  assert.equal(button.attr("aria-label"), "Show duplicate stores");
+  // aria-disabled, not disabled: the button stays in the tab order, so a keyboard or screen reader
+  // user reaches it and hears the reason; Tab moves on from it as from any button.
+  assert.equal(button.attr("disabled"), undefined);
+  const markupTitle = button.attr("title") ?? "";
+  assert.equal(markupTitle, "Show every corporation store row instead of grouping identical offer economics.");
+  const source = appJs.match(/function syncDuplicateStoresToggle\(\) \{[\s\S]*?\n\}/)?.[0] ?? "";
+  assert.ok(source, "syncDuplicateStoresToggle not found");
+  const attributes = new Map<string, string>();
+  const toggle = {
+    title: markupTitle,
+    setAttribute: (name: string, value: string) => attributes.set(name, value),
+    removeAttribute: (name: string) => attributes.delete(name)
+  };
+  const corp = { value: "" };
+  const checkbox = Object.freeze({ id: "showDuplicateStores", checked: true });
+  const byId = (id: string) => (id === "corp" ? corp : id === "showDuplicateStores" ? checkbox : null);
+  // Strict, like the page's module: a write to the frozen checkbox would throw.
+  const sync = new Function("duplicateStoresToggle", "duplicateStoresTitle", "duplicateStoresDisabledReason", "$", `"use strict";\n${source}\nreturn syncDuplicateStoresToggle;`)(
+    toggle,
+    markupTitle,
+    duplicateStoresDisabledReason,
+    byId
+  ) as () => void;
+
+  sync();
+  assert.equal(attributes.has("aria-disabled"), false, "all corporations: enabled");
+  assert.equal(toggle.title, markupTitle);
+  corp.value = "1000035";
+  sync();
+  assert.equal(attributes.get("aria-disabled"), "true", "Caldari Navy selected: disabled");
+  assert.equal(toggle.title, reason);
+  corp.value = "";
+  sync();
+  assert.equal(attributes.has("aria-disabled"), false, "selection cleared: enabled again");
+  assert.equal(toggle.title, markupTitle);
+  // The kept setting was never touched.
+  assert.equal(checkbox.checked, true);
 });
 
 test("the drawer labels the corporation HQ as HQ station and HQ system and shows the access tier beside it", async () => {
