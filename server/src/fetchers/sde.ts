@@ -7,14 +7,18 @@ import {
 } from "../reference/level5-agent-corps.js";
 import { nowIso, recordSourceImport as recordSourceImportDb, syncAgentDerivedCorpFlags } from "../db.js";
 import { bumpSnapshotDataVersion, markComputeDirty } from "../lib/compute-generation.js";
+import { errorMessage } from "../lib/parse.js";
 import { readSdeImportRecord, sdeImporterVersion, type SdeImportRecord } from "../lib/sde-import-record.js";
+import { readSdeRefreshStatus, writeSdeRefreshStatus, type SdeRefreshStage } from "../lib/sde-refresh-status.js";
 import { leastRiskTier, riskTierFromSecurity, type RiskTier } from "../calc/risk.js";
 import { arrayValue, integerValue, localizedName, numberValue, objectValue, rowName, stringValue } from "../lib/sde-row.js";
 import {
   cachedArchivePath,
+  intactCachedArchive,
   latestRemoteBuildNumber,
   openSdeArchive,
   pruneCachedArchives,
+  SdeArchiveTransferError,
   type OpenSdeArchiveOptions,
   type SdeArchiveReader
 } from "./sde-archive.js";
@@ -896,12 +900,12 @@ async function reimportRecordedBuild(
   appDb: Db,
   record: SdeImportRecord,
   options: OpenSdeArchiveOptions
-): Promise<SdeImportSummary> {
+): Promise<{ summary: SdeImportSummary; downloaded: boolean }> {
   const recordedBuild = record.buildNumber;
   const minimumBuild = recordedBuild ?? undefined;
   const archivePath = recordedBuild === null ? null : cachedArchivePath(options, recordedBuild);
   if (archivePath !== null && fs.existsSync(archivePath)) {
-    return importSde(appDb, { ...options, archivePath, minimumBuild });
+    return { summary: await importSde(appDb, { ...options, archivePath, minimumBuild }), downloaded: false };
   }
   console.warn(
     JSON.stringify({
@@ -914,7 +918,10 @@ async function reimportRecordedBuild(
         `${archivePath === null ? "" : ` at ${archivePath}`}; downloading the latest archive to re-import instead`
     })
   );
-  return importSde(appDb, { ...options, forceDownload: true, minimumBuild });
+  return {
+    summary: await importSde(appDb, { ...options, forceDownload: true, minimumBuild }),
+    downloaded: options.archivePath === undefined
+  };
 }
 
 /**
@@ -932,7 +939,7 @@ export async function reimportSdeIfImporterChanged(
 ): Promise<SdeImporterUpgrade | null> {
   const record = readSdeImportRecord(appDb);
   if (record === null || record.importerVersion === sdeImporterVersion) return null;
-  const summary = await reimportRecordedBuild(appDb, record, options);
+  const { summary } = await reimportRecordedBuild(appDb, record, options);
   markComputeDirty(appDb, "sde-importer-upgrade");
   return { previousImporterVersion: record.importerVersion, importerVersion: sdeImporterVersion, summary };
 }
@@ -942,8 +949,30 @@ export interface SdeRefreshResult {
   build: number | null;
   previousBuild: number | null;
   latestBuild: number | null;
+  /** This refresh downloaded an archive (false: nothing to import, or the cached archive of the build was imported). */
+  downloaded: boolean;
   pruned: string[];
   summary?: SdeImportSummary;
+}
+
+/**
+ * A failed SDE refresh, with the stage it stopped at (lib/sde-refresh-status.ts SdeRefreshStage)
+ * and CCP's latest build as its HEAD read it. The message is the underlying error's.
+ */
+export class SdeRefreshError extends Error {
+  constructor(
+    readonly stage: SdeRefreshStage,
+    readonly latestBuild: number | null,
+    cause: unknown
+  ) {
+    super(errorMessage(cause), { cause });
+    this.name = "SdeRefreshError";
+  }
+}
+
+/** A failure that is not a transfer from CCP happened with the archive in hand, or locally. */
+function failureStage(error: unknown): SdeRefreshStage {
+  return error instanceof SdeArchiveTransferError ? "download" : "import";
 }
 
 // Daily refresh: import the SDE only when CCP has published a newer build. A cheap HEAD on
@@ -951,28 +980,109 @@ export interface SdeRefreshResult {
 // ~100MB archive; when it matches the build we last imported we skip entirely, unless that
 // import was written by an older importer, in which case that build is re-imported
 // (reimportRecordedBuild). On a new build, or when the remote build can't be determined and
-// we can't safely skip, we force a fresh download + import and prune superseded archives.
+// we can't safely skip, we import that build and prune superseded archives: from the cache when
+// an earlier attempt already downloaded it intact (a retry after a failed import downloads
+// nothing), else from a fresh download.
 // Neither path moves to a lower build than the one imported: a lower number from the HEAD fails
 // the run before the download, and importSde refuses a downloaded archive older than the
 // imported build (or without a build number) before writing anything.
+// Every failure is thrown as an SdeRefreshError naming its stage: "check" for that lower
+// number, "download" when the archive could not be fetched, "import" for everything else.
 export async function refreshSde(appDb: Db, options: OpenSdeArchiveOptions = {}): Promise<SdeRefreshResult> {
-  const record = readSdeImportRecord(appDb);
-  const previousBuild = record?.buildNumber ?? null;
-  const latestBuild = await latestRemoteBuildNumber(options);
-  if (record !== null && latestBuild !== null && record.buildNumber === latestBuild) {
-    if (record.importerVersion === sdeImporterVersion) {
-      return { imported: false, build: previousBuild, previousBuild, latestBuild, pruned: [] };
+  let latestBuild: number | null = null;
+  try {
+    const record = readSdeImportRecord(appDb);
+    const previousBuild = record?.buildNumber ?? null;
+    latestBuild = await latestRemoteBuildNumber(options);
+    if (record !== null && latestBuild !== null && record.buildNumber === latestBuild) {
+      if (record.importerVersion === sdeImporterVersion) {
+        return { imported: false, build: previousBuild, previousBuild, latestBuild, downloaded: false, pruned: [] };
+      }
+      const { summary, downloaded } = await reimportRecordedBuild(appDb, record, options);
+      return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, downloaded, pruned: [], summary };
     }
-    const summary = await reimportRecordedBuild(appDb, record, options);
-    return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, pruned: [], summary };
-  }
-  if (previousBuild !== null && latestBuild !== null && latestBuild < previousBuild) {
-    throw new Error(
-      `CCP's latest SDE is build ${latestBuild}, older than the imported build ${previousBuild}; ` +
-        "refusing to move to an older SDE"
+    if (previousBuild !== null && latestBuild !== null && latestBuild < previousBuild) {
+      throw new SdeRefreshError(
+        "check",
+        latestBuild,
+        new Error(
+          `CCP's latest SDE is build ${latestBuild}, older than the imported build ${previousBuild}; ` +
+            "refusing to move to an older SDE"
+        )
+      );
+    }
+    const minimumBuild = previousBuild ?? undefined;
+    const cached = options.archivePath === undefined && latestBuild !== null ? await intactCachedArchive(options, latestBuild) : null;
+    const summary = await importSde(
+      appDb,
+      cached === null ? { ...options, forceDownload: true, minimumBuild } : { ...options, archivePath: cached, minimumBuild }
     );
+    const pruned = pruneCachedArchives(options);
+    const downloaded = cached === null && options.archivePath === undefined;
+    return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, downloaded, pruned, summary };
+  } catch (error) {
+    if (error instanceof SdeRefreshError) throw error;
+    throw new SdeRefreshError(failureStage(error), latestBuild, error);
   }
-  const summary = await importSde(appDb, { ...options, forceDownload: true, minimumBuild: previousBuild ?? undefined });
-  const pruned = pruneCachedArchives(options);
-  return { imported: true, build: readImportedSdeBuild(appDb), previousBuild, latestBuild, pruned, summary };
+}
+
+/**
+ * Run one SDE refresh and record it in kv sde_refresh_status (lib/sde-refresh-status.ts), which
+ * /api/health reports (sde_refresh_failed) and the hourly catch-up reads. The scheduled job, its
+ * catch-up and `npm run refresh-sde` all run the refresh through here, so a manual run that
+ * succeeds clears the issue at once. A failure is recorded with its stage and rethrown; an error
+ * that is not an SdeRefreshError (only an injected `refresh` throws one) is recorded as stage
+ * "import", the stage the catch-up does not repeat hourly. If recording a failure fails too, that
+ * is logged and the refresh's own error is rethrown.
+ */
+export async function runRecordedSdeRefresh(
+  appDb: Db,
+  refresh: (db: Db) => Promise<SdeRefreshResult> = refreshSde
+): Promise<SdeRefreshResult> {
+  const startedMs = Date.now();
+  const attemptAt = new Date(startedMs).toISOString();
+  let result: SdeRefreshResult;
+  try {
+    result = await refresh(appDb);
+  } catch (error) {
+    try {
+      const finishedMs = Date.now();
+      writeSdeRefreshStatus(appDb, {
+        last_attempt_at: attemptAt,
+        finished_at: new Date(finishedMs).toISOString(),
+        outcome: "failed",
+        last_success_at: readSdeRefreshStatus(appDb)?.last_success_at ?? null,
+        last_error_at: new Date(finishedMs).toISOString(),
+        last_error: errorMessage(error).slice(0, 1000),
+        error_stage: error instanceof SdeRefreshError ? error.stage : "import",
+        latest_build: error instanceof SdeRefreshError ? error.latestBuild : null,
+        imported_build: readImportedSdeBuild(appDb),
+        duration_ms: finishedMs - startedMs
+      });
+    } catch (recordError) {
+      console.error(
+        JSON.stringify({
+          component: "sde-refresh",
+          event: "status_record_failed",
+          refresh_error: errorMessage(error),
+          error: errorMessage(recordError)
+        })
+      );
+    }
+    throw error;
+  }
+  const finishedMs = Date.now();
+  writeSdeRefreshStatus(appDb, {
+    last_attempt_at: attemptAt,
+    finished_at: new Date(finishedMs).toISOString(),
+    outcome: result.imported ? "imported" : "current",
+    last_success_at: new Date(finishedMs).toISOString(),
+    last_error_at: null,
+    last_error: null,
+    error_stage: null,
+    latest_build: result.latestBuild,
+    imported_build: result.build,
+    duration_ms: finishedMs - startedMs
+  });
+  return result;
 }

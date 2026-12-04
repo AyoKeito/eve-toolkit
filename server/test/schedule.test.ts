@@ -11,10 +11,13 @@ import {
   maintenanceSchedule,
   mostRecentDailySlotMs,
   scheduledFetchers,
+  sdeRefreshCatchUp,
   snapshotCatchUp,
   type CatchUpRule,
   type FetcherRunState
 } from "../src/jobs/schedule.js";
+import { sdeRefreshRunState } from "../src/jobs/scheduler.js";
+import type { SdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
 
 /** Every UTC minute of a day (0..1439) a cron expression fires, ignoring day-of-month/week. */
 function minutesOfDay(expression: string): Set<number> {
@@ -55,9 +58,10 @@ test("schedule: every fetcher the scheduler owns appears exactly once, each with
 
 test("schedule: a maintenance job's catch-up slot is its cron's only firing time", () => {
   const withCatchUp = maintenanceSchedule.filter((entry) => entry.catchUp);
-  assert.deepEqual(withCatchUp.map((entry) => entry.job), ["snapshot"]);
+  assert.deepEqual(withCatchUp.map((entry) => entry.job), ["snapshot", "sde-refresh"]);
+  assert.equal(withCatchUp[0]?.catchUp, snapshotCatchUp);
+  assert.equal(withCatchUp[1]?.catchUp, sdeRefreshCatchUp);
   for (const entry of withCatchUp) {
-    assert.equal(entry.catchUp, snapshotCatchUp);
     assert.ok(entry.catchUp?.kind === "daily");
     assert.deepEqual([...minutesOfDay(entry.cron)], [entry.catchUp.slot.hour * 60 + entry.catchUp.slot.minute], entry.job);
   }
@@ -239,4 +243,86 @@ test("schedule: the times the web page and the docs show match the timetable", (
     assert.match(portainer, new RegExp(`^${job} +daily at ${dailySlotText(job)}$`, "m"), `PORTAINER.md: ${job}`);
   }
   assert.match(portainer, new RegExp(`^esi-prices-cold +hourly at minute ${coldMinute}$`, "m"));
+});
+
+/** A kv sde_refresh_status record, as runRecordedSdeRefresh writes it. */
+function sdeStatus(overrides: Partial<SdeRefreshStatus>): SdeRefreshStatus {
+  return {
+    last_attempt_at: "2026-12-03T12:03:00.012Z",
+    finished_at: "2026-12-03T12:03:00.412Z",
+    outcome: "current",
+    last_success_at: "2026-12-03T12:03:00.412Z",
+    last_error_at: null,
+    last_error: null,
+    error_stage: null,
+    latest_build: 3772124,
+    imported_build: 3772124,
+    duration_ms: 400,
+    ...overrides
+  };
+}
+
+test("catch-up decision for the SDE check: no record, failed, missed slot, up to date", () => {
+  const decide = (status: SdeRefreshStatus | null, now: string) => catchUpDecision(sdeRefreshCatchUp, sdeRefreshRunState(status), at(now));
+  // First start of this version: no attempt recorded, so the first :25 runs a check.
+  assert.deepEqual(decide(null, "2026-12-03T15:25:00Z"), { due: true, reason: "never-succeeded" });
+  // Today's 12:03 check succeeded (with or without an import): nothing to do until tomorrow's slot.
+  assert.deepEqual(decide(sdeStatus({}), "2026-12-03T13:25:00Z"), { due: false, reason: "up-to-date" });
+  assert.deepEqual(decide(sdeStatus({ outcome: "imported" }), "2026-12-04T10:25:00Z"), { due: false, reason: "up-to-date" });
+  // The app was down at 12:03: yesterday's check is the newest.
+  assert.deepEqual(decide(sdeStatus({ last_success_at: "2026-12-02T12:03:00.412Z" }), "2026-12-03T13:25:00Z"), {
+    due: true,
+    reason: "missed-slot",
+    slot: "2026-12-03T12:03:00.000Z"
+  });
+  // CCP unreachable, or the download broke off: retried every hour.
+  const downloadFailed = sdeStatus({
+    outcome: "failed",
+    last_success_at: "2026-12-02T12:03:00.412Z",
+    last_error_at: "2026-12-03T12:03:31.000Z",
+    last_error: "Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: fetch failed",
+    error_stage: "download",
+    latest_build: 3790001
+  });
+  assert.deepEqual(decide(downloadFailed, "2026-12-03T13:25:00Z"), { due: true, reason: "last-run-failed" });
+});
+
+test("catch-up decision for the SDE check: CCP naming an older build waits for the next 12:03 slot", () => {
+  const decide = (status: SdeRefreshStatus, now: string) => catchUpDecision(sdeRefreshCatchUp, sdeRefreshRunState(status), at(now));
+  const rolledBack = sdeStatus({
+    outcome: "failed",
+    last_success_at: "2026-12-02T12:03:00.412Z",
+    last_error_at: "2026-12-03T12:03:00.700Z",
+    last_error:
+      "CCP's latest SDE is build 3766037, older than the imported build 3772124; refusing to move to an older SDE",
+    error_stage: "check",
+    latest_build: 3766037
+  });
+  // CCP changes what it publishes after downtime: an hourly HEAD would fail the same way and mark
+  // every fetcher-catch-up run failed in scheduler.log.
+  assert.deepEqual(decide(rolledBack, "2026-12-03T13:25:00Z"), { due: false, reason: "failed-waits-for-slot" });
+  assert.deepEqual(decide(rolledBack, "2026-12-04T10:25:00Z"), { due: false, reason: "failed-waits-for-slot" });
+  assert.deepEqual(decide(rolledBack, "2026-12-04T12:25:00Z"), { due: true, reason: "missed-slot", slot: "2026-12-04T12:03:00.000Z" });
+});
+
+test("catch-up decision for the SDE check: a refused import waits for the next 12:03 slot, and is caught up if that slot is missed", () => {
+  const decide = (status: SdeRefreshStatus, now: string) => catchUpDecision(sdeRefreshCatchUp, sdeRefreshRunState(status), at(now));
+  const importFailed = sdeStatus({
+    outcome: "failed",
+    last_success_at: "2026-12-02T12:03:00.412Z",
+    last_error_at: "2026-12-03T12:03:04.000Z",
+    last_error: "factions.jsonl has no rows; refusing to import an SDE without faction names",
+    error_stage: "import",
+    latest_build: 3790001
+  });
+  // The same archive would be refused the same way every hour.
+  assert.deepEqual(decide(importFailed, "2026-12-03T13:25:00Z"), { due: false, reason: "failed-waits-for-slot" });
+  assert.deepEqual(decide(importFailed, "2026-12-04T10:25:00Z"), { due: false, reason: "failed-waits-for-slot" });
+  // 12:25 the next day without a 12:03 attempt (the app was down then): that slot was missed.
+  assert.deepEqual(decide(importFailed, "2026-12-04T12:25:00Z"), { due: true, reason: "missed-slot", slot: "2026-12-04T12:03:00.000Z" });
+  // A catch-up attempt that was refused at 15:25 also waits for the next slot.
+  assert.deepEqual(
+    decide({ ...importFailed, last_error_at: "2026-12-03T15:25:03.000Z", last_success_at: null }, "2026-12-03T16:25:00Z"),
+    { due: false, reason: "failed-waits-for-slot" }
+  );
 });

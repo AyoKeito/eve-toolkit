@@ -5,8 +5,11 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import * as scheduler from "../src/jobs/scheduler.js";
-import { runFetcherCatchUp, runHourlyCatchUp, runSnapshotCatchUp } from "../src/jobs/scheduler.js";
-import { RefreshLockLostError } from "../src/lib/refresh-lock.js";
+import { runFetcherCatchUp, runHourlyCatchUp, runSdeRefreshCatchUp, runSnapshotCatchUp } from "../src/jobs/scheduler.js";
+import { refreshSde, SdeRefreshError, type SdeRefreshResult } from "../src/fetchers/sde.js";
+import { readSdeRefreshStatus, type SdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
+import { sdeImporterVersion } from "../src/lib/sde-import-record.js";
+import { acquireRefreshLock, RefreshLockBusyError, RefreshLockLostError } from "../src/lib/refresh-lock.js";
 import { killmailsWindowDays } from "../src/config.js";
 import { killmailWindowDays } from "../src/fetchers/killmails.js";
 import { migrate } from "../src/db.js";
@@ -702,7 +705,14 @@ test("the SDE refresh reports an import to computeInputsChanged and marks comput
   const db = memoryDb();
   const changed: string[] = [];
   const hooks = { computeInputsChanged: (source: string) => changed.push(source) };
-  const refreshed = (imported: boolean) => async () => ({ imported, build: 3772124, previousBuild: 3766037, latestBuild: 3772124, pruned: [] });
+  const refreshed = (imported: boolean) => async () => ({
+    imported,
+    build: 3772124,
+    previousBuild: 3766037,
+    latestBuild: 3772124,
+    downloaded: imported,
+    pruned: []
+  });
   try {
     await scheduler.runSdeRefreshJob(db, hooks, refreshed(false));
     assert.deepEqual(changed, []);
@@ -807,6 +817,30 @@ test("fetcher catch-up skips a due fetcher whose scheduled run holds its lock, a
       assert.equal(events[0]?.event, "catch_up_skip");
       assert.equal(events[0]?.fetcher, "esi-history");
       assert.equal((events[0]?.lock_owner as { job?: string } | undefined)?.job, "scheduler:esi-history");
+      // The 12:17 run is still going at 12:25: logged as running, not as a missed slot.
+      assert.equal(events[0]?.reason, "scheduled_run_in_progress");
+      assert.equal("due" in (events[0] ?? {}), false);
+    } finally {
+      held.release();
+    }
+  });
+});
+
+test("fetcher catch-up logs a lock held by anything but the fetcher's scheduled run as refresh_lock_busy with the due reason", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-history", "2026-12-02T12:31:00.000Z", null);
+    const refreshLock = await import("../src/lib/refresh-lock.js");
+    const held = await refreshLock.acquireRefreshLock({
+      job: "scheduler:startup-warmup:esi-history",
+      lockDir: path.join(lockRoot, "scheduler-esi-history.lock")
+    });
+    try {
+      await runFetcherCatchUp(db, { lockRoot, nowMs: catchUpNow, runners: recordingRunners([]), logger: catchUpLogger(events) });
+      assert.deepEqual(
+        events.map((event) => [event.event, event.fetcher, event.reason, event.due]),
+        [["catch_up_skip", "esi-history", "refresh_lock_busy", "missed-slot"]]
+      );
     } finally {
       held.release();
     }
@@ -884,6 +918,7 @@ test("snapshot catch-up waits for a scheduled snapshot that holds the lock, and 
       assert.equal(skipped.outcome, "skipped-lock-busy");
       assert.equal(backups, 0);
       assert.equal(events[0]?.event, "catch_up_skip");
+      assert.equal(events[0]?.reason, "scheduled_run_in_progress");
       assert.equal((events[0]?.lock_owner as { job?: string } | undefined)?.job, "scheduler:snapshot");
     } finally {
       held.release();
@@ -1036,8 +1071,17 @@ test("hourly catch-up still takes a due backup when a fetcher catch-up throws, a
       backupAttempts += 1;
       throw new Error("backup of lp.db failed: database or disk is full (SQLITE_FULL)");
     };
+    // Today's SDE check succeeded, so the SDE catch-up has nothing to do here.
+    setSdeRefreshStatus(db, { last_success_at: "2026-12-03T12:03:00.412Z" });
     const catchUp = (runners: ReturnType<typeof recordingRunners>, snapshotRun: () => Promise<void>) =>
-      runHourlyCatchUp(db, "/unused/lp.db", { lockRoot, nowMs: catchUpNow, logger: catchUpLogger(events), fetcherRunners: runners, snapshotRun });
+      runHourlyCatchUp(db, "/unused/lp.db", {
+        lockRoot,
+        nowMs: catchUpNow,
+        logger: catchUpLogger(events),
+        fetcherRunners: runners,
+        snapshotRun,
+        sdeRefreshRun: async () => assert.fail("the SDE check is up to date")
+      });
 
     await assert.rejects(catchUp(failingLp, okBackup), /ESI 504/);
     assert.deepEqual(calls, ["esi-lp"]);
@@ -1067,7 +1111,294 @@ test("hourly catch-up still takes a due backup when a fetcher catch-up throws, a
     const quiet = await catchUp(recordingRunners(calls), okBackup);
     assert.deepEqual(quiet.fetchers, []);
     assert.equal(quiet.snapshot.outcome, "not-due");
+    assert.equal(quiet.sdeRefresh.outcome, "not-due");
     assert.equal(backupAttempts, 3);
+  });
+});
+
+// --- The SDE check: its kv sde_refresh_status record and its catch-up ---
+
+function setSdeRefreshStatus(db: Database.Database, overrides: Partial<SdeRefreshStatus>): void {
+  const status: SdeRefreshStatus = {
+    last_attempt_at: "2026-12-03T12:03:00.012Z",
+    finished_at: "2026-12-03T12:03:00.412Z",
+    outcome: "current",
+    last_success_at: "2026-12-03T12:03:00.412Z",
+    last_error_at: null,
+    last_error: null,
+    error_stage: null,
+    latest_build: 3772124,
+    imported_build: 3772124,
+    duration_ms: 400,
+    ...overrides
+  };
+  db.prepare("INSERT INTO kv(key, value) VALUES('sde_refresh_status', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
+    JSON.stringify(status)
+  );
+}
+
+/** The SDE import production had on 2026-12-03, recorded by the current importer. */
+function insertCurrentSdeImport(db: Database.Database, build = 3772124): void {
+  db.prepare(`
+    INSERT INTO source_imports(source, build_number, release_date, archive_url, imported_at, metadata_json)
+    VALUES ('ccp-jsonl-sde', ?, '2026-12-02T11:06:48Z', ?, '2026-12-02T11:35:03.217Z', ?)
+  `).run(
+    build,
+    `https://developers.eveonline.com/static-data/tranquility/eve-online-static-data-${build}-jsonl.zip`,
+    JSON.stringify({ _key: "sde", buildNumber: build, releaseDate: "2026-12-02T11:06:48Z", importerVersion: sdeImporterVersion })
+  );
+}
+
+test("the SDE refresh job records a success and a failure in kv sde_refresh_status", async () => {
+  const db = memoryDb();
+  try {
+    insertCurrentSdeImport(db);
+    const current: SdeRefreshResult = {
+      imported: false,
+      build: 3772124,
+      previousBuild: 3772124,
+      latestBuild: 3772124,
+      downloaded: false,
+      pruned: []
+    };
+    await scheduler.runSdeRefreshJob(db, {}, async () => current);
+    const success = readSdeRefreshStatus(db);
+    assert.ok(success);
+    assert.equal(success.outcome, "current");
+    assert.equal(success.latest_build, 3772124);
+    assert.equal(success.imported_build, 3772124);
+    assert.equal(success.last_error_at, null);
+    assert.equal(success.error_stage, null);
+    assert.equal(success.last_success_at, success.finished_at);
+    assert.ok(Date.parse(success.last_attempt_at) <= Date.parse(success.finished_at));
+
+    // CCP unreachable: the refresh fails at the download stage, after the HEAD read build 3790001.
+    const offline = new SdeRefreshError(
+      "download",
+      3790001,
+      new Error("Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: fetch failed")
+    );
+    await assert.rejects(
+      scheduler.runSdeRefreshJob(db, {}, async () => {
+        throw offline;
+      }),
+      (error) => error === offline
+    );
+    const failed = readSdeRefreshStatus(db);
+    assert.ok(failed);
+    assert.equal(failed.outcome, "failed");
+    assert.equal(failed.error_stage, "download");
+    assert.equal(failed.latest_build, 3790001);
+    assert.equal(failed.imported_build, 3772124, "the imported build stays in use");
+    assert.match(failed.last_error ?? "", /fetch failed$/);
+    assert.equal(failed.last_success_at, success.last_success_at, "a failure keeps the last success");
+    assert.equal(failed.last_error_at, failed.finished_at);
+
+    // An error refreshSde did not classify counts as local: the catch-up does not repeat it hourly.
+    await assert.rejects(
+      scheduler.runSdeRefreshJob(db, {}, async () => {
+        throw new Error("SQLITE_FULL: database or disk is full");
+      }),
+      /SQLITE_FULL/
+    );
+    assert.equal(readSdeRefreshStatus(db)?.error_stage, "import");
+    assert.equal(readSdeRefreshStatus(db)?.latest_build, null);
+
+    // The next success clears the failure.
+    await scheduler.runSdeRefreshJob(db, {}, async () => ({ ...current, imported: true, build: 3790001, latestBuild: 3790001, downloaded: true }));
+    const imported = readSdeRefreshStatus(db);
+    assert.equal(imported?.outcome, "imported");
+    assert.equal(imported?.imported_build, 3790001);
+    assert.equal(imported?.last_error, null);
+  } finally {
+    db.close();
+  }
+});
+
+test("SDE catch-up: the first :25 after the upgrade runs one check, a HEAD only when the build is current", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    insertCurrentSdeImport(db);
+    const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-catch-up-cache-"));
+    const methods: string[] = [];
+    const headOnly = (async (_url: string, init?: RequestInit) => {
+      methods.push(init?.method ?? "GET");
+      if (init?.method !== "HEAD") throw new Error("test: a current build must not be downloaded");
+      return { url: "https://developers.eveonline.com/static-data/tranquility/eve-online-static-data-3772124-jsonl.zip", ok: true };
+    }) as unknown as typeof fetch;
+    const run = () => scheduler.runSdeRefreshJob(db, {}, (target) => refreshSde(target, { fetchImpl: headOnly, cacheDir }));
+    try {
+      // No record yet: the deploy's first catch-up (15:25 here) checks once.
+      const first = await runSdeRefreshCatchUp(db, { lockRoot, nowMs: Date.parse("2026-12-03T15:25:00.000Z"), logger: catchUpLogger(events), run });
+      assert.deepEqual([first.decision.reason, first.outcome], ["never-succeeded", "ran"]);
+      assert.deepEqual(methods, ["HEAD"]);
+      assert.equal(readSdeRefreshStatus(db)?.outcome, "current");
+
+      // The check is recorded: later catch-ups leave it alone until the next 12:03 slot passes.
+      const second = await runSdeRefreshCatchUp(db, { lockRoot, nowMs: Date.parse("2026-12-03T16:25:00.000Z"), run });
+      assert.deepEqual([second.decision.reason, second.outcome], ["up-to-date", "not-due"]);
+      assert.deepEqual(methods, ["HEAD"]);
+      assert.deepEqual(events.map((event) => [event.event, event.fetcher, event.due]), [["catch_up_run", "sde-refresh", "never-succeeded"]]);
+    } finally {
+      fs.rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("SDE catch-up retries a failed download hourly, leaves a refused import to the next slot, and waits for a running scheduled check", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    let runs = 0;
+    const run = async (): Promise<void> => {
+      runs += 1;
+    };
+    const catchUp = () => runSdeRefreshCatchUp(db, { lockRoot, nowMs: catchUpNow, logger: catchUpLogger(events), run });
+
+    setSdeRefreshStatus(db, {
+      outcome: "failed",
+      last_success_at: "2026-12-02T12:03:00.412Z",
+      last_error_at: "2026-12-03T12:03:31.000Z",
+      last_error: "Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: fetch failed",
+      error_stage: "download"
+    });
+    assert.deepEqual([(await catchUp()).decision.reason, runs], ["last-run-failed", 1]);
+
+    setSdeRefreshStatus(db, {
+      outcome: "failed",
+      last_success_at: "2026-12-02T12:03:00.412Z",
+      last_error_at: "2026-12-03T12:03:04.000Z",
+      last_error: "factions.jsonl has no rows; refusing to import an SDE without faction names",
+      error_stage: "import"
+    });
+    assert.deepEqual([(await catchUp()).outcome, runs], ["not-due", 1]);
+
+    // The 12:03 run is still going (or a slot was missed and it runs now): the catch-up does not
+    // start a second one, and the log reads it as running.
+    setSdeRefreshStatus(db, { last_success_at: "2026-12-02T12:03:00.412Z" });
+    const refreshLock = await import("../src/lib/refresh-lock.js");
+    const held = await refreshLock.acquireRefreshLock({
+      job: "scheduler:sde-refresh",
+      lockDir: path.join(lockRoot, "scheduler-sde-refresh.lock"),
+      heartbeatMs: 0
+    });
+    try {
+      assert.deepEqual([(await catchUp()).outcome, runs], ["skipped-lock-busy", 1]);
+    } finally {
+      held.release();
+    }
+    assert.deepEqual([(await catchUp()).decision.reason, runs], ["missed-slot", 2]);
+
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher, event.reason ?? null, event.due ?? null]),
+      [
+        ["catch_up_run", "sde-refresh", null, "last-run-failed"],
+        ["catch_up_skip", "sde-refresh", "scheduled_run_in_progress", null],
+        ["catch_up_run", "sde-refresh", null, "missed-slot"]
+      ]
+    );
+  });
+});
+
+test("npm run refresh-sde takes the sde-refresh lock: it waits for a running check, and the catch-up skips while it runs", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    insertCurrentSdeImport(db);
+    const current: SdeRefreshResult = {
+      imported: false,
+      build: 3772124,
+      previousBuild: 3772124,
+      latestBuild: 3772124,
+      downloaded: false,
+      pruned: []
+    };
+    let refreshes = 0;
+
+    // The 12:03 run (or its catch-up) holds the lock: the CLI gives up after waitMs, naming the
+    // holder, without running a second refresh or writing the record.
+    const held = await acquireRefreshLock({
+      job: "scheduler:sde-refresh",
+      lockDir: path.join(lockRoot, "scheduler-sde-refresh.lock"),
+      heartbeatMs: 0
+    });
+    try {
+      await assert.rejects(
+        scheduler.runCliSdeRefresh(db, {
+          lockRoot,
+          waitMs: 60,
+          pollMs: 25,
+          refresh: async () => {
+            refreshes += 1;
+            return current;
+          }
+        }),
+        (error) => error instanceof RefreshLockBusyError && error.owner?.job === "scheduler:sde-refresh"
+      );
+    } finally {
+      held.release();
+    }
+    assert.equal(refreshes, 0);
+    assert.equal(readSdeRefreshStatus(db), null);
+
+    // The lock is free: the CLI runs and records the check. A catch-up that comes due while it runs
+    // (no record yet) skips instead of starting a second refresh.
+    let duringCli: Awaited<ReturnType<typeof runSdeRefreshCatchUp>> | undefined;
+    const result = await scheduler.runCliSdeRefresh(db, {
+      lockRoot,
+      waitMs: 0,
+      refresh: async () => {
+        refreshes += 1;
+        duringCli = await runSdeRefreshCatchUp(db, {
+          lockRoot,
+          nowMs: catchUpNow,
+          logger: catchUpLogger(events),
+          run: async () => assert.fail("the catch-up must not refresh while the CLI holds the lock")
+        });
+        return current;
+      }
+    });
+    assert.deepEqual(result, current);
+    assert.equal(refreshes, 1);
+    assert.deepEqual([duringCli?.decision.reason, duringCli?.outcome], ["never-succeeded", "skipped-lock-busy"]);
+    assert.equal(readSdeRefreshStatus(db)?.outcome, "current");
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher, event.reason, event.due, (event.lock_owner as { job?: string } | null)?.job]),
+      [["catch_up_skip", "sde-refresh", "refresh_lock_busy", "never-succeeded", "manual:refresh-sde"]]
+    );
+
+    // Released: the next catch-up finds today's check recorded and has nothing to do.
+    const recordedMs = Date.parse(readSdeRefreshStatus(db)?.finished_at ?? "");
+    const after = await runSdeRefreshCatchUp(db, { lockRoot, nowMs: recordedMs, run: async () => assert.fail("up to date") });
+    assert.equal(after.outcome, "not-due");
+  });
+});
+
+test("hourly catch-up runs a due SDE check after the fetchers and the backup, also when a fetcher catch-up throws", async () => {
+  await withCatchUpFixture(async ({ db, lockRoot, events }) => {
+    const calls: string[] = [];
+    insertHealthyDailyFetchers(db);
+    setFetcherStatus(db, "esi-lp", "2026-12-02T12:10:00.000Z", "2026-12-03T12:09:30.000Z");
+    setBackupStatus(db, "2026-12-03T11:51:03.000Z", null);
+    let checks = 0;
+    await assert.rejects(
+      runHourlyCatchUp(db, "/unused/lp.db", {
+        lockRoot,
+        nowMs: catchUpNow,
+        logger: catchUpLogger(events),
+        fetcherRunners: recordingRunners(calls, { "esi-lp": new Error("ESI 504") }),
+        snapshotRun: async () => assert.fail("the backup is current"),
+        sdeRefreshRun: async () => {
+          checks += 1;
+          throw new SdeRefreshError("download", null, new Error("fetch failed"));
+        }
+      }),
+      /ESI 504/
+    );
+    assert.equal(checks, 1);
+    assert.deepEqual(
+      events.map((event) => [event.event, event.fetcher]),
+      [
+        ["catch_up_run", "esi-lp"],
+        ["catch_up_run", "sde-refresh"],
+        ["catch_up_failed", "sde-refresh"]
+      ]
+    );
   });
 });
 

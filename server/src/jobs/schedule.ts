@@ -14,7 +14,7 @@
  * | fetcher-catch-up    | hourly at :25, not 11:25    | -                                         |
  * | killmail-retention  | 04:41                       | next day's run                            |
  * | snapshot            | 11:51                       | daily slot                                |
- * | sde-refresh         | 12:03                       | next day's run                            |
+ * | sde-refresh         | 12:03                       | daily slot, import/check fail: next slot  |
  * | esi-lp              | 12:09                       | daily slot                                |
  * | esi-adjusted-prices | 12:13                       | daily slot                                |
  * | esi-history         | 12:17                       | daily slot                                |
@@ -23,11 +23,25 @@
  *
  * "daily slot": the hourly fetcher-catch-up reruns the job when its last run failed, it never
  * succeeded, or its most recent slot passed without a success. For the snapshot (the daily
- * backup) "success" is kv backup_status.last_success_at. killmail-retention needs no catch-up:
- * each run deletes everything before the cutoff, so a missed run only keeps one more day of
- * killmails until the next one. There is no VACUUM: freed pages are reused by later writes and
- * the backup (VACUUM INTO) leaves them out, while an in-place VACUUM blocked the HTTP thread for
- * 40-70 s on production.
+ * backup) "success" is kv backup_status.last_success_at. For sde-refresh it is kv
+ * sde_refresh_status.last_success_at (lib/sde-refresh-status.ts): a completed check, with or
+ * without an import. A refresh that could not reach CCP or download the archive is retried
+ * hourly. One whose archive was in hand but refused by the importer or the database, or that
+ * found CCP naming a build older than the imported one, would fail the same way every hour, so it
+ * waits for the next 12:03 slot (and is caught up only if that slot is missed). A retry of a build
+ * already downloaded imports the cached archive. `npm run refresh-sde` takes the same lock.
+ *
+ * When the catch-up finds a due job's lock held by that job's own scheduled run, it logs
+ * catch_up_skip with reason scheduled_run_in_progress and no `due`: the run is still going, not
+ * missed. Production's scheduler.log has 182 successful history runs of 791 to 1,103 s; they
+ * started at 11:20 under the previous release, which requested about 2,650 types (2,653 on
+ * 2026-12-03). This version requests about 3,900 types, so a run started at 12:17 is still going
+ * at 12:25 every day. Any other holder is logged with reason refresh_lock_busy.
+ *
+ * killmail-retention needs no catch-up: each run deletes everything before the cutoff, so a
+ * missed run only keeps one more day of killmails until the next one. There is no VACUUM: freed
+ * pages are reused by later writes and the backup (VACUUM INTO) leaves them out, while an
+ * in-place VACUUM blocked the HTTP thread for 40-70 s on production.
  *
  * compute-debounced recomputes the leaderboard on a worker thread (jobs/recompute.ts) when
  * compute was first marked dirty at least COMPUTE_DEBOUNCE_MS ago and no other recompute holds
@@ -72,7 +86,8 @@ export interface DailySlot {
  *   than the catch-up would; a missed or failed run is retried by its next slot.
  * - daily: runs once a day at `slot`. The catch-up runs it when its latest attempt failed, when
  *   it never succeeded, or when it has not succeeded since its most recent slot (the slot was
- *   missed: the app was down, or node-cron dropped it).
+ *   missed: the app was down, or node-cron dropped it). A failure marked lastErrorWaitsForSlot
+ *   is not retried hourly: only when a slot has passed since it without another attempt.
  */
 export type CatchUpRule = { kind: "own-cadence"; everyMinutes: number } | { kind: "daily"; slot: DailySlot };
 
@@ -107,7 +122,9 @@ export const fetcherSchedule: readonly FetcherScheduleEntry[] = [
   { job: "esi-prices-cold", cron: "53 * * * *", catchUp: { kind: "own-cadence", everyMinutes: 60 }, marksComputeDirty: true },
   daily("esi-lp", 12, 9, true),
   daily("esi-adjusted-prices", 12, 13, true),
-  // ESI publishes the previous day's history at 11:05 UTC (esi-history.ts), so this runs after it.
+  // ESI publishes the previous day's history by 11:05 UTC (its Expires header), so this runs
+  // after it. If ESI is late, the run's window ends at the newest day ESI has published, read from
+  // the most-traded types (esi-history.ts resolveHistoryWindowEnd), not at a day it has not.
   daily("esi-history", 12, 17, true),
   // Killmails do not feed offer economics, so no compute-dirty mark.
   daily("killmails", 12, 37, false),
@@ -120,17 +137,22 @@ const snapshotSlot: DailySlot = { hour: 11, minute: 51 };
 /** The daily backup's catch-up rule (scheduler.ts runSnapshotCatchUp). */
 export const snapshotCatchUp: CatchUpRule = { kind: "daily", slot: snapshotSlot };
 
+const sdeRefreshSlot: DailySlot = { hour: 12, minute: 3 };
+
+/** The daily SDE check's catch-up rule (scheduler.ts runSdeRefreshCatchUp). */
+export const sdeRefreshCatchUp: CatchUpRule = { kind: "daily", slot: sdeRefreshSlot };
+
 export const maintenanceSchedule: readonly MaintenanceScheduleEntry[] = [
   { job: "compute-debounced", cron: "*/2 * * * *" },
   // Not during downtime: a daily fetcher that failed yesterday would be retried while ESI is down.
-  // It also reruns a failed or missed snapshot (snapshotCatchUp).
+  // It also reruns a failed or missed snapshot (snapshotCatchUp) and SDE check (sdeRefreshCatchUp).
   { job: "fetcher-catch-up", cron: "25 0-10,12-23 * * *" },
   // Deletes killmails older than 90 days in small batches, at a quiet hour far from the 12:30
   // UTC moment the killmail window moves on (killmails.ts newestFinalKillmailDay).
   { job: "killmail-retention", cron: "41 4 * * *" },
   { job: "snapshot", cron: dailyCron(snapshotSlot), catchUp: snapshotCatchUp },
   // CCP publishes a new SDE most weekdays after downtime, landing by about 11:25.
-  { job: "sde-refresh", cron: "3 12 * * *" }
+  { job: "sde-refresh", cron: dailyCron(sdeRefreshSlot), catchUp: sdeRefreshCatchUp }
 ];
 
 /** Most recent occurrence of `slot` at or before `nowMs`. */
@@ -147,20 +169,29 @@ export interface FetcherRunState {
   lastErrorMs: number | null;
   /** Work the fetcher knows is still outstanding (killmails: archive days not ingested yet). */
   outstandingWork: number;
+  /**
+   * The latest failure would fail the same way on an hourly retry (sde-refresh: the importer or
+   * the database refused an archive that was already in hand, or CCP named a build older than the
+   * imported one). It is left to the job's next slot, and the catch-up runs it only when a slot
+   * has passed since the failure (that slot was missed).
+   */
+  lastErrorWaitsForSlot?: boolean;
 }
 
 export type CatchUpDecision =
-  | { due: false; reason: "own-cadence" | "up-to-date" }
+  | { due: false; reason: "own-cadence" | "up-to-date" | "failed-waits-for-slot" }
   | { due: true; reason: "never-succeeded" | "last-run-failed" | "missed-slot" | "outstanding-work"; slot?: string };
 
 /** Whether the catch-up should run a fetcher now. Pure: the clock is `nowMs`. */
 export function catchUpDecision(rule: CatchUpRule, state: FetcherRunState, nowMs: number): CatchUpDecision {
   if (rule.kind === "own-cadence") return { due: false, reason: "own-cadence" };
+  const slotMs = mostRecentDailySlotMs(rule.slot, nowMs);
   if (state.lastErrorMs !== null && (state.lastSuccessMs === null || state.lastErrorMs > state.lastSuccessMs)) {
-    return { due: true, reason: "last-run-failed" };
+    if (!state.lastErrorWaitsForSlot) return { due: true, reason: "last-run-failed" };
+    if (state.lastErrorMs >= slotMs) return { due: false, reason: "failed-waits-for-slot" };
+    return { due: true, reason: "missed-slot", slot: new Date(slotMs).toISOString() };
   }
   if (state.lastSuccessMs === null) return { due: true, reason: "never-succeeded" };
-  const slotMs = mostRecentDailySlotMs(rule.slot, nowMs);
   if (state.lastSuccessMs < slotMs) return { due: true, reason: "missed-slot", slot: new Date(slotMs).toISOString() };
   if (state.outstandingWork > 0) return { due: true, reason: "outstanding-work" };
   return { due: false, reason: "up-to-date" };

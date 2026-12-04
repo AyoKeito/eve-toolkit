@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { finished } from "node:stream/promises";
 import { pathToFileURL } from "node:url";
 import yauzl, { type Entry, type ZipFile } from "yauzl";
 import { dataDir } from "../config.js";
+import { errorMessage } from "../lib/parse.js";
 import { integerValue, stringValue } from "../lib/sde-row.js";
 
 const officialSdeJsonlUrl = "https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip";
@@ -23,8 +23,9 @@ export interface OpenSdeArchiveOptions {
   cacheDir?: string;
   fetchImpl?: typeof fetch;
   // Skip the "reuse the newest cached archive" short-circuit and download the latest
-  // published archive. Used by the daily refresh and by a re-import whose recorded build is
-  // not in the cache; ignored when archivePath is set.
+  // published archive. Used by the daily refresh when the cache holds no intact copy of the
+  // build CCP's HEAD names (or the HEAD could not tell), and by a re-import whose recorded build
+  // is not in the cache; ignored when archivePath is set.
   forceDownload?: boolean;
 }
 
@@ -243,21 +244,73 @@ async function readMetadata(archivePath: string, archiveUrl: string): Promise<Sd
   };
 }
 
+/**
+ * The archive could not be fetched from CCP: a network error, an HTTP error status, or a transfer
+ * cut short. Nothing was imported, and a later attempt may succeed (the SDE refresh's "download"
+ * stage). A complete download that turns out unreadable throws a plain Error instead, and so does
+ * a failure to write the temporary file (no permission, disk full).
+ */
+export class SdeArchiveTransferError extends Error {
+  constructor(message: string, options: { cause: unknown }) {
+    super(message, options);
+    this.name = "SdeArchiveTransferError";
+  }
+}
+
+/** Writes all of `data` at the file's current position; a single write may be short. */
+async function writeAll(file: fs.promises.FileHandle, data: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < data.length) {
+    const { bytesWritten } = await file.write(data, offset, data.length - offset);
+    offset += bytesWritten;
+  }
+}
+
 async function downloadArchive(url: string, cacheDir: string, fetchImpl: typeof fetch): Promise<ResolvedArchive> {
   fs.mkdirSync(cacheDir, { recursive: true });
-  const response = await fetchImpl(url, {
-    headers: {
-      Accept: "application/zip, application/octet-stream",
-      "User-Agent": "lp-calc/0.1 SDE JSONL bootstrap"
-    }
-  });
-  if (!response.ok || !response.body) {
-    throw new Error(`Failed to download SDE JSONL archive from ${url}: ${response.status} ${response.statusText}`);
-  }
-
   const tempPath = path.join(cacheDir, `.sde-jsonl-${Date.now()}-${Math.random().toString(16).slice(2)}.zip`);
-  await finished(Readable.fromWeb(response.body).pipe(fs.createWriteStream(tempPath)));
-  const archiveUrl = response.url || url;
+  const transferError = (error: unknown): SdeArchiveTransferError =>
+    new SdeArchiveTransferError(`Failed to download SDE JSONL archive from ${url}: ${errorMessage(error)}`, { cause: error });
+  // Only the request and the reads of its body are a transfer from CCP. The temporary file is
+  // opened first and written with its own awaits, so a cache directory that cannot be written or
+  // a full disk throws a plain Error: an hourly retry would fill the disk again every hour.
+  const file = await fs.promises.open(tempPath, "w");
+  let archiveUrl: string;
+  try {
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        headers: {
+          Accept: "application/zip, application/octet-stream",
+          "User-Agent": "lp-calc/0.1 SDE JSONL bootstrap"
+        }
+      });
+    } catch (error) {
+      throw transferError(error);
+    }
+    if (!response.ok || !response.body) {
+      throw transferError(new Error(`HTTP ${response.status} ${response.statusText}`));
+    }
+    // Read chunk by chunk: a connection dropped mid-body rejects the read, which fails the
+    // download here instead of leaving it waiting with the refresh lock held.
+    const reader = response.body.getReader();
+    for (;;) {
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try {
+        chunk = await reader.read();
+      } catch (error) {
+        throw transferError(error);
+      }
+      if (chunk.done) break;
+      await writeAll(file, chunk.value);
+    }
+    await file.close();
+    archiveUrl = response.url || url;
+  } catch (error) {
+    await file.close().catch(() => undefined);
+    fs.rmSync(tempPath, { force: true });
+    throw error;
+  }
   try {
     const metadata = await readMetadata(tempPath, archiveUrl);
     if (metadata.buildNumber === null) {
@@ -335,6 +388,32 @@ export function pruneCachedArchives(options: OpenSdeArchiveOptions = {}, keep = 
     }
   }
   return deleted;
+}
+
+/**
+ * The cached archive of CCP build `build`, or null when the cache has no usable copy. Only a
+ * complete download whose _sde.jsonl names its build is renamed to the build-numbered name
+ * (downloadArchive), so a file there was intact when it arrived; this checks that it still opens
+ * and still names `build`. A file that does not is deleted (and logged), so the download that
+ * follows can take its place: downloadArchive keeps a file already at the final name.
+ */
+export async function intactCachedArchive(options: OpenSdeArchiveOptions, build: number): Promise<string | null> {
+  const archivePath = cachedArchivePath(options, build);
+  if (!fs.existsSync(archivePath)) return null;
+  const metadata = await readMetadata(archivePath, localArchiveUrl(archivePath));
+  if (metadata.buildNumber === build) return archivePath;
+  console.warn(
+    JSON.stringify({
+      component: "sde-import",
+      event: "cached_archive_unreadable",
+      build,
+      path: archivePath,
+      read_build: metadata.buildNumber,
+      message: `the cached archive of SDE build ${build} does not open as that build; deleting it so it is downloaded again`
+    })
+  );
+  fs.rmSync(archivePath, { force: true });
+  return null;
 }
 
 export async function openSdeArchive(options: OpenSdeArchiveOptions = {}): Promise<SdeArchiveReader> {

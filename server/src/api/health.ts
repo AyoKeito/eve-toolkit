@@ -8,6 +8,7 @@ import { readLastCloudflarePurge } from "../lib/cloudflare-purge.js";
 import { readComputeDirty } from "../lib/compute-generation.js";
 import { computeFailed, computeStale, readComputeStatus } from "../lib/compute-status.js";
 import { readBackupStatus } from "../jobs/snapshot.js";
+import { readSdeRefreshStatus } from "../lib/sde-refresh-status.js";
 import { readFitsTrendingStatus, readTrendingStamps } from "../jobs/fits-trending.js";
 import { trendingWindowKeys } from "../calc/trending-fits.js";
 import { responseCacheStats } from "../lib/response-cache.js";
@@ -18,9 +19,29 @@ import { responseCacheStats } from "../lib/response-cache.js";
  */
 export const backupMaxAgeMs = 26 * 60 * 60 * 1000;
 
-/** Absolute paths in an error message reduced to their file name: /api/health is public. */
+/**
+ * An http(s) URL as it may be shown on the public /api/health: without userinfo, query string or
+ * fragment, where a mirror's credentials or token would sit. Punctuation that followed the URL in
+ * the message is kept.
+ */
+function withoutUrlSecrets(url: string): string {
+  const trailing = /[:;,.'")\]]*$/.exec(url)?.[0] ?? "";
+  const bare = url.slice(0, url.length - trailing.length);
+  return bare.replace(/^(https?:\/\/)[^/?#@]*@/i, "$1").replace(/[?#].*$/, "") + trailing;
+}
+
+/**
+ * Absolute paths in an error message reduced to their file name: /api/health is public. An
+ * http(s) URL keeps its host and path, since an SDE download error names CCP's public archive
+ * URL, and loses userinfo and query (withoutUrlSecrets); a file: URL still loses its directories.
+ */
 function withoutDirectories(message: string | null): string | null {
-  return message === null ? null : message.replace(/(?:\/[^\s/:;,'"()]+)+\/([^\s/:;,'"()]+)/g, "$1");
+  return message === null
+    ? null
+    : message.replace(
+        /(https?:\/\/\S+)|(?:\/[^\s/:;,'"()]+)+\/([^\s/:;,'"()]+)/gi,
+        (match: string, url: string | undefined, file: string | undefined) => (url !== undefined ? withoutUrlSecrets(url) : file ?? match)
+      );
 }
 
 const requiredFetchers = [
@@ -106,8 +127,10 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
         continue;
       }
       if (status.last_error_at) issues.push(`fetcher_failed:${fetcher.name}`);
-      // The last successful run kept old rows for some items (empty ESI bodies). Reported only
-      // while that run is the latest outcome; a later failed run shows as fetcher_failed instead.
+      // The last successful run kept old rows for some items (empty ESI bodies), or, for
+      // esi-history, found ESI's newest day 2 or more days behind (HISTORY_STALL_WARN_DAYS).
+      // Reported only while that run is the latest outcome; a later failed run shows as
+      // fetcher_failed instead.
       else if (status.last_warning_msg) issues.push(`fetcher_partial:${fetcher.name}`);
       if (!status.last_success) {
         issues.push(`missing_fetcher_success:${fetcher.name}`);
@@ -146,6 +169,12 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
       // The backup was written, but old ones could not be deleted: backups/ grows until fixed.
       if (backup.rotation_error !== null) issues.push("backup_rotation_failed");
     }
+
+    // The latest SDE check (12:03 UTC, the hourly catch-up, or npm run refresh-sde) failed; the
+    // imported build stays in use. null until the first attempt (the catch-up makes one within the
+    // hour). `sde` below is the import itself, which this does not repeat.
+    const sdeRefresh = readSdeRefreshStatus(db);
+    if (sdeRefresh?.outcome === "failed") issues.push("sde_refresh_failed");
 
     // null until the first refresh finishes. A failed refresh leaves the previous result served.
     const fitsTrending = readFitsTrendingStatus(db);
@@ -191,6 +220,7 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
           }
         : null,
       sde: sde ?? null,
+      sde_refresh: sdeRefresh ? { ...sdeRefresh, last_error: withoutDirectories(sdeRefresh.last_error) } : null,
       fits_trending: {
         windows_stored: fitsStamps.length,
         windows_expected: trendingWindowKeys.length,

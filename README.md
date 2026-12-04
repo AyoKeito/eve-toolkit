@@ -188,6 +188,18 @@ SDE check 12:03, LP offers 12:09, adjusted prices 12:13, market history 12:17 (E
 previous day at 11:05), killmails 12:37 and public contracts 13:07. There is no VACUUM job; see
 [`docs/RETENTION.md`](docs/RETENTION.md) for why and for what the file size does instead.
 
+The market history run summarizes the 28 days ending at the newest day ESI has published. It
+first requests the five types with the highest stored 28-day volume that traded on at least 27 of
+the 28 days (Tritanium, Pyerite, Mexallon, Isogen and Nocxium on a production copy in December
+2026), and the newest date in their answers is that day, never later than yesterday (the day
+before yesterday before 11:05). The run reads their answers again from the ESI cache, so this costs no extra
+request. When ESI has not published yesterday yet, the window ends the day before, instead of
+counting yesterday as a day without trades for every type. If the newest day is 2 or more days
+behind, the run is recorded with a warning and `/api/health` shows `fetcher_partial:esi-history`
+until a run finds current history. With no type to probe, or empty answers, the window ends at
+the clock's day (yesterday, or the day before yesterday before 11:05 UTC). Empty answers log
+`history_probe_empty`; stored history with no type to probe logs `history_no_probe_types`.
+
 Each fetcher run that changed market or offer data marks the leaderboard for recompute, and the
 `compute-debounced` job recomputes it at the first 2-minute tick at least `COMPUTE_DEBOUNCE_MS`
 (default 30 s) after the first mark.
@@ -204,11 +216,30 @@ for more than 30 minutes and no recompute has succeeded in those 30 minutes, `/a
 `COMPUTE_DEBOUNCE_MS` (5 minutes). Each successful run logs one `{"component":"recompute",...}`
 line with the rows written, the longest write transaction and the duration.
 
-An hourly catch-up at :25 (not 11:25) reruns a daily fetcher or the backup whose last run failed,
-or whose slot passed without a successful run, and reruns killmails while days in their window
-are due. A job that starts more than a second after its slot logs `late` in `scheduler.log`; a
-slot node-cron drops (more than 10 minutes late) logs `missed`. Hot and cold prices run again at
-their next slot; a missed SDE check or killmail retention run waits for the next day.
+An hourly catch-up at :25 (not 11:25) reruns a daily fetcher, the backup or the SDE check whose
+last run failed, or whose slot passed without a successful run, and reruns killmails while days
+in their window are due. A job that starts more than a second after its slot logs `late` in
+`scheduler.log`; a slot node-cron drops (more than 10 minutes late) logs `missed`. When a due
+job's own scheduled run still holds its lock, the catch-up logs `catch_up_skip` with reason
+`scheduled_run_in_progress`. That happens at 12:25 every day. The production log has 182
+successful history runs of 13 to 19 minutes; they started at 11:20 under the previous release,
+which requested about 2,650 types. This version requests about 3,900 types, so a run that starts
+at 12:17 is still going at 12:25. Hot and cold prices run again at their next slot; a missed
+killmail retention run waits for the next day.
+
+Every SDE check (12:03, the catch-up, and `npm run refresh-sde`) is recorded in the `kv` row
+`sde_refresh_status`, which `/api/health` shows under `sde_refresh`. A check succeeds when it
+finds the imported build current (one HEAD request) or imports a new one. A check that could not
+reach CCP or download the archive is retried every hour. Two failures would repeat on every
+retry until CCP publishes again after downtime: the archive arrived but the importer or the
+database refused it, or CCP named a build older than the imported one. Their next try is the
+next 12:03 slot; the catch-up reruns them only if that slot is missed. A retry of a build whose
+archive is already in `data/sde/` imports that file instead of downloading about 100 MB again.
+On the first start of this version there is no record yet, so the first catch-up runs one check:
+a single HEAD request while the imported build is CCP's latest. `npm run refresh-sde` takes the
+same lock as the scheduled check and its catch-up, so the two never download or import at once;
+it waits up to 60 seconds for a running check and then fails with `Refresh lock is held by
+scheduler:sde-refresh...`.
 
 The backup (`npm run snapshot` runs the same job) writes a `VACUUM INTO` copy of `lp.db` from a
 worker thread, checks it with `PRAGMA quick_check`, renames it to `backups/lp-YYYY-MM-DD.db`, and
@@ -269,10 +300,12 @@ after deploying; the daily run afterwards only touches new contracts.
 - `GET /api/missions/health` — mission import status and row counts.
 - `GET /api/arcs` — arc summaries.
 - `GET /api/arcs/:id` — an ordered mission timeline for one arc.
-- `GET /api/health` — fetcher freshness, fetcher runs that skipped items (`fetcher_partial:<name>`),
+- `GET /api/health` — fetcher freshness, fetcher runs that skipped items or, for market history,
+  found ESI's newest day 2 or more days behind (`fetcher_partial:<name>`),
   database size, empty-table issues (`empty_table:factions` until an SDE import by importer
   version 3 or later), the last database backup (`backup_failed`, `stale_backup`,
-  `backup_rotation_failed`), SDE metadata, the stored trending-fits result and its last refresh
+  `backup_rotation_failed`), SDE metadata, the last SDE check (`sde_refresh`; issue
+  `sde_refresh_failed` while the latest check failed), the stored trending-fits result and its last refresh
   (`fits_trending`; issue `fits_trending_failed` when the last refresh failed, `fits_trending_missing`
   when a window still has no stored result 10 minutes after startup), the last leaderboard
   recompute (`last_full_compute` and `compute`: last attempt, trigger, last success, last error,

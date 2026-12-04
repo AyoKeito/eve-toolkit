@@ -10,9 +10,10 @@ import { countOutstandingKillmailDays, fetchKillmails } from "../fetchers/killma
 import { fetchLpOffers } from "../fetchers/esi-lp.js";
 import { fetchPrices } from "../fetchers/esi-prices.js";
 import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty, readKvString } from "../lib/compute-generation.js";
-import { RefreshLockLostError, tryAcquireRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
+import { RefreshLockLostError, tryAcquireRefreshLock, withRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
 import { errorMessage } from "../lib/parse.js";
-import { importSde, refreshSde, type SdeRefreshResult } from "../fetchers/sde.js";
+import { importSde, refreshSde, runRecordedSdeRefresh, type SdeRefreshResult } from "../fetchers/sde.js";
+import { readSdeRefreshStatus, type SdeRefreshStatus } from "../lib/sde-refresh-status.js";
 import { purgeMissionsAgentsEdge } from "../lib/cloudflare-purge.js";
 import { createSchedulerLogger, runLoggedJob, type SchedulerLogger } from "./scheduler-log.js";
 import {
@@ -21,8 +22,10 @@ import {
   fetcherSchedule,
   lateStartLogThresholdMs,
   maintenanceSchedule,
+  sdeRefreshCatchUp,
   snapshotCatchUp,
   type CatchUpDecision,
+  type FetcherRunState,
   type MaintenanceJob,
   type ScheduledFetcher
 } from "./schedule.js";
@@ -188,6 +191,31 @@ export interface FetcherCatchUpRun {
 }
 
 /**
+ * Log a catch-up that found the lock of a due `job` held. When the holder is the job's own
+ * scheduled run (lock job `scheduler:<job>`, runScheduledJob), that run is still going and will
+ * settle what the catch-up found due: the line reads reason scheduled_run_in_progress, without
+ * `due`, so it does not read as a missed slot or a failure. The 12:25 catch-up meets the 12:17
+ * history run every day (schedule.ts). Any other holder (the startup warmup, a manual command) is
+ * logged as refresh_lock_busy with the due reason.
+ */
+function logCatchUpLockBusy(
+  logger: SchedulerLogger | undefined,
+  job: string,
+  decision: CatchUpDecision,
+  owner: RefreshLockOwner | null
+): void {
+  const scheduledRunInProgress = owner?.job === `scheduler:${job}`;
+  logger?.write({
+    component: "scheduler",
+    job: "fetcher-catch-up",
+    event: "catch_up_skip",
+    fetcher: job,
+    ...(scheduledRunInProgress ? { reason: "scheduled_run_in_progress" } : { reason: "refresh_lock_busy", due: decision.reason }),
+    lock_owner: publicLockOwner(owner)
+  });
+}
+
+/**
  * Hourly catch-up for the fetchers that run once a day (see schedule.ts for the rules). A due
  * fetcher runs under the same per-job lock as its scheduled run, so the two never overlap: if
  * the scheduled run is still going, the catch-up skips it. One fetcher failing does not stop
@@ -209,15 +237,7 @@ export async function runFetcherCatchUp(db: Db, options: FetcherCatchUpOptions):
       ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
     });
     if (!lock.acquired) {
-      options.logger?.write({
-        component: "scheduler",
-        job: "fetcher-catch-up",
-        event: "catch_up_skip",
-        fetcher: entry.job,
-        reason: "refresh_lock_busy",
-        due: decision.reason,
-        lock_owner: publicLockOwner(lock.owner)
-      });
+      logCatchUpLockBusy(options.logger, entry.job, decision, lock.owner);
       runs.push({ fetcher: entry.job, decision, outcome: "skipped-lock-busy" });
       continue;
     }
@@ -511,16 +531,65 @@ export interface SnapshotCatchUpOptions {
   lockHeartbeatMs?: number;
 }
 
-export interface SnapshotCatchUpOutcome {
+/** What the hourly catch-up did about a daily maintenance job (the backup, the SDE check). */
+export interface MaintenanceCatchUpOutcome {
   decision: CatchUpDecision;
   outcome: "not-due" | "ran" | "skipped-lock-busy";
 }
 
-function parseStatusTimestampMs(value: string | null, field: string): number | null {
+export type SnapshotCatchUpOutcome = MaintenanceCatchUpOutcome;
+
+function parseStatusTimestampMs(value: string | null, key: string, field: string): number | null {
   if (value === null) return null;
   const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) throw new Error(`backup_status.${field} is not a timestamp: ${value}`);
+  if (!Number.isFinite(ms)) throw new Error(`${key}.${field} is not a timestamp: ${value}`);
   return ms;
+}
+
+interface MaintenanceCatchUpLockOptions {
+  lockRoot: string;
+  logger?: SchedulerLogger;
+  lockHeartbeatMs?: number;
+}
+
+/**
+ * Run a due daily maintenance job from the hourly catch-up, under the job's own lock (the one its
+ * scheduled run takes, scheduler-<job>.lock), so the two never overlap. A lock taken over while
+ * the job ran fails it, as in runScheduledJob.
+ */
+async function runMaintenanceCatchUp(
+  job: "snapshot" | "sde-refresh",
+  decision: CatchUpDecision,
+  options: MaintenanceCatchUpLockOptions,
+  run: () => Promise<unknown>
+): Promise<MaintenanceCatchUpOutcome> {
+  if (!decision.due) return { decision, outcome: "not-due" };
+  const lockJob = `scheduler:${job}-catch-up`;
+  const lock = await tryAcquireRefreshLock({
+    job: lockJob,
+    // For sde-refresh this is sdeRefreshLockDir, which `npm run refresh-sde` also takes.
+    lockDir: jobLockDir(options.lockRoot, job),
+    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
+  });
+  if (!lock.acquired) {
+    logCatchUpLockBusy(options.logger, job, decision, lock.owner);
+    return { decision, outcome: "skipped-lock-busy" };
+  }
+  options.logger?.write({
+    component: "scheduler",
+    job: "fetcher-catch-up",
+    event: "catch_up_run",
+    fetcher: job,
+    due: decision.reason,
+    ...(decision.slot ? { slot: decision.slot } : {})
+  });
+  try {
+    await run();
+    if (lock.lock.lost) throw new RefreshLockLostError(lockJob);
+    return { decision, outcome: "ran" };
+  } finally {
+    lock.lock.release();
+  }
 }
 
 /**
@@ -535,46 +604,63 @@ export async function runSnapshotCatchUp(db: Db, dbPath: string, options: Snapsh
   const decision = catchUpDecision(
     snapshotCatchUp,
     {
-      lastSuccessMs: parseStatusTimestampMs(status?.last_success_at ?? null, "last_success_at"),
-      lastErrorMs: parseStatusTimestampMs(status?.last_error_at ?? null, "last_error_at"),
+      lastSuccessMs: parseStatusTimestampMs(status?.last_success_at ?? null, "backup_status", "last_success_at"),
+      lastErrorMs: parseStatusTimestampMs(status?.last_error_at ?? null, "backup_status", "last_error_at"),
       outstandingWork: 0
     },
     nowMs
   );
-  if (!decision.due) return { decision, outcome: "not-due" };
+  return runMaintenanceCatchUp("snapshot", decision, options, options.run ?? (() => runSnapshot(db, dbPath)));
+}
 
-  const lock = await tryAcquireRefreshLock({
-    job: "scheduler:snapshot-catch-up",
-    lockDir: jobLockDir(options.lockRoot, "snapshot"),
-    ...(options.lockHeartbeatMs === undefined ? {} : { heartbeatMs: options.lockHeartbeatMs })
-  });
-  if (!lock.acquired) {
-    options.logger?.write({
-      component: "scheduler",
-      job: "fetcher-catch-up",
-      event: "catch_up_skip",
-      fetcher: "snapshot",
-      reason: "refresh_lock_busy",
-      due: decision.reason,
-      lock_owner: publicLockOwner(lock.owner)
-    });
-    return { decision, outcome: "skipped-lock-busy" };
-  }
-  options.logger?.write({
-    component: "scheduler",
-    job: "fetcher-catch-up",
-    event: "catch_up_run",
-    fetcher: "snapshot",
-    due: decision.reason,
-    ...(decision.slot ? { slot: decision.slot } : {})
-  });
-  try {
-    await (options.run ?? (() => runSnapshot(db, dbPath)))();
-    if (lock.lock.lost) throw new RefreshLockLostError("scheduler:snapshot-catch-up");
-    return { decision, outcome: "ran" };
-  } finally {
-    lock.lock.release();
-  }
+/**
+ * SDE refresh failures that an hourly retry would repeat, so the catch-up leaves them to the next
+ * 12:03 slot: "import" (the archive was in hand and was refused, and a retry reads the same
+ * archive) and "check" (CCP's HEAD named a build older than the imported one; CCP changes what it
+ * publishes after downtime, and the 12:03 slot follows that). A "download" failure is retried
+ * hourly.
+ */
+const sdeRefreshStagesWaitingForSlot: ReadonlySet<SdeRefreshStatus["error_stage"]> = new Set<SdeRefreshStatus["error_stage"]>([
+  "import",
+  "check"
+]);
+
+/** The catch-up state of the SDE check from its kv sde_refresh_status record. */
+export function sdeRefreshRunState(status: SdeRefreshStatus | null): FetcherRunState {
+  return {
+    lastSuccessMs: parseStatusTimestampMs(status?.last_success_at ?? null, "sde_refresh_status", "last_success_at"),
+    lastErrorMs: parseStatusTimestampMs(status?.last_error_at ?? null, "sde_refresh_status", "last_error_at"),
+    outstandingWork: 0,
+    lastErrorWaitsForSlot: status !== null && sdeRefreshStagesWaitingForSlot.has(status.error_stage)
+  };
+}
+
+export interface SdeRefreshCatchUpOptions {
+  /** Directory holding the per-job scheduler locks (dataDir in production). */
+  lockRoot: string;
+  nowMs?: number;
+  logger?: SchedulerLogger;
+  /**
+   * The refresh to run when due: startScheduler passes runSdeRefreshJob with its hooks. It must
+   * record the attempt in kv sde_refresh_status (runRecordedSdeRefresh does).
+   */
+  run: () => Promise<unknown>;
+  /** Heartbeat interval of the sde-refresh lock (refresh-lock.ts default 30 s); tests shorten it. */
+  lockHeartbeatMs?: number;
+}
+
+/**
+ * Rerun the daily SDE check when no attempt was ever recorded (the first start of this version:
+ * one check within the hour, a HEAD only when the imported build is current), when the latest
+ * attempt could not reach CCP or download the archive, or when the 12:03 slot passed without a
+ * completed check. An attempt whose import was refused, or that found CCP naming an older build,
+ * waits for the next 12:03 slot (sdeRefreshRunState). Runs under the sde-refresh job's own lock,
+ * so it never overlaps the scheduled run or `npm run refresh-sde`.
+ */
+export async function runSdeRefreshCatchUp(db: Db, options: SdeRefreshCatchUpOptions): Promise<MaintenanceCatchUpOutcome> {
+  const nowMs = options.nowMs ?? Date.now();
+  const decision = catchUpDecision(sdeRefreshCatchUp, sdeRefreshRunState(readSdeRefreshStatus(db)), nowMs);
+  return runMaintenanceCatchUp("sde-refresh", decision, options, options.run);
 }
 
 export interface HourlyCatchUpOptions {
@@ -586,6 +672,8 @@ export interface HourlyCatchUpOptions {
   fetcherRunners?: FetcherCatchUpOptions["runners"];
   /** Replaces the real backup (tests). */
   snapshotRun?: SnapshotCatchUpOptions["run"];
+  /** The SDE refresh job (startScheduler: runSdeRefreshJob with its hooks); see SdeRefreshCatchUpOptions.run. */
+  sdeRefreshRun: SdeRefreshCatchUpOptions["run"];
   /** See FetcherCatchUpOptions.onFetcherRan. */
   onFetcherRan?: FetcherCatchUpOptions["onFetcherRan"];
 }
@@ -593,12 +681,14 @@ export interface HourlyCatchUpOptions {
 export interface HourlyCatchUpResult {
   fetchers: FetcherCatchUpRun[];
   snapshot: SnapshotCatchUpOutcome;
+  sdeRefresh: MaintenanceCatchUpOutcome;
 }
 
 /**
- * The hourly fetcher-catch-up job: the daily fetchers, then the daily backup. The backup
- * catch-up runs even when a fetcher catch-up threw (ESI down must not also stop backups); the
- * first error is rethrown once both have run, so scheduler.log records the run as failed.
+ * The hourly fetcher-catch-up job: the daily fetchers, then the daily backup, then the daily SDE
+ * check. Each part runs even when an earlier one threw (ESI down must not also stop backups);
+ * the first error is rethrown once all have run, so scheduler.log records the run as failed, and
+ * each later error is logged here as catch_up_failed so it is not lost.
  */
 export async function runHourlyCatchUp(db: Db, dbPath: string, options: HourlyCatchUpOptions): Promise<HourlyCatchUpResult> {
   const shared = {
@@ -606,35 +696,38 @@ export async function runHourlyCatchUp(db: Db, dbPath: string, options: HourlyCa
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.nowMs === undefined ? {} : { nowMs: options.nowMs })
   };
-  let fetcherError: { error: unknown } | null = null;
-  let fetchers: FetcherCatchUpRun[] = [];
-  try {
-    fetchers = await runFetcherCatchUp(db, {
+  const errors: unknown[] = [];
+  async function part<T>(name: string, run: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await run();
+    } catch (error) {
+      errors.push(error);
+      if (errors.length > 1) {
+        options.logger?.write({
+          component: "scheduler",
+          job: "fetcher-catch-up",
+          event: "catch_up_failed",
+          fetcher: name,
+          error: errorMessage(error)
+        });
+      }
+      return undefined;
+    }
+  }
+  const fetchers = await part("fetchers", () =>
+    runFetcherCatchUp(db, {
       ...shared,
       ...(options.fetcherRunners ? { runners: options.fetcherRunners } : {}),
       ...(options.onFetcherRan ? { onFetcherRan: options.onFetcherRan } : {})
-    });
-  } catch (error) {
-    fetcherError = { error };
-  }
-  let snapshot: SnapshotCatchUpOutcome;
-  try {
-    snapshot = await runSnapshotCatchUp(db, dbPath, { ...shared, ...(options.snapshotRun ? { run: options.snapshotRun } : {}) });
-  } catch (error) {
-    if (!fetcherError) throw error;
-    // Only the first error reaches scheduler.log as the run's failure; this one is logged here so
-    // a backup catch-up that failed for a reason backup_status does not record is not lost.
-    options.logger?.write({
-      component: "scheduler",
-      job: "fetcher-catch-up",
-      event: "catch_up_failed",
-      fetcher: "snapshot",
-      error: errorMessage(error)
-    });
-    throw fetcherError.error;
-  }
-  if (fetcherError) throw fetcherError.error;
-  return { fetchers, snapshot };
+    })
+  );
+  const snapshot = await part("snapshot", () =>
+    runSnapshotCatchUp(db, dbPath, { ...shared, ...(options.snapshotRun ? { run: options.snapshotRun } : {}) })
+  );
+  const sdeRefresh = await part("sde-refresh", () => runSdeRefreshCatchUp(db, { ...shared, run: options.sdeRefreshRun }));
+  if (errors.length > 0) throw errors[0];
+  // No part threw, so each returned its result.
+  return { fetchers: fetchers!, snapshot: snapshot!, sdeRefresh: sdeRefresh! };
 }
 
 /** node-cron's schedule(); a parameter of scheduleCron so tests can see the options a task gets. */
@@ -729,24 +822,65 @@ export async function runScheduledFetcher(
 }
 
 /**
- * The sde-refresh job. On import, mark the compute generation dirty so the debounced recompute
- * picks up new types/blueprints/corp data, report it (the market snapshot follows), and purge the
+ * The sde-refresh job, run at 12:03 and by the hourly catch-up. The attempt is recorded in kv
+ * sde_refresh_status (runRecordedSdeRefresh), which /api/health reports and the catch-up reads. On
+ * import, mark the compute generation dirty so the debounced recompute picks up new
+ * types/blueprints/corp data, report it (the market snapshot follows), and purge the
  * missions/agents edge (best-effort) so SDE-driven agent/mission changes go live without waiting
- * on the 24h backstop TTL. A cheap HEAD gates the ~100MB download; a missed or failed run is
- * caught by the next day's run.
+ * on the 24h backstop TTL. A cheap HEAD gates the ~100MB download.
  */
 export async function runSdeRefreshJob(
   db: Db,
   hooks: SchedulerHooks,
   refresh: (db: Db) => Promise<SdeRefreshResult> = refreshSde
 ): Promise<SdeRefreshResult> {
-  const result = await refresh(db);
+  const result = await runRecordedSdeRefresh(db, refresh);
   if (result.imported) {
     markComputeDirty(db, "sde-refresh");
     hooks.computeInputsChanged?.("sde-refresh");
     await purgeMissionsAgentsEdge(db, loadConfig().appUrl).catch(() => undefined);
   }
   return result;
+}
+
+/**
+ * The lock the 12:03 sde-refresh run, its hourly catch-up and `npm run refresh-sde` share: the
+ * job's scheduler lock, scheduler-sde-refresh.lock under `lockRoot` (dataDir in production).
+ */
+export function sdeRefreshLockDir(lockRoot: string): string {
+  return jobLockDir(lockRoot, "sde-refresh");
+}
+
+export interface CliSdeRefreshOptions {
+  /** Directory holding the sde-refresh lock (sdeRefreshLockDir): dataDir for `npm run refresh-sde`. */
+  lockRoot: string;
+  /** How long to wait for a scheduled or catch-up check that holds the lock before giving up. */
+  waitMs: number;
+  /** How often to retry the lock while waiting (refresh-lock.ts default otherwise). */
+  pollMs?: number;
+  /** Replaces the real refresh (tests). */
+  refresh?: (db: Db) => Promise<SdeRefreshResult>;
+}
+
+/**
+ * `npm run refresh-sde`: one SDE refresh, recorded in kv sde_refresh_status, under the sde-refresh
+ * job's own lock. Without it a manual run could overlap the 12:03 run or the hourly catch-up: both
+ * would download about 100 MB and import at once, and whichever finished last would write the kv
+ * record, so the loser of the two imports could leave sde_refresh_failed raised after the other
+ * one succeeded. It waits up to `waitMs` for a running check, then fails with
+ * RefreshLockBusyError naming the holder. While it holds the lock, the catch-up logs catch_up_skip
+ * with reason refresh_lock_busy.
+ */
+export async function runCliSdeRefresh(db: Db, options: CliSdeRefreshOptions): Promise<SdeRefreshResult> {
+  return withRefreshLock(
+    {
+      job: "manual:refresh-sde",
+      lockDir: sdeRefreshLockDir(options.lockRoot),
+      waitMs: options.waitMs,
+      ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs })
+    },
+    () => runRecordedSdeRefresh(db, options.refresh ?? refreshSde)
+  );
 }
 
 /** The killmail-retention job: prune, log the counts, and report a deletion (trending fits change). */
@@ -787,7 +921,11 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
       action: () => runDebouncedCompute(db, hooks.recompute ? { recomputeAndPersist: hooks.recompute } : {}),
       locked: false
     },
-    "fetcher-catch-up": { action: () => runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan }), locked: true },
+    "fetcher-catch-up": {
+      action: () =>
+        runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan, sdeRefreshRun: () => runSdeRefreshJob(db, hooks) }),
+      locked: true
+    },
     "killmail-retention": {
       action: () => runKillmailRetentionJob(db, logger, hooks, { signal: stopping.signal }),
       locked: true

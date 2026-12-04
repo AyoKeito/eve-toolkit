@@ -144,6 +144,103 @@ test("health flags a fetcher whose latest successful run skipped items", async (
   db.close();
 });
 
+test("health reports a failed SDE check as sde_refresh_failed until the next check succeeds", async () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const app = Fastify();
+  await registerHealthRoutes(app, db);
+  type SdePayload = {
+    issues: string[];
+    sde_refresh: { outcome: string; error_stage: string | null; last_error: string | null; latest_build: number | null } | null;
+  };
+  const health = async (): Promise<SdePayload> => (await app.inject("/api/health")).json() as SdePayload;
+  const success = {
+    last_attempt_at: "2026-12-03T12:03:00.012Z",
+    finished_at: "2026-12-03T12:03:00.412Z",
+    outcome: "current",
+    last_success_at: "2026-12-03T12:03:00.412Z",
+    last_error_at: null,
+    last_error: null,
+    error_stage: null,
+    latest_build: 3772124,
+    imported_build: 3772124,
+    duration_ms: 400
+  };
+  const setStatus = (status: Record<string, unknown>): void => {
+    db.prepare("INSERT INTO kv(key, value) VALUES('sde_refresh_status', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(
+      JSON.stringify(status)
+    );
+  };
+
+  // Before the first attempt (the first hourly catch-up after a deploy makes one).
+  const none = await health();
+  assert.equal(none.sde_refresh, null);
+  assert.ok(!none.issues.includes("sde_refresh_failed"));
+
+  setStatus({
+    ...success,
+    last_attempt_at: "2026-12-04T12:03:00.010Z",
+    finished_at: "2026-12-04T12:03:02.950Z",
+    outcome: "failed",
+    last_error_at: "2026-12-04T12:03:02.950Z",
+    last_error: "SDE archive /app/data/sde/eve-online-static-data-3790001-jsonl.zip: factions.jsonl has no rows",
+    error_stage: "import",
+    latest_build: 3790001
+  });
+  const failed = await health();
+  assert.ok(failed.issues.includes("sde_refresh_failed"));
+  assert.equal(failed.sde_refresh?.error_stage, "import");
+  assert.equal(failed.sde_refresh?.latest_build, 3790001);
+  assert.equal(failed.sde_refresh?.last_error, "SDE archive eve-online-static-data-3790001-jsonl.zip: factions.jsonl has no rows");
+
+  // A download failure names CCP's public URL: shown whole.
+  const downloadFailure = {
+    ...success,
+    last_attempt_at: "2026-12-04T13:25:00.010Z",
+    finished_at: "2026-12-04T13:25:31.200Z",
+    outcome: "failed",
+    last_error_at: "2026-12-04T13:25:31.200Z",
+    last_error:
+      "Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: terminated",
+    error_stage: "download",
+    latest_build: 3790001
+  };
+  setStatus(downloadFailure);
+  assert.equal(
+    (await health()).sde_refresh?.last_error,
+    "Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: terminated"
+  );
+
+  // SDE_JSONL_URL pointed at a mirror with credentials: the public endpoint shows neither the
+  // userinfo nor the query string, and keeps the text after the URL.
+  setStatus({
+    ...downloadFailure,
+    last_error:
+      "Failed to download SDE JSONL archive from https://reader:s3cret@mirror.example/sde/latest-jsonl.zip?token=abc123#part: HTTP 503 Service Unavailable"
+  });
+  assert.equal(
+    (await health()).sde_refresh?.last_error,
+    "Failed to download SDE JSONL archive from https://mirror.example/sde/latest-jsonl.zip: HTTP 503 Service Unavailable"
+  );
+
+  // A temporary file that cannot be written is a local fault (stage import): its path loses its
+  // directories.
+  setStatus({
+    ...downloadFailure,
+    last_error: "EACCES: permission denied, open '/app/data/sde/.sde-jsonl-1764854700010-9f3a1c2b7d8e.zip'",
+    error_stage: "import"
+  });
+  assert.equal((await health()).sde_refresh?.last_error, "EACCES: permission denied, open '.sde-jsonl-1764854700010-9f3a1c2b7d8e.zip'");
+
+  setStatus({ ...success, last_attempt_at: "2026-12-05T12:03:00.010Z", finished_at: "2026-12-05T12:03:03.000Z", outcome: "imported" });
+  const cleared = await health();
+  assert.ok(!cleared.issues.includes("sde_refresh_failed"));
+  assert.equal(cleared.sde_refresh?.outcome, "imported");
+
+  await app.close();
+  db.close();
+});
+
 test("health reports the daily backup and flags a failed or stale one", async () => {
   const db = new Database(":memory:");
   migrate(db);

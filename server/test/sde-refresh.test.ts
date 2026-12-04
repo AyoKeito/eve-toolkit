@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
-import { readImportedSdeBuild, refreshSde } from "../src/fetchers/sde.js";
+import { readImportedSdeBuild, refreshSde, SdeRefreshError } from "../src/fetchers/sde.js";
 import { latestRemoteBuildNumber, pruneCachedArchives } from "../src/fetchers/sde-archive.js";
 import { readSdeImportRecord, sdeImporterVersion } from "../src/lib/sde-import-record.js";
 
@@ -84,15 +84,18 @@ const SDE_MEMBERS = [
 // from build 3772124, without its descriptions and logos.
 const caldariStateRow = {"_key": 500001, "corporationID": 1000035, "iconID": 1439, "memberRaces": [1], "militiaCorporationID": 1000180, "name": {"de": "Caldari State", "en": "Caldari State"}, "sizeFactor": 5.0, "solarSystemID": 30000145, "uniqueName": true};
 
-function buildArchive(dir: string, build: number, typeId: number): string {
-  const entries: ZipEntry[] = [
+function archiveEntries(build: number, typeId: number, factions = `${JSON.stringify(caldariStateRow)}\n`): ZipEntry[] {
+  return [
     { name: "_sde.jsonl", content: `${JSON.stringify({ buildNumber: build, releaseDate: "2026-07-07T11:24:17Z" })}\n` },
     { name: "types.jsonl", content: `${JSON.stringify({ typeID: typeId, groupID: 25, name: { en: `Type ${typeId}` }, volume: 1, packagedVolume: 1 })}\n` },
-    { name: "factions.jsonl", content: `${JSON.stringify(caldariStateRow)}\n` },
+    { name: "factions.jsonl", content: factions },
     ...SDE_MEMBERS.map((name) => ({ name, content: "\n" }))
   ];
+}
+
+function buildArchive(dir: string, build: number, typeId: number): string {
   const archivePath = path.join(dir, `fixture-${build}.zip`);
-  fs.writeFileSync(archivePath, zipBuffer(entries));
+  fs.writeFileSync(archivePath, zipBuffer(archiveEntries(build, typeId)));
   return archivePath;
 }
 
@@ -240,6 +243,199 @@ test("refreshSde never replaces the imported build with an older archive on the 
       /latest SDE is build 3198772, older than the imported build 3271455/
     );
     assert.equal(readImportedSdeBuild(db), 3_271_455);
+  } finally {
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+// --- A retry after a failed refresh: stages, and no second download of the same build ---
+
+/** A database whose recorded import is build 333 by the current importer. */
+function importedDb(): Database.Database {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.prepare(`
+    INSERT INTO source_imports(source, build_number, release_date, archive_url, imported_at, metadata_json)
+    VALUES ('ccp-jsonl-sde', 333, '2026-07-07T11:24:17Z', 'https://x/eve-online-static-data-333-jsonl.zip', '2026-07-07T11:35:00Z', ?)
+  `).run(JSON.stringify({ buildNumber: 333, releaseDate: "2026-07-07T11:24:17Z", importerVersion: sdeImporterVersion }));
+  return db;
+}
+
+/** HEAD names build 444; a GET is answered by `get` (and counted). */
+function ccp(get: () => Response | Promise<Response>): { fetchImpl: typeof fetch; methods: string[] } {
+  const methods: string[] = [];
+  const fetchImpl = (async (_url: string, init?: RequestInit) => {
+    methods.push(init?.method ?? "GET");
+    if (init?.method === "HEAD") return { url: "https://x/eve-online-static-data-444-jsonl.zip", ok: true };
+    return get();
+  }) as unknown as typeof fetch;
+  return { fetchImpl, methods };
+}
+
+function tempCache(): { tempDir: string; cacheDir: string } {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-retry-"));
+  const cacheDir = path.join(tempDir, "cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  return { tempDir, cacheDir };
+}
+
+test("refreshSde imports a new build from the cache when an earlier attempt already downloaded it", async () => {
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  try {
+    // The archive an earlier attempt downloaded before its import failed, under downloadArchive's name.
+    fs.writeFileSync(path.join(cacheDir, "eve-online-static-data-444-jsonl.zip"), zipBuffer(archiveEntries(444, 6044)));
+    const { fetchImpl, methods } = ccp(() => {
+      throw new Error("test: build 444 is cached and must not be downloaded again");
+    });
+    const result = await refreshSde(db, { fetchImpl, cacheDir });
+    assert.deepEqual(methods, ["HEAD"]);
+    assert.equal(result.imported, true);
+    assert.equal(result.downloaded, false);
+    assert.equal(result.build, 444);
+    assert.equal(db.prepare("SELECT COUNT(*) FROM types WHERE type_id=6044").pluck().get(), 1);
+  } finally {
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshSde replaces a cached archive that no longer opens as its build with a fresh download", async () => {
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  const warn = console.warn;
+  const warnings: string[] = [];
+  console.warn = (line: string) => warnings.push(line);
+  try {
+    const cachedPath = path.join(cacheDir, "eve-online-static-data-444-jsonl.zip");
+    fs.writeFileSync(cachedPath, "not a zip");
+    const { fetchImpl, methods } = ccp(() => new Response(zipBuffer(archiveEntries(444, 6044)), { status: 200 }));
+    const result = await refreshSde(db, { fetchImpl, cacheDir });
+    assert.deepEqual(methods, ["HEAD", "GET"]);
+    assert.equal(result.downloaded, true);
+    assert.equal(result.build, 444);
+    assert.ok(fs.statSync(cachedPath).size > "not a zip".length, "the download took the broken file's place");
+    assert.match(warnings.join("\n"), /"event":"cached_archive_unreadable"/);
+  } finally {
+    console.warn = warn;
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshSde reports a failed download as the download stage and leaves no temporary file", async () => {
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  try {
+    const offline = ccp(() => {
+      throw new TypeError("fetch failed");
+    });
+    await assert.rejects(refreshSde(db, { fetchImpl: offline.fetchImpl, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      assert.equal(error.stage, "download");
+      assert.equal(error.latestBuild, 444);
+      assert.match(error.message, /^Failed to download SDE JSONL archive from .+: fetch failed$/);
+      return true;
+    });
+
+    const unavailable = ccp(() => new Response("busy", { status: 503, statusText: "Service Unavailable" }));
+    await assert.rejects(refreshSde(db, { fetchImpl: unavailable.fetchImpl, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      assert.equal(error.stage, "download");
+      assert.match(error.message, /HTTP 503 Service Unavailable$/);
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+    assert.equal(readImportedSdeBuild(db), 333);
+  } finally {
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshSde reports a cache directory it cannot write as the import stage, before any download", async (t) => {
+  if (process.getuid?.() === 0) {
+    t.skip("root can write to a read-only directory");
+    return;
+  }
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  try {
+    fs.chmodSync(cacheDir, 0o500);
+    const { fetchImpl, methods } = ccp(() => {
+      throw new Error("test: nothing may be downloaded into a directory that cannot be written");
+    });
+    await assert.rejects(refreshSde(db, { fetchImpl, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      // Not "download": that stage is retried every hour, and a local fault is not CCP's.
+      assert.equal(error.stage, "import");
+      assert.match(error.message, /^EACCES: permission denied, open /);
+      return true;
+    });
+    assert.deepEqual(methods, ["HEAD"]);
+    assert.equal(readImportedSdeBuild(db), 333);
+  } finally {
+    fs.chmodSync(cacheDir, 0o700);
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshSde fails a download whose connection drops mid-body instead of hanging", { timeout: 10_000 }, async () => {
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  try {
+    // The body delivers its first bytes, then the connection breaks (undici: "terminated").
+    const { fetchImpl } = ccp(() => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(zipBuffer(archiveEntries(444, 6044)).subarray(0, 64));
+          setTimeout(() => controller.error(new TypeError("terminated")), 10);
+        }
+      });
+      return new Response(body, { status: 200 });
+    });
+    await assert.rejects(refreshSde(db, { fetchImpl, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      assert.equal(error.stage, "download");
+      assert.match(error.message, /terminated$/);
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(cacheDir), [], "the partial file is removed");
+  } finally {
+    db.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("refreshSde reports an archive the importer refuses as the import stage, and keeps the archive for the next try", async () => {
+  const { tempDir, cacheDir } = tempCache();
+  const db = importedDb();
+  try {
+    // A format change the importer refuses: factions.jsonl without rows.
+    const { fetchImpl } = ccp(() => new Response(zipBuffer(archiveEntries(444, 6044, "\n")), { status: 200 }));
+    await assert.rejects(refreshSde(db, { fetchImpl, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      assert.equal(error.stage, "import");
+      assert.equal(error.latestBuild, 444);
+      assert.match(error.message, /factions\.jsonl has no rows/);
+      return true;
+    });
+    assert.equal(readImportedSdeBuild(db), 333);
+    assert.deepEqual(fs.readdirSync(cacheDir), ["eve-online-static-data-444-jsonl.zip"]);
+
+    // CCP names a build older than the imported one: the check stage, nothing downloaded.
+    const older = (async (_url: string, init?: RequestInit) => {
+      assert.equal(init?.method, "HEAD");
+      return { url: "https://x/eve-online-static-data-222-jsonl.zip", ok: true };
+    }) as unknown as typeof fetch;
+    await assert.rejects(refreshSde(db, { fetchImpl: older, cacheDir }), (error) => {
+      assert.ok(error instanceof SdeRefreshError);
+      assert.equal(error.stage, "check");
+      assert.equal(error.latestBuild, 222);
+      return true;
+    });
   } finally {
     db.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
