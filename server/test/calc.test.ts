@@ -6,7 +6,7 @@ import { effectiveRuns } from "../src/calc/budget.js";
 import { walkOrders } from "../src/calc/depth.js";
 import { feeRates } from "../src/calc/fees.js";
 import { estimateDaysToFill } from "../src/calc/fill.js";
-import { qualityFlags, suspicious } from "../src/calc/flags.js";
+import { countFlags, noSellOrdersFlag, qualityFlags, suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { leastRiskTier, riskAllowed, riskTierFromSecurity } from "../src/calc/risk.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -446,6 +446,60 @@ test("queue-aware slow fill counts the queue against the sell-side share of volu
   // (20000 + 1000) / 500 = 42 days
   const buried = qualityFlags({ ...base, queueAheadQty: 20_000 });
   assert.deepEqual(buried.filter((flag) => flag.code === "SLOW_FILL").map((flag) => flag.severity), ["strong"]);
+});
+
+test("an output listing with no price raises none of the sell-book flags; history and buy-side flags stay", () => {
+  // The output of a no-ask row: no sell order, so no sell_min, a thin and spiked bid, short history.
+  const noAsk = {
+    productQty: 10,
+    avgDailyVolume28d: 0.5,
+    historyDays: 5,
+    medianPrice28d: 1_000_000,
+    sellMin: null,
+    buyMax: 2_000_000,
+    sellOrderCount: 0,
+    sellTopQtyShare: null,
+    sellMinAtJita44: false,
+    queueAheadQty: 0
+  };
+  const codes = (flags: Array<{ code: string; severity: string }>) => flags.map((flag) => `${flag.code}:${flag.severity}`);
+  // Before, and still for a listing with a price: a queue-aware SLOW_FILL ((0 + 10) / 0.25 = 40 days),
+  // THIN_BOOK and OFF_HUB about a sell order that does not exist.
+  const priced = ["LOW_VOLUME:warn", "SLOW_FILL:strong", "THIN_BOOK:warn", "BUY_SPIKE:strong", "OFF_HUB:warn", "NO_HISTORY:warn"];
+  assert.deepEqual(codes(qualityFlags(noAsk)), priced);
+  assert.deepEqual(codes(qualityFlags({ ...noAsk, listingPriced: true })), priced);
+  assert.deepEqual(codes(qualityFlags({ ...noAsk, listingPriced: false })), ["LOW_VOLUME:warn", "BUY_SPIKE:strong", "NO_HISTORY:warn"]);
+
+  // The guard reads the listing, not sellMin: a saved sell book whose every level is invalid
+  // (price or quantity 0) has a sell_min and no listing price (no such type on the production copy,
+  // 2026-12-04). Arch Angel Nuclear M's live prices.
+  const nuclear = {
+    productQty: 5000,
+    avgDailyVolume28d: 21130,
+    historyDays: 28,
+    medianPrice28d: 3.3,
+    sellMin: 38.9,
+    buyMax: 3.44,
+    sellOrderCount: 1,
+    sellTopQtyShare: 1,
+    sellMinAtJita44: false,
+    queueAheadQty: 5000
+  };
+  assert.deepEqual(codes(qualityFlags(nuclear)), ["THIN_BOOK:warn", "WIDE_SPREAD:warn", "PRICE_SPIKE:strong", "OFF_HUB:warn"]);
+  assert.deepEqual(codes(qualityFlags({ ...nuclear, listingPriced: false })), []);
+});
+
+test("NO_SELL_ORDERS is one strong flag that makes a row suspicious on its own", () => {
+  assert.equal(noSellOrdersFlag([]), null);
+  const flag = noSellOrdersFlag(["output Republic Fleet 220mm Autocannon"]);
+  assert.deepEqual(flag, {
+    code: "NO_SELL_ORDERS",
+    severity: "strong",
+    message: "No sell orders and no contract ask for output Republic Fleet 220mm Autocannon: a sell-order listing has no price."
+  });
+  assert.ok(flag);
+  assert.deepEqual(countFlags([flag]), { warn: 0, strong: 1 });
+  assert.equal(suspicious([flag]), true);
 });
 
 test("days-to-fill estimator counts sell-book units at or below the list price", () => {

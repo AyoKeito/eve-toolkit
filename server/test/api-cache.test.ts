@@ -864,6 +864,86 @@ test("v11 bodies that name a grouped row by its lowest offer id are not served a
   db.close();
 });
 
+test("v12 bodies that flag a row with no sell orders THIN_BOOK and OFF_HUB are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  // Republic Fleet 220mm Autocannon, the live Jita book of 2026-12-04: bids, not one sell order.
+  db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_lp_store) VALUES (1000046, 'Republic Fleet', 'HIGHSEC', 'STANDARD', 1)").run();
+  db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (16051, 'Republic Fleet 220mm Autocannon', 10)").run();
+  db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1000046003709, 3709, 1000046, 21000, 8400000, 'now', '{}')"
+  ).run();
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1000046003709, 16051, 1)").run();
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (16051, NULL, 55300000, 0, 11, NULL, 0)
+  `).run();
+  db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (16051, 'buy', 0, 7470979799, 55300000, 1, 60003760, 30000142, 1)
+  `).run();
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (16051, 3.82142857142857, 96500000, 118800000, 12, 'now')
+  `).run();
+  recomputeAndPersist(db);
+  const generation = bumpComputeGeneration(db);
+  const query = { hideSuspicious: false, hideNoSecurity: false };
+  const key = responseCacheKey("/api/offers/top", canonicalOfferQuery({ ...query }));
+  // What a v12 server sent for this list: the row carried THIN_BOOK and OFF_HUB ("Cheapest sell
+  // order is not at Jita 4-4", about an order that does not exist).
+  const v12Etag = `W/"gen-${generation}-v12"`;
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    key,
+    generation,
+    Buffer.from(
+      JSON.stringify({
+        rows: [
+          {
+            rank: 1,
+            offer_id: 1000046003709,
+            offer_name: "Republic Fleet 220mm Autocannon",
+            product_value_patient: null,
+            is_suspicious: true,
+            flags: [
+              { code: "THIN_BOOK", severity: "warn", message: "Output Republic Fleet 220mm Autocannon: Sell book is concentrated in very few orders." },
+              { code: "OFF_HUB", severity: "warn", message: "Output Republic Fleet 220mm Autocannon: Cheapest sell order is not at Jita 4-4." }
+            ]
+          }
+        ]
+      })
+    ),
+    v12Etag
+  );
+
+  assert.equal(readMaterializedResponse(db, key), null);
+  assert.notEqual(computeGenerationEtag(generation), v12Etag);
+
+  // A browser revalidating the v12 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const url = "/api/offers/top?hideSuspicious=false&hideNoSecurity=false";
+  const listEtag = (await app.inject(url)).headers.etag;
+  assert.equal(typeof listEtag, "string");
+  const v12ListEtag = String(listEtag).replace(/-v\d+-/, "-v12-");
+  assert.notEqual(v12ListEtag, listEtag);
+  const response = await app.inject({ url, headers: { "if-none-match": v12ListEtag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v12 body gets the new one");
+  assert.equal(response.headers.etag, listEtag);
+  const rows = (response.json() as { rows: Array<{ offer_name: string; flags: Array<{ code: string; severity: string }> }> }).rows;
+  assert.deepEqual(
+    rows.map((row) => [row.offer_name, row.flags.map((flag) => `${flag.code}:${flag.severity}`)]),
+    [["Republic Fleet 220mm Autocannon", ["NO_SELL_ORDERS:strong"]]]
+  );
+
+  await app.close();
+  db.close();
+});
+
 test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");

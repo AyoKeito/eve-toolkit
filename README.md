@@ -294,6 +294,12 @@ only then deletes backups beyond `BACKUP_RETENTION_DAYS`. `/api/health` reports 
 under `backup`, with the issues `backup_failed`, `stale_backup` and `backup_rotation_failed` (the
 backup was written but old ones could not be deleted).
 
+`backup_failed`, `stale_backup`, `backup_rotation_failed` and `sde_refresh_failed` do not show on
+the LP page: none of them changes a number a visitor sees, so none of them turns the header chip
+to `Needs attention`.
+They set `/api/health` `status` to `degraded` and are listed in its `issues`, and the failures are
+in the logs; read them there.
+
 Hot prices cover the market types behind the first 100 rows of each of the eight materialized
 default sorts, the rows the leaderboard page loads (426 types on a production copy in December
 2026, capped at 500). The cold run reads the whole Forge order book in bulk pages; if a page
@@ -388,6 +394,10 @@ lock when another connection holds it.
   latest attempt failed, `compute_stale` while the leaderboard has waited more than 30 minutes for
   a recompute and none succeeded in that time), and the in-memory response caches' entries and
   bytes (`memory_caches`).
+  `status` is `degraded` while `issues` lists anything. `visitor_status` and `visitor_issues` are
+  the same without `backup_failed`, `stale_backup`, `backup_rotation_failed` and
+  `sde_refresh_failed`; the LP page's header chip reads them, so those four do not show on the page
+  and are read from `issues` and the logs. Any other issue counts as a data problem and shows.
   It reads a few indexed rows per request and scans no table.
 - `POST /api/refresh` — recomputes the leaderboard now and answers `{ "status": "ok", "rows": n }`
   once the result is published (about 5 to 8 s; other requests are served meanwhile). It answers
@@ -401,7 +411,12 @@ corporation or faction relaxes the discovery guardrails and returns that owner's
 Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
 warning flag. A row whose required input or build material has no Jita sell orders gets the strong
 `UNPRICED_INPUT` flag, shows its cost and profit as unknown instead of pricing that leg at 0, and
-is hidden with the other suspicious rows. Buy-order sales, required inputs and build materials walk
+is hidden with the other suspicious rows. An output with no sell order and no contract ask has no
+listing price: its sell-order value, net profit, ISK/LP and ROI are unknown, and the row gets the
+strong `NO_SELL_ORDERS` flag in place of `THIN_BOOK` and `OFF_HUB` and is hidden the same way. The
+output's `SLOW_FILL`, `WIDE_SPREAD` and `PRICE_SPIKE` rules stay off on such a row too, because
+there is no sell order for them to describe.
+Buy-order sales, required inputs and build materials walk
 the saved top 50 orders per type and side; a leg those orders do not cover gets the strong
 `INSUFFICIENT_DEPTH` flag. A sell-order listing walks nothing: every unit is valued at the cheapest
 ask, so it never raises that flag. Every row carries a queue-aware estimated fill time

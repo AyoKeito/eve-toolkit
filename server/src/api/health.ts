@@ -62,6 +62,23 @@ const requiredTables = ["corporations", "factions", "offers", "prices", "prices_
  */
 export const fitsTrendingMissingGraceS = 10 * 60;
 
+/**
+ * Issues only the operator can act on. None of them changes a number a visitor sees: a failed or
+ * late database backup, old backups that could not be deleted, and a failed SDE check (the imported
+ * build stays in use). They stay in `issues` and `status`, for the owner and any monitor, and in
+ * the logs. The LP page's header chip reads `visitor_status`, which leaves them out. Every other
+ * issue, including one added later, is a data problem and turns the chip on.
+ */
+export const operatorOnlyIssues = ["backup_failed", "stale_backup", "backup_rotation_failed", "sde_refresh_failed"] as const;
+export type OperatorOnlyIssue = (typeof operatorOnlyIssues)[number];
+
+const operatorOnlyIssueSet: ReadonlySet<string> = new Set(operatorOnlyIssues);
+
+/** The issues the LP page reports (`visitor_issues`): every issue that is not operator-only, in order. */
+export function visitorIssues(issues: readonly string[]): string[] {
+  return issues.filter((issue) => !operatorOnlyIssueSet.has(issue));
+}
+
 export interface HealthRouteOptions {
   /** Seconds this process has run; tests pin it. Default process.uptime. */
   uptimeS?: () => number;
@@ -162,19 +179,21 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
     if (backup) {
       const lastSuccessMs = backup.last_success_at === null ? null : Date.parse(backup.last_success_at);
       const lastErrorMs = backup.last_error_at === null ? null : Date.parse(backup.last_error_at);
-      if (lastErrorMs !== null && (lastSuccessMs === null || lastErrorMs > lastSuccessMs)) issues.push("backup_failed");
+      if (lastErrorMs !== null && (lastSuccessMs === null || lastErrorMs > lastSuccessMs)) {
+        issues.push("backup_failed" satisfies OperatorOnlyIssue);
+      }
       if (lastSuccessMs !== null && (!Number.isFinite(lastSuccessMs) || now - lastSuccessMs > backupMaxAgeMs)) {
-        issues.push("stale_backup");
+        issues.push("stale_backup" satisfies OperatorOnlyIssue);
       }
       // The backup was written, but old ones could not be deleted: backups/ grows until fixed.
-      if (backup.rotation_error !== null) issues.push("backup_rotation_failed");
+      if (backup.rotation_error !== null) issues.push("backup_rotation_failed" satisfies OperatorOnlyIssue);
     }
 
     // The latest SDE check (12:03 UTC, the hourly catch-up, or npm run refresh-sde) failed; the
     // imported build stays in use. null until the first attempt (the catch-up makes one within the
     // hour). `sde` below is the import itself, which this does not repeat.
     const sdeRefresh = readSdeRefreshStatus(db);
-    if (sdeRefresh?.outcome === "failed") issues.push("sde_refresh_failed");
+    if (sdeRefresh?.outcome === "failed") issues.push("sde_refresh_failed" satisfies OperatorOnlyIssue);
 
     // null until the first refresh finishes. A failed refresh leaves the previous result served.
     const fitsTrending = readFitsTrendingStatus(db);
@@ -186,9 +205,13 @@ export async function registerHealthRoutes(app: FastifyInstance, db: Db, options
       issues.push("fits_trending_missing");
     }
 
+    const dataIssues = visitorIssues(issues);
     return {
       status: issues.length > 0 ? "degraded" : "ok",
+      // For the LP page's header chip: data problems only (operatorOnlyIssues are left out).
+      visitor_status: dataIssues.length > 0 ? "degraded" : "ok",
       issues,
+      visitor_issues: dataIssues,
       fetcher_status: fetchers,
       db_size_mb: Number(dbSizeMb.toFixed(2)),
       last_full_compute: compute?.last_success_at ?? null,

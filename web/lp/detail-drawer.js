@@ -8,15 +8,14 @@ import { iconChip } from "./flags.js";
 // row into the grouped summary this renders.
 
 // A required input or build material with no sell orders: the row carries UNPRICED_INPUT, and the
-// chip's "?" opens that row of the flag table.
+// chip's "?" opens the flag table (#quality-flags), which has an UNPRICED_INPUT row.
 export const unpricedCostChip = { code: "UNPRICED_INPUT", severity: "strong", message: "No sell orders: cost unknown" };
-// An output with no ask: no row flag exists for it. The chip borrows the no-price icon of
-// UNPRICED_INPUT, and its "?" opens Depth Walking, which describes a listing with no value.
+// An output with no sell order and no contract ask: the row carries NO_SELL_ORDERS, and the chip's
+// "?" opens the flag table (#quality-flags), whose NO_SELL_ORDERS row links to Depth Walking.
 export const unpricedListingChip = {
-  code: "UNPRICED_INPUT",
+  code: "NO_SELL_ORDERS",
   severity: "strong",
-  message: "No sell orders: listing value unknown",
-  docAnchor: "depth-walking"
+  message: "No sell orders: listing value unknown"
 };
 
 function renderDetailList(group, renderItem, options = {}) {

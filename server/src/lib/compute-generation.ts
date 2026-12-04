@@ -35,7 +35,12 @@ import { prepareCached } from "./prepare-cache.js";
 // (production copy, 2026-12-04). The same deploy re-imports the SDE (importer version 4), which
 // drops the operation name from 190 station names, among them the HQ stations of 10 LP-store
 // corporations that rows carry as corp_station and the drawer shows as the HQ station.
-const responsePayloadVersion = 12;
+// Bumped 12 -> 13: an output with no sell order and no contract ask carries one strong
+// NO_SELL_ORDERS flag instead of THIN_BOOK and OFF_HUB ("Cheapest sell order is not at Jita 4-4",
+// about an order that does not exist), and no queue-aware SLOW_FILL. v12 bodies of lists and CSVs
+// with hideSuspicious=false and of /api/offers/:id carry the old flags on those rows (547 rows of
+// the default filters with hideSuspicious=false, production copy, 2026-12-04).
+const responsePayloadVersion = 13;
 
 export interface ComputeDirtyMarker {
   seq: number;

@@ -102,6 +102,10 @@ export interface OfferMetrics {
 export interface HealthPayload {
   status?: string;
   issues?: string[];
+  /** Data problems only (server api/health.ts operatorOnlyIssues are left out); the header chip reads this. */
+  visitor_status?: string;
+  /** The issues visitor_status counts, in the order of `issues`. */
+  visitor_issues?: string[];
   cloudflare_purge?: CloudflarePurgeRecord | null;
 }
 
@@ -298,6 +302,7 @@ export function cargoFlag(row: OfferRow | null | undefined): OfferFlag | null;
 export function summarizeDetailDrawer(row: OfferRow | null | undefined): DetailDrawerSummary | null;
 export function resolveCorpOption(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpOption | null;
 export function classifyHealth(health: HealthPayload | null | undefined): HealthClassification;
+export function healthStatusLineClass(classified: HealthClassification): "ok" | "bad" | "unknown";
 export function classifyCloudflarePurge(
   purge: CloudflarePurgeRecord | null | undefined,
   nowMs?: number

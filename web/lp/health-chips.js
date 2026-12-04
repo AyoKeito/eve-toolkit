@@ -4,6 +4,7 @@ import {
   classifyFetcherFreshness,
   classifyHealth,
   healthRefreshAction,
+  healthStatusLineClass,
   selectLatestFetcherStatus
 } from "./ui-model.js";
 import { ageLabel, refreshedLabel } from "./format.js";
@@ -46,6 +47,12 @@ export function loadHealth() {
     .then(
       (health) => {
         lastHealth = health;
+        const tone = classifyHealth(health).tone;
+        if (tone === "muted") {
+          console.warn("LP health response has no visitor_status; the health chip shows unavailable", health?.visitor_status);
+        } else if (tone === "bad" && namedVisitorIssues(health) === null) {
+          console.warn("LP health response is degraded but names no visitor_issues; the chip title says so", health?.visitor_issues);
+        }
       },
       (error) => {
         lastHealth = null;
@@ -112,7 +119,7 @@ function renderHealth(health) {
   const cold = fetchers.find((item) => item.name === "esi-prices-cold") ?? null;
   const price = selectLatestFetcherStatus(fetchers, ["esi-prices-hot", "esi-prices-cold"]);
   const lp = fetchers.find((item) => item.name === "esi-lp") ?? null;
-  if (statusLine) statusLine.className = health.status === "ok" ? "ok" : "bad";
+  if (statusLine) statusLine.className = healthStatusLineClass(classifyHealth(health));
   renderStalenessChips(health, { hot, cold, price, lp });
 }
 
@@ -137,11 +144,25 @@ function fetcherTitle(label, fetcher, cadence) {
   return `${label}: ${refreshedLabel(fetcher?.last_success)}; cadence ${cadence}.${error}`;
 }
 
-function healthTitle(health) {
-  const issues = Array.isArray(health?.issues) ? health.issues : [];
-  return issues.length
-    ? `Health issues: ${issues.join(", ")}`
-    : "All required fetchers are inside their freshness windows.";
+// The data issues /api/health names (visitor_issues), or null when it names none or the field is
+// not a list of strings.
+function namedVisitorIssues(health) {
+  const issues = health?.visitor_issues;
+  return Array.isArray(issues) && issues.length > 0 && issues.every((issue) => typeof issue === "string")
+    ? issues
+    : null;
+}
+
+// The overall chip's title, which follows the chip's state. It names data issues only
+// (visitor_issues): a failed backup or SDE check is for the owner, who reads it from /api/health
+// issues and the logs.
+function healthTitle(health, classified) {
+  if (classified.tone === "muted") return "/api/health did not say whether there are data problems (no visitor_status).";
+  if (classified.tone === "good") return "All required fetchers are inside their freshness windows.";
+  const issues = namedVisitorIssues(health);
+  return issues
+    ? `Data issues: ${issues.join(", ")}`
+    : "/api/health reported data problems without naming them (no visitor_issues).";
 }
 
 function renderPurgeChip(purge) {
@@ -184,7 +205,7 @@ function renderStalenessChips(health, statuses = {}) {
     "staleHealth",
     classified.label === "Healthy" ? "Updates OK" : classified.label,
     classified.tone,
-    healthTitle(health)
+    healthTitle(health, classified)
   );
   renderPurgeChip(health.cloudflare_purge ?? null);
 }

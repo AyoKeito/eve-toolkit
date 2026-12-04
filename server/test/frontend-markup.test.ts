@@ -913,6 +913,15 @@ test("flag codes stay in sync across calc, frontend labels, and methodology", ()
   }
 });
 
+test("NO_SELL_ORDERS shows as a red 'No sell orders' chip with the no-price icon", () => {
+  const namesBlock = flagsJs.match(/const flagNames = \{([\s\S]*?)\};/)?.[1] ?? "";
+  const iconsBlock = flagsJs.match(/const flagIcons = \{([\s\S]*?)\};/)?.[1] ?? "";
+  assert.match(namesBlock, /^\s*NO_SELL_ORDERS: "No sell orders",$/m);
+  // The icon of UNPRICED_INPUT and of the drawer's no-ask line: a struck-out price tag.
+  assert.match(iconsBlock, /^\s*NO_SELL_ORDERS: "tag-off",$/m);
+  assert.match(aboutHtml, /<span class="chip flag strong" aria-hidden="true"><svg class="chip-icon" viewBox="0 0 24 24"><path d="M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9Z" \/><path d="M7\.5 7\.5h\.01" \/><path d="M3 3l18 18" \/><\/svg><\/span><code>NO_SELL_ORDERS<\/code>/);
+});
+
 test("health status starts unknown and the page keeps the health chips refreshing", () => {
   const styleCss = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
   assert.match(html, /<p id="statusLine" class="unknown">/);

@@ -15,6 +15,7 @@ const flagIcons = {
   NO_HISTORY: "clock",
   INSUFFICIENT_DEPTH: "layers",
   UNPRICED_INPUT: "tag-off",
+  NO_SELL_ORDERS: "tag-off",
   CONTRACT_PRICED: "file-signature",
   NICHE_DEMAND: "gauge",
   VANITY: "sparkles",
@@ -36,6 +37,7 @@ const flagNames = {
   NO_HISTORY: "No market history",
   INSUFFICIENT_DEPTH: "Insufficient depth",
   UNPRICED_INPUT: "Input has no sell orders",
+  NO_SELL_ORDERS: "No sell orders",
   CONTRACT_PRICED: "Contract priced",
   NICHE_DEMAND: "Niche demand",
   VANITY: "Vanity or cosmetic product",
@@ -79,10 +81,9 @@ function iconNode(name, className = "chip-icon") {
   return svg;
 }
 
-// The methodology section a chip's "?" opens. A drawer chip that is not a row flag names its own
-// section in docAnchor; risk chips open the risk section; every other code its row in the flag table.
+// The methodology section a chip's "?" opens: risk chips open the risk section, every other code
+// the flag table.
 export function flagDocHref(flag) {
-  if (flag?.docAnchor) return `/lp/about.html#${flag.docAnchor}`;
   const code = flag?.code || "RISK_UNKNOWN";
   return code.startsWith("RISK_") ? "/lp/about.html#risk-and-access" : "/lp/about.html#quality-flags";
 }

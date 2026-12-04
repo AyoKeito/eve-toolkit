@@ -20,6 +20,7 @@ import {
   effectiveLpPerHour,
   formatDailyVolume,
   healthRefreshAction,
+  healthStatusLineClass,
   initiallyExpandedKey,
   matchOwnerSearch,
   offerIskPerLp,
@@ -183,10 +184,25 @@ test("cargoFlag marks heavy and very heavy rows by packaged volume", () => {
   });
 });
 
-test("classifyHealth maps health payloads to rail display tones", () => {
-  assert.deepEqual(classifyHealth({ status: "ok" }), { label: "Healthy", tone: "good" });
-  assert.deepEqual(classifyHealth({ status: "degraded" }), { label: "Needs attention", tone: "bad" });
+test("classifyHealth reads visitor_status, so a backup or SDE check issue alone does not turn the chip, and a body without it is unavailable", () => {
+  assert.deepEqual(classifyHealth({ status: "ok", issues: [], visitor_status: "ok", visitor_issues: [] }), { label: "Healthy", tone: "good" });
+  // A failed backup only: /api/health status is degraded, the page's chip is not. Before: Needs attention.
+  assert.deepEqual(classifyHealth({ status: "degraded", issues: ["backup_failed"], visitor_status: "ok", visitor_issues: [] }), {
+    label: "Healthy",
+    tone: "good"
+  });
+  assert.deepEqual(
+    classifyHealth({ status: "degraded", issues: ["stale_fetcher:esi-prices-hot"], visitor_status: "degraded", visitor_issues: ["stale_fetcher:esi-prices-hot"] }),
+    { label: "Needs attention", tone: "bad" }
+  );
+  // An older server's body has no visitor_status: unavailable, never healthy. Before: Healthy for status "ok".
+  assert.deepEqual(classifyHealth({ status: "ok", issues: [] }), { label: "Unavailable", tone: "muted" });
+  assert.deepEqual(classifyHealth({ status: "degraded", issues: ["backup_failed"] }), { label: "Unavailable", tone: "muted" });
+  assert.deepEqual(classifyHealth({ visitor_status: "unknown-value" }), { label: "Unavailable", tone: "muted" });
   assert.deepEqual(classifyHealth(null), { label: "Unavailable", tone: "muted" });
+  assert.equal(healthStatusLineClass(classifyHealth({ visitor_status: "ok" })), "ok");
+  assert.equal(healthStatusLineClass(classifyHealth({ visitor_status: "degraded" })), "bad");
+  assert.equal(healthStatusLineClass(classifyHealth({ status: "ok" })), "unknown");
 });
 
 test("classifyCloudflarePurge maps purge records to edge chip tones", () => {
@@ -407,19 +423,27 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
   assert.equal(fillEstimateText(fullRow(null)), "Est. patient fill: n/a (no sell orders, no market history)");
 });
 
-test("the no-ask chip on a product opens Depth Walking, and a cost leg's chip the UNPRICED_INPUT row", async () => {
+test("the no-ask chip on a product is the NO_SELL_ORDERS row flag and opens the flag table, like a cost leg's UNPRICED_INPUT chip", async () => {
   const drawer = await importWebModule("web/lp/detail-drawer.js");
   const flags = await importWebModule("web/lp/flags.js");
   const flagDocHref = flags.flagDocHref as (flag: unknown) => string;
-  // An output with no ask is no row flag, so its chip does not point at the flag table.
-  assert.equal(flagDocHref(drawer.unpricedListingChip), "/lp/about.html#depth-walking");
+  // Before: an UNPRICED_INPUT chip whose "?" opened Depth Walking, since no row flag existed.
+  assert.deepEqual(drawer.unpricedListingChip, { code: "NO_SELL_ORDERS", severity: "strong", message: "No sell orders: listing value unknown" });
+  assert.equal(flagDocHref(drawer.unpricedListingChip), "/lp/about.html#quality-flags");
   assert.equal(flagDocHref(drawer.unpricedCostChip), "/lp/about.html#quality-flags");
   assert.equal(flagDocHref({ code: "INSUFFICIENT_DEPTH", severity: "strong" }), "/lp/about.html#quality-flags");
   assert.equal(flagDocHref({ code: "RISK_LOWSEC", severity: "warn" }), "/lp/about.html#risk-and-access");
-  // The section the chip opens describes the no-ask case.
+  // The chip opens the top of the flag table; its NO_SELL_ORDERS row describes the no-ask case and
+  // links to Depth Walking.
   const about = loadHtml(fs.readFileSync(path.resolve("web/lp/about.html"), "utf8"));
+  const row = about("#quality-flags ~ table tr").filter((_index, element) => about(element).find("td code").first().text() === "NO_SELL_ORDERS");
+  assert.equal(row.length, 1);
+  assert.match(row.find('td[data-label="Rule"]').text(), /^An output has no sell order and no contract ask, so a sell-order listing has no price/);
+  assert.equal(row.find('td[data-label="Rule"] a').attr("href"), "#depth-walking");
+  assert.equal(row.find('td[data-label="Severity"]').text(), "Strong");
   const depthWalking = about("#depth-walking").nextUntil("h2").text();
   assert.match(depthWalking, /A product with no sell order and no contract ask at all has no listing value/);
+  assert.match(depthWalking, /Such a row carries the strong NO_SELL_ORDERS flag and is hidden while Hide suspicious is on\./);
 });
 
 test("resolveCorpOption resolves exact visible corporation names", () => {
@@ -1301,10 +1325,13 @@ interface FakeElement {
 }
 
 test("health chips refresh while the page stays open and show unavailable after a failed refresh", async (t) => {
-  // The real /api/health payload from the reference database.
+  // The real /api/health payload from the reference database, with the visitor fields this
+  // version adds (both issues are data problems).
   const healthBody = {
     status: "degraded",
+    visitor_status: "degraded",
     issues: ["stale_fetcher:esi-prices-hot", "stale_fetcher:esi-prices-cold"],
+    visitor_issues: ["stale_fetcher:esi-prices-hot", "stale_fetcher:esi-prices-cold"],
     fetcher_status: [
       { name: "esi-history", last_success: "2026-12-03T11:37:11.076Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
       { name: "esi-lp", last_success: "2026-12-03T11:10:25.559Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
@@ -1441,6 +1468,59 @@ test("health chips refresh while the page stays open and show unavailable after 
   assert.match(String((warn.mock.calls[2]?.arguments[1] as Error | undefined)?.message), /no answer within 15 s/);
   // The answered requests cleared their timers: none of them was aborted.
   assert.deepEqual(signals.slice(0, 6).map((signal) => signal?.aborted), [false, false, false, false, false, false]);
+
+  const answerWith = (body: unknown) => () => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  // A failed backup alone: /api/health is degraded, the page is not. Before: Needs attention, and
+  // the title listed backup_failed.
+  answers.push(answerWith({ ...healthBody, status: "degraded", visitor_status: "ok", issues: ["backup_failed"], visitor_issues: [] }));
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 8);
+  assert.equal(chip("staleHealth").textContent, "Updates OK");
+  assert.equal(chip("staleHealth").dataset.tone, "good");
+  assert.equal(chip("statusLine").className, "ok");
+  assert.equal(chip("staleHealth").title, "All required fetchers are inside their freshness windows.");
+
+  // Data issues beside an SDE check issue: the title names the data issues only.
+  answers.push(answerWith({ ...healthBody, issues: [...healthBody.issues, "sde_refresh_failed"] }));
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 9);
+  assert.equal(chip("staleHealth").textContent, "Needs attention");
+  assert.equal(chip("staleHealth").title, "Data issues: stale_fetcher:esi-prices-hot, stale_fetcher:esi-prices-cold");
+  assert.equal(chip("statusLine").className, "bad");
+
+  // An older server's body has no visitor_status: the overall chip and the status dot read
+  // unavailable, never OK, and the console says why; the fetcher chips still render.
+  const { visitor_status: _visitorStatus, visitor_issues: _visitorIssues, ...olderBody } = healthBody;
+  answers.push(answerWith({ ...olderBody, status: "ok", issues: [] }));
+  t.mock.timers.tick(5 * 60_000);
+  await flush();
+  assert.equal(requested.length, 10);
+  assert.equal(chip("staleHealth").textContent, "Unavailable");
+  assert.equal(chip("staleHealth").dataset.tone, "muted");
+  assert.equal(chip("statusLine").className, "unknown");
+  assert.match(chip("stalePrices").textContent, /^Prices hot \d+m \/ cold \d+m$/);
+  assert.equal(warn.mock.callCount(), 4);
+  assert.match(String(warn.mock.calls[3]?.arguments[0]), /no visitor_status/);
+
+  // A degraded body that names no data issue (visitor_issues missing, then empty): the title says
+  // the names are missing and the console says why. Before: "All required fetchers are inside
+  // their freshness windows." beside Needs attention.
+  for (const [index, visitorIssues] of [undefined, []].entries()) {
+    answers.push(
+      answerWith({ ...olderBody, visitor_status: "degraded", ...(visitorIssues === undefined ? {} : { visitor_issues: visitorIssues }) })
+    );
+    t.mock.timers.tick(5 * 60_000);
+    await flush();
+    assert.equal(requested.length, 11 + index);
+    assert.equal(chip("staleHealth").textContent, "Needs attention");
+    assert.equal(chip("staleHealth").dataset.tone, "bad");
+    assert.equal(chip("staleHealth").title, "/api/health reported data problems without naming them (no visitor_issues).");
+    assert.equal(chip("statusLine").className, "bad");
+    assert.equal(warn.mock.callCount(), 5 + index);
+    assert.match(String(warn.mock.calls[4 + index]?.arguments[0]), /names no visitor_issues/);
+  }
 });
 
 // A Web Storage stand-in with a quota in UTF-16 code units of key + value, the way

@@ -459,11 +459,22 @@ export function initiallyExpandedKey(rows, userKey) {
   return list.length > 0 ? offerRowKey(list[0]) : null;
 }
 
+// The header health state from /api/health visitor_status, which counts data problems only (a
+// failed backup or SDE check is left out on the server, api/health.ts operatorOnlyIssues). A body
+// without a known visitor_status (an older server, a malformed answer) is unavailable, like a
+// failed request, and never healthy.
 export function classifyHealth(health) {
-  if (!health) return { label: "Unavailable", tone: "muted" };
-  return health.status === "ok"
-    ? { label: "Healthy", tone: "good" }
-    : { label: "Needs attention", tone: "bad" };
+  if (health?.visitor_status === "ok") return { label: "Healthy", tone: "good" };
+  if (health?.visitor_status === "degraded") return { label: "Needs attention", tone: "bad" };
+  return { label: "Unavailable", tone: "muted" };
+}
+
+// The class of the header status dot for a classifyHealth result: "ok", "bad", or "unknown"
+// (no green dot) while the state is unavailable.
+export function healthStatusLineClass(classified) {
+  if (classified.tone === "good") return "ok";
+  if (classified.tone === "bad") return "bad";
+  return "unknown";
 }
 
 const cloudflarePurgeFreshnessMs = 2 * 60 * 60 * 1000;

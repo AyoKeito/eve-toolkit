@@ -14,6 +14,7 @@ export interface QualityFlag {
     | "NO_HISTORY"
     | "INSUFFICIENT_DEPTH"
     | "UNPRICED_INPUT"
+    | "NO_SELL_ORDERS"
     | "CONTRACT_PRICED"
     | "NICHE_DEMAND";
   severity: FlagSeverity;
@@ -37,6 +38,15 @@ export interface FlagInputs {
    * volume. Cost legs leave it unset and keep the plain quantity-vs-volume rule.
    */
   queueAheadQty?: number | null;
+  /**
+   * Output leg only: false when the output's sell-order listing has no price, because the output
+   * has no sell order and no contract ask (offer-calc passes the result that makes the listing
+   * value null). The rules about the sell book and the listing (SLOW_FILL, THIN_BOOK, WIDE_SPREAD,
+   * PRICE_SPIKE, OFF_HUB) then stay off, since there is no sell order for them to describe; the
+   * row's NO_SELL_ORDERS flag (noSellOrdersFlag) says why. LOW_VOLUME, NO_HISTORY and BUY_SPIKE
+   * read the history and the buy side and still apply. Cost legs leave it unset.
+   */
+  listingPriced?: boolean;
 }
 
 // liquidity floor: a unit threshold alone misflags expensive items (20 implants/day
@@ -51,6 +61,8 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
   const flags: QualityFlag[] = [];
   const avgVolume = inputs.avgDailyVolume28d ?? 0;
   const medianPrice = inputs.medianPrice28d ?? 0;
+  // An output listing with no price has no sell order for the sell-book rules to describe.
+  const sellBookRules = inputs.listingPriced !== false;
 
   if (avgVolume < lowVolumeUnitThreshold && avgVolume * medianPrice < lowVolumeIskThreshold) {
     flags.push({
@@ -66,7 +78,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     : avgVolume > 0
       ? inputs.productQty / avgVolume
       : null;
-  if (fillDays !== null && fillDays > slowFillWarnDays) {
+  if (sellBookRules && fillDays !== null && fillDays > slowFillWarnDays) {
     const strong = fillDays > slowFillStrongDays;
     flags.push({
       code: "SLOW_FILL",
@@ -81,7 +93,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     });
   }
 
-  if (inputs.sellOrderCount <= 2 || (inputs.sellTopQtyShare ?? 0) > 0.8) {
+  if (sellBookRules && (inputs.sellOrderCount <= 2 || (inputs.sellTopQtyShare ?? 0) > 0.8)) {
     flags.push({
       code: "THIN_BOOK",
       severity: "warn",
@@ -89,7 +101,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     });
   }
 
-  if ((inputs.buyMax ?? 0) > 0 && (inputs.sellMin ?? 0) > 0) {
+  if (sellBookRules && (inputs.buyMax ?? 0) > 0 && (inputs.sellMin ?? 0) > 0) {
     const spread = ((inputs.sellMin ?? 0) - (inputs.buyMax ?? 0)) / (inputs.buyMax ?? 1);
     if (spread > 0.5) {
       flags.push({
@@ -100,7 +112,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     }
   }
 
-  if ((inputs.sellMin ?? 0) > 0 && medianPrice > 0 && (inputs.sellMin ?? 0) > 2 * medianPrice) {
+  if (sellBookRules && (inputs.sellMin ?? 0) > 0 && medianPrice > 0 && (inputs.sellMin ?? 0) > 2 * medianPrice) {
     flags.push({
       code: "PRICE_SPIKE",
       severity: "strong",
@@ -118,7 +130,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     });
   }
 
-  if (!inputs.sellMinAtJita44) {
+  if (sellBookRules && !inputs.sellMinAtJita44) {
     flags.push({
       code: "OFF_HUB",
       severity: "warn",
@@ -164,6 +176,22 @@ export function unpricedInputFlag(unpricedLegs: string[]): QualityFlag | null {
     code: "UNPRICED_INPUT",
     severity: "strong",
     message: `No sell orders for ${unpricedLegs.join(", ")}: the row's cost and profit are unknown.`
+  };
+}
+
+/**
+ * An output with no sell order and no contract ask has no listing price, so its sell-order value
+ * and everything built on it are unknown. `unlistedOutputs` names those outputs; offer-calc builds
+ * it from the same listing values that make product_value_patient null, so the flag is raised
+ * exactly when that value is unknown. Strong, so such rows are hidden with the other suspicious
+ * rows. It takes the place of THIN_BOOK and OFF_HUB on that output (FlagInputs.listingPriced).
+ */
+export function noSellOrdersFlag(unlistedOutputs: string[]): QualityFlag | null {
+  if (unlistedOutputs.length === 0) return null;
+  return {
+    code: "NO_SELL_ORDERS",
+    severity: "strong",
+    message: `No sell orders and no contract ask for ${unlistedOutputs.join(", ")}: a sell-order listing has no price.`
   };
 }
 

@@ -13,7 +13,7 @@ import {
   relistDiscount,
   type FillEstimate
 } from "./fill.js";
-import { insufficientDepthFlag, qualityFlags, unpricedInputFlag, type QualityFlag } from "./flags.js";
+import { insufficientDepthFlag, noSellOrdersFlag, qualityFlags, unpricedInputFlag, type QualityFlag } from "./flags.js";
 import { jobInstallationCost, resolveFacility, type Facility } from "./job-cost.js";
 import { getBlueprintRecipe, type BlueprintRecipe, type MaterialLine } from "./manufacture.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "./risk.js";
@@ -427,12 +427,21 @@ function legsCost(lines: BreakdownLine[]): number | null {
   return total;
 }
 
+/** The output leg's sell-order listing, for its market-quality flags. */
+interface OutputListing {
+  /** Sell-book units already listed at the listing price. */
+  queueAheadQty: number;
+  /** False when the output has no sell order and no contract ask, so the listing has no price. */
+  priced: boolean;
+}
+
+/** Market-quality flags of one leg. `listing` is set for the output leg only (FlagInputs). */
 function lineQualityFlags(
   db: Db,
   line: BreakdownLine,
   label: string,
   memo: OfferCalcMemo,
-  queueAheadQty: number | null = null
+  listing: OutputListing | null = null
 ): QualityFlag[] {
   const price = getPrice(db, line.type_id, memo);
   const history = getHistory(db, line.type_id, memo);
@@ -446,7 +455,8 @@ function lineQualityFlags(
     sellOrderCount: price?.sell_order_count ?? 0,
     sellTopQtyShare: price?.sell_top_qty_share ?? null,
     sellMinAtJita44: price?.sell_min_at_jita_44 === 1,
-    queueAheadQty
+    queueAheadQty: listing?.queueAheadQty ?? null,
+    listingPriced: listing?.priced
   }).map((flag) => ({ ...flag, message: `${label} ${line.name}: ${flag.message}` }));
 }
 
@@ -942,18 +952,20 @@ export function calculateOffer(
   // the normal tax + broker model.
   let listedValue = 0;
   let contractValuePatient = 0;
-  let unvaluedListing = false;
+  // Outputs with no sell order and no contract ask: their listing has no price. This one list makes
+  // the patient value unknown and raises NO_SELL_ORDERS below, so the two cannot disagree.
+  const unlistedTargets: ListingTarget[] = [];
   for (const target of patientTargets) {
     const value = target.walk.total_value;
     if (value === null) {
-      unvaluedListing = true;
+      unlistedTargets.push(target);
       continue;
     }
     listedValue += value;
     if (memo.contractPricedBooks.has(target.type_id)) contractValuePatient += value;
   }
   // An output with no ask at all cannot be valued as a listing: the patient value is unknown, not 0.
-  const productValuePatient = unvaluedListing ? null : listedValue;
+  const productValuePatient = unlistedTargets.length > 0 ? null : listedValue;
   const lpCost = offer.lp_cost * runs;
 
   // Selling into buy orders is always a market transaction and pays sales tax.
@@ -1034,13 +1046,20 @@ export function calculateOffer(
   }
   const depthFlag = insufficientDepthFlag(shortLegs);
   const unpricedFlag = unpricedInputFlag(unpricedLegs);
+  // Every output whose listing has no price is named; only the primary output gets the per-leg
+  // market flags, and it drops the sell-book ones when its own listing is among them.
+  const noSellFlag = noSellOrdersFlag(unlistedTargets.map((target) => `output ${target.name}`));
+  const primaryListing: OutputListing | null = primaryPatient
+    ? { queueAheadQty: fill.queueAhead, priced: !unlistedTargets.includes(primaryPatient) }
+    : null;
   // Which cost legs are large enough to flag is judged against the capital that is priced:
   // with an unpriced leg that is the other legs' cost (never shown as the row's cost).
   const pricedCapital = capitalRequired ?? iskCost + jobCost + walkedCost(inputLines) + walkedCost(buildLines);
 
   const flags = [
+    ...(noSellFlag ? [noSellFlag] : []),
     ...(primaryTarget && !contractPriced(primaryTarget)
-      ? lineQualityFlags(db, primaryTarget, "Output", memo, fill.queueAhead)
+      ? lineQualityFlags(db, primaryTarget, "Output", memo, primaryListing)
       : []),
     ...(depthFlag ? [depthFlag] : []),
     ...(unpricedFlag ? [unpricedFlag] : []),

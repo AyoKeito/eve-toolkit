@@ -4,7 +4,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { migrate, recordFetcherFailure, recordFetcherSuccess } from "../src/db.js";
-import { fitsTrendingMissingGraceS, registerHealthRoutes } from "../src/api/health.js";
+import { fitsTrendingMissingGraceS, operatorOnlyIssues, registerHealthRoutes, visitorIssues } from "../src/api/health.js";
 import { markComputeDirty } from "../src/lib/compute-generation.js";
 import { computeStaleAfterMs, writeComputeStatus } from "../src/lib/compute-status.js";
 import { trendingWindowKeys } from "../src/calc/trending-fits.js";
@@ -462,4 +462,120 @@ test("health scans no table that grows with the data: every statement finds its 
 test("health: the methodology page explains the backup_rotation_failed issue", () => {
   const about = fs.readFileSync("web/lp/about.html", "utf8");
   assert.match(about, /<code>backup_rotation_failed<\/code> means the backup was written but old backups could not be deleted/);
+});
+
+test("the operator-only issues are exactly the backup and SDE check issues; any other issue, a new one included, is a data problem", () => {
+  assert.deepEqual(operatorOnlyIssues, ["backup_failed", "stale_backup", "backup_rotation_failed", "sde_refresh_failed"]);
+  assert.deepEqual(
+    visitorIssues(["fetcher_failed:esi-prices-hot", "backup_failed", "issue_added_later", "stale_backup", "backup_rotation_failed", "sde_refresh_failed"]),
+    ["fetcher_failed:esi-prices-hot", "issue_added_later"]
+  );
+});
+
+/**
+ * A database /api/health reports nothing for: the four required fetchers ran just now and every
+ * required table has a row (shapes of the production copy, 2026-12-04).
+ */
+function healthyDb(): Database.Database {
+  const db = new Database(":memory:");
+  migrate(db);
+  for (const name of ["esi-history", "esi-lp", "esi-prices-cold", "esi-prices-hot"]) recordFetcherSuccess(db, name);
+  db.prepare("INSERT INTO factions(faction_id, name) VALUES (500001, 'Caldari State')").run();
+  db.prepare("INSERT INTO corporations(corp_id, name, faction_id, has_lp_store) VALUES (1000035, 'Caldari Navy', 500001, 1)").run();
+  db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1000035003709, 3709, 1000035, 21000, 8400000, '2026-12-04T12:09:00.000Z', '{}')"
+  ).run();
+  db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (16051, 'Republic Fleet 220mm Autocannon', 10)").run();
+  db.prepare(
+    "INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44) VALUES (16051, NULL, 55300000, 0, 11, NULL, 0)"
+  ).run();
+  db.prepare(
+    "INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44) VALUES (16051, 'buy', 0, 7470979799, 55300000, 1, 60003760, 30000142, 1)"
+  ).run();
+  db.prepare(
+    "INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at) VALUES (16051, 3.82142857142857, 96500000, 118800000, 12, '2026-12-04T11:20:00.013Z')"
+  ).run();
+  db.prepare("INSERT INTO calc(offer_id, corp_id, offer_name, computed_at) VALUES (1000035003709, 1000035, 'Republic Fleet 220mm Autocannon', '2026-12-04T12:30:00.000Z')").run();
+  return db;
+}
+
+test("visitor_status counts data problems only: each backup or SDE check issue alone leaves it ok while status is degraded", async () => {
+  const db = healthyDb();
+  const app = Fastify();
+  // Inside the trending-fits grace period, so a missing window is not reported.
+  await registerHealthRoutes(app, db, { uptimeS: () => 0 });
+  type Payload = { status: string; issues: string[]; visitor_status: string; visitor_issues: string[] };
+  const health = async (): Promise<Pick<Payload, keyof Payload>> => {
+    const { status, issues, visitor_status, visitor_issues } = (await app.inject("/api/health")).json() as Payload;
+    return { status, issues, visitor_status, visitor_issues };
+  };
+  const setKv = (key: string, value: Record<string, unknown>): void => {
+    db.prepare("INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, JSON.stringify(value));
+  };
+  const reset = (): void => {
+    db.prepare("DELETE FROM kv WHERE key IN ('backup_status', 'sde_refresh_status', 'cloudflare_purge_last')").run();
+  };
+  const hoursAgo = (hours: number): string => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+  const goodBackup = {
+    last_attempt_at: hoursAgo(3),
+    last_success_at: hoursAgo(3),
+    last_error_at: null,
+    last_error: null,
+    path: "/app/backups/lp-2026-12-04.db",
+    bytes: 698_351_616,
+    duration_ms: 2650,
+    rotation_error: null
+  };
+  const failedSdeCheck = {
+    last_attempt_at: hoursAgo(1),
+    finished_at: hoursAgo(1),
+    outcome: "failed",
+    last_success_at: hoursAgo(25),
+    last_error_at: hoursAgo(1),
+    last_error: "Failed to download SDE JSONL archive from https://developers.eveonline.com/static-data/eve-online-static-data-latest-jsonl.zip: terminated",
+    error_stage: "download",
+    latest_build: 3772124,
+    imported_build: 3772124,
+    duration_ms: 31_200
+  };
+  const failedPurge = { status: "error", status_code: 400, error: "Invalid API Token", reason: null, at: hoursAgo(1) };
+
+  assert.deepEqual(await health(), { status: "ok", issues: [], visitor_status: "ok", visitor_issues: [] });
+
+  const operatorOnly: Array<[string, () => void]> = [
+    ["backup_failed", () => setKv("backup_status", { ...goodBackup, last_attempt_at: hoursAgo(1), last_error_at: hoursAgo(1), last_error: "database or disk is full" })],
+    ["stale_backup", () => setKv("backup_status", { ...goodBackup, last_attempt_at: hoursAgo(30), last_success_at: hoursAgo(30) })],
+    ["backup_rotation_failed", () => setKv("backup_status", { ...goodBackup, rotation_error: "EACCES: permission denied" })],
+    ["sde_refresh_failed", () => setKv("sde_refresh_status", failedSdeCheck)]
+  ];
+  for (const [issue, raise] of operatorOnly) {
+    reset();
+    raise();
+    // Before: no visitor_status; the page read status and showed Needs attention.
+    assert.deepEqual(await health(), { status: "degraded", issues: [issue], visitor_status: "ok", visitor_issues: [] }, issue);
+  }
+
+  // A data problem alone.
+  reset();
+  setKv("cloudflare_purge_last", failedPurge);
+  assert.deepEqual(await health(), {
+    status: "degraded",
+    issues: ["cloudflare_purge_failed"],
+    visitor_status: "degraded",
+    visitor_issues: ["cloudflare_purge_failed"]
+  });
+
+  // Both: the data problem decides, and only it is listed for the page.
+  setKv("backup_status", { ...goodBackup, last_attempt_at: hoursAgo(1), last_error_at: hoursAgo(1), last_error: "database or disk is full" });
+  setKv("sde_refresh_status", failedSdeCheck);
+  recordFetcherFailure(db, "esi-prices-hot", new Error("ESI 504 Gateway Timeout"));
+  assert.deepEqual(await health(), {
+    status: "degraded",
+    issues: ["fetcher_failed:esi-prices-hot", "cloudflare_purge_failed", "backup_failed", "sde_refresh_failed"],
+    visitor_status: "degraded",
+    visitor_issues: ["fetcher_failed:esi-prices-hot", "cloudflare_purge_failed"]
+  });
+
+  await app.close();
+  db.close();
 });

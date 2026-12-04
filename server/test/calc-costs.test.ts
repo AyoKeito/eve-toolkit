@@ -355,12 +355,9 @@ test("a sell-order listing past the saved depth is valued at the cheapest ask, r
   db.close();
 });
 
-test("an output with no sell orders has no listing value: unknown, not 0, and not a depth shortfall", () => {
-  const db = new Database(":memory:");
-  migrate(db);
-  seedCorp(db);
+/** Republic Fleet 220mm Autocannon, the live Jita book of 2026-12-04: bids, not one sell order, so no sell_min either. */
+function seedNoAskOutput(db: Db): void {
   seedType(db, 16_051, "Republic Fleet 220mm Autocannon");
-  // The live Jita book of 2026-12-04: bids, not one sell order, so no sell_min either.
   db.prepare(`
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
     VALUES (16051, NULL, 55300000, 0, 11, NULL, 0)
@@ -375,6 +372,39 @@ test("an output with no sell orders has no listing value: unknown, not 0, and no
     INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
     VALUES (16051, 3.82142857142857, 96500000, 118800000, 12, 'now')
   `).run();
+}
+
+/**
+ * Arch Angel Nuclear M, the live book of 2026-12-04 (production copy): one sell order of 5,000 at
+ * 38.9 ISK outside Jita 4-4 (station 60014935), bids at Jita 4-4 from 3.44 down, 28 days of history.
+ */
+function seedOneOffHubAsk(db: Db): void {
+  seedType(db, 19_996, "Arch Angel Nuclear M");
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (19996, 38.9, 3.44, 1, 6, 1.0, 0)
+  `).run();
+  const book = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (19996, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  book.run("sell", 0, 7420609694, 38.9, 5000, 60014935, 30000145, 0);
+  book.run("buy", 0, 7480227220, 3.44, 28_600, 60003760, 30000142, 1);
+  book.run("buy", 1, 7484489833, 3.43, 75_000, 60003760, 30000142, 1);
+  book.run("buy", 2, 7482166569, 3.41, 28_000, 60003760, 30000142, 1);
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (19996, 21130, 3.3, 20.97, 28, 'now')
+  `).run();
+}
+
+const flagCodes = (row: { flags: Array<{ code: string }> }): string[] => row.flags.map((flag) => flag.code);
+
+test("an output with no sell orders has no listing value: unknown, not 0, and not a depth shortfall", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedNoAskOutput(db);
   const offerId = seedOffer(db, 3709, 21_000, 8_400_000, 16_051);
 
   const row = calculateOffer(db, offerId, allRows);
@@ -393,11 +423,15 @@ test("an output with no sell orders has no listing value: unknown, not 0, and no
   // No ask to queue behind and no listing price, so no fill estimate.
   assert.equal(row.days_to_fill, null);
   assert.equal(row.fill_queue_ahead, 0);
-  // The empty sell book still makes the row suspicious: two warn flags.
-  assert.deepEqual(
-    row.flags.map((flag) => flag.code),
-    ["THIN_BOOK", "OFF_HUB"]
-  );
+  // One strong flag says why. Before: THIN_BOOK and OFF_HUB ("Cheapest sell order is not at Jita
+  // 4-4", about an order that does not exist), suspicious only through the two-warn rule.
+  assert.deepEqual(row.flags, [
+    {
+      code: "NO_SELL_ORDERS",
+      severity: "strong",
+      message: "No sell orders and no contract ask for output Republic Fleet 220mm Autocannon: a sell-order listing has no price."
+    }
+  ]);
   assert.equal(suspicious(row.flags), true);
 
   const drawer = summarizeOfferCalc(row).detail_summary;
@@ -411,6 +445,149 @@ test("an output with no sell orders has no listing value: unknown, not 0, and no
   });
   assert.equal(drawer.products.totalCost, null);
   assert.equal(drawer.sourceOrders.total, 0);
+
+  db.close();
+});
+
+test("NO_SELL_ORDERS is raised exactly when the listing value is unknown; a listed output keeps its sell-book flags", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  // Seeds the corporation; its (sell) variant sells the Caracal Navy Issue Blueprint at a contract ask.
+  const contractOfferId = seedUnpricedBuildMaterialOffer(db);
+  seedNoAskOutput(db);
+  seedOneOffHubAsk(db);
+  const noAskOfferId = seedOffer(db, 3709, 21_000, 8_400_000, 16_051);
+  // The live offer (Archangels 1000124003867) also needs 5,000 Nuclear M, left out here.
+  const offHubOfferId = seedOffer(db, 3867, 1200, 1_200_000, 19_996);
+  db.prepare("UPDATE offer_products SET quantity=5000 WHERE offer_id=?").run(offHubOfferId);
+
+  const noAsk = calculateOffer(db, noAskOfferId, allRows);
+  const offHub = calculateOffer(db, offHubOfferId, allRows);
+  const contract = calculateOffer(db, contractOfferId + SELL_VARIANT_OFFSET, { ...allRows, bpc: "sell" });
+  assert.ok(noAsk && offHub && contract);
+  for (const row of [noAsk, offHub, contract]) {
+    const unknown = row.product_value_patient === null;
+    assert.equal(unknown, row.sales_targets.some((target) => target.walk.ask === null), row.offer_name);
+    assert.equal(flagCodes(row).includes("NO_SELL_ORDERS"), unknown, row.offer_name);
+  }
+  assert.equal(noAsk.product_value_patient, null);
+
+  // One sell order, outside Jita 4-4: the order exists, so THIN_BOOK and OFF_HUB describe it as before.
+  assert.equal(offHub.product_value_patient, 5000 * 38.9);
+  assert.deepEqual(flagCodes(offHub), ["THIN_BOOK", "WIDE_SPREAD", "PRICE_SPIKE", "OFF_HUB"]);
+  assert.equal(offHub.flags[3]?.message, "Output Arch Angel Nuclear M: Cheapest sell order is not at Jita 4-4.");
+
+  // A contract-priced output has an ask and gets no market flags of its own, before and after:
+  // only the contract notes.
+  assert.notEqual(contract.product_value_patient, null);
+  assert.deepEqual(
+    contract.flags.filter((flag) => flag.message.startsWith("Output ")).map((flag) => flag.code),
+    ["CONTRACT_PRICED"]
+  );
+
+  db.close();
+});
+
+/** Arch Angel Proton L, the live book of 2026-12-04 (production copy): bids at Jita 4-4, no sell order. */
+function seedNoAskProtonL(db: Db): void {
+  seedType(db, 20_725, "Arch Angel Proton L");
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (20725, NULL, 5.64, 0, 9, NULL, 0)
+  `).run();
+  db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (20725, 'buy', 0, 7447403863, 5.64, 1414531, 60003760, 30000142, 1)
+  `).run();
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (20725, 22529.3571428571, 5.43, 58.69, 28, 'now')
+  `).run();
+}
+
+test("with several outputs, NO_SELL_ORDERS names each output without an ask and only the primary's own ask decides its sell-book flags", () => {
+  // No live offer has more than one product (production copy, 2026-12-04); offer_products allows it.
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedNoAskOutput(db);
+  seedOneOffHubAsk(db);
+  seedNoAskProtonL(db);
+  const twoProducts = (esiOfferId: number, typeIds: [number, number]): number => {
+    const offerId = seedOffer(db, esiOfferId, 1200, 1_200_000, typeIds[0]);
+    db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 1)").run(offerId, typeIds[1]);
+    return offerId;
+  };
+
+  // Outputs are ordered by type id, so the first id is the primary output.
+  const listedPrimary = calculateOffer(db, twoProducts(9001, [19_996, 20_725]), allRows);
+  const unlistedPrimary = calculateOffer(db, twoProducts(9002, [16_051, 19_996]), allRows);
+  const bothUnlisted = calculateOffer(db, twoProducts(9003, [16_051, 20_725]), allRows);
+  assert.ok(listedPrimary && unlistedPrimary && bothUnlisted);
+
+  // The primary output has its one off-hub sell order and keeps the flags about it; the second
+  // output has no ask, so the listing value is unknown and the row says which output lacks one.
+  assert.equal(listedPrimary.product_value_patient, null);
+  assert.deepEqual(flagCodes(listedPrimary), ["NO_SELL_ORDERS", "THIN_BOOK", "WIDE_SPREAD", "PRICE_SPIKE", "OFF_HUB"]);
+  assert.equal(
+    listedPrimary.flags[0]?.message,
+    "No sell orders and no contract ask for output Arch Angel Proton L: a sell-order listing has no price."
+  );
+  // The primary output has no ask: its sell-book flags stay off. The second output gets no per-leg
+  // flags, with or without an ask, as before.
+  assert.deepEqual(flagCodes(unlistedPrimary), ["NO_SELL_ORDERS"]);
+  assert.match(unlistedPrimary.flags[0]?.message ?? "", /for output Republic Fleet 220mm Autocannon:/);
+  // One flag for the row, naming both.
+  assert.deepEqual(flagCodes(bothUnlisted), ["NO_SELL_ORDERS"]);
+  assert.equal(
+    bothUnlisted.flags[0]?.message,
+    "No sell orders and no contract ask for output Republic Fleet 220mm Autocannon, output Arch Angel Proton L: a sell-order listing has no price."
+  );
+
+  db.close();
+});
+
+test("a row with no sell orders is stored with one strong flag, stays hidden by default, and the Jita-only filter still drops it", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedNoAskOutput(db);
+  seedType(db, 72_811, "Federation Navy Comet");
+  seedDeepMarket(db, 72_811, 60_000_000, 55_000_000);
+  // 12 ships at the cheapest Jita ask, so a listing does not queue behind 100,000 (SLOW_FILL).
+  db.prepare("UPDATE prices_book SET qty=12 WHERE type_id=72811 AND side='sell'").run();
+  const noAskOfferId = seedOffer(db, 3709, 21_000, 8_400_000, 16_051);
+  const jitaOfferId = seedOffer(db, 3001, 10_000, 1_000_000, 72_811);
+  recomputeAndPersist(db);
+
+  // Before: warn_flag_count 2 (THIN_BOOK, OFF_HUB), strong_flag_count 0, is_suspicious 1.
+  const stored = db.prepare("SELECT warn_flag_count, strong_flag_count, is_suspicious, flags_json FROM calc WHERE offer_id=?").get(noAskOfferId) as {
+    warn_flag_count: number;
+    strong_flag_count: number;
+    is_suspicious: number;
+    flags_json: string;
+  };
+  assert.deepEqual(
+    { ...stored, flags_json: (JSON.parse(stored.flags_json) as Array<{ code: string }>).map((flag) => flag.code) },
+    { warn_flag_count: 0, strong_flag_count: 1, is_suspicious: 1, flags_json: ["NO_SELL_ORDERS"] }
+  );
+
+  const guarded = { hideNoSecurity: false, hideSuspicious: true };
+  assert.deepEqual(listOfferCalcs(db, guarded).map((row) => row.offer_id), [jitaOfferId]);
+  const shown = listOfferCalcs(db, { ...guarded, hideSuspicious: false });
+  assert.deepEqual(shown.map((row) => row.offer_id).sort(), [noAskOfferId, jitaOfferId].sort());
+  const noAsk = shown.find((row) => row.offer_id === noAskOfferId);
+  assert.ok(noAsk);
+  assert.deepEqual(flagCodes(noAsk), ["NO_SELL_ORDERS"]);
+
+  // Jita-priced only reads where each leg's cheapest sell order is, not OFF_HUB: the row lost OFF_HUB
+  // and is still dropped, on the cached and the live path.
+  for (const extra of [{}, { runs: 1 }]) {
+    assert.deepEqual(
+      listOfferCalcs(db, { ...guarded, ...extra, hideSuspicious: false, jita44Only: true }).map((row) => row.offer_id),
+      [jitaOfferId]
+    );
+  }
 
   db.close();
 });
