@@ -1,5 +1,5 @@
 import type { feeRates, FeeParams } from "./fees.js";
-import type { WalkResult } from "./depth.js";
+import type { ListingValue, WalkResult } from "./depth.js";
 import type { QualityFlag } from "./flags.js";
 import type { RiskTier } from "./risk.js";
 
@@ -77,10 +77,24 @@ export interface BreakdownLine {
   walk: WalkResult;
 }
 
-export interface SalesTarget extends BreakdownLine {
+/** What a row sells: the output type and units, and the LP-store product they come from. */
+export interface TargetItem {
+  type_id: number;
+  name: string;
+  quantity: number;
   source_type_id: number;
   source_name: string;
   is_bpc: boolean;
+}
+
+/** An output sold into buy orders: the walk consumes bids. */
+export interface SalesTarget extends TargetItem {
+  walk: WalkResult;
+}
+
+/** An output listed on sell orders: every unit at the cheapest ask, nothing consumed. */
+export interface ListingTarget extends TargetItem {
+  walk: ListingValue;
 }
 
 export interface StoreOption {
@@ -116,12 +130,15 @@ export interface OfferCalc {
   is_vanity: boolean;
   products: OfferItem[];
   required_items: OfferItem[];
-  sales_targets: SalesTarget[];
+  /** The sell-order (patient) listing of each output. */
+  sales_targets: ListingTarget[];
+  /** The buy-order (instant) sale of each output. */
   instant_targets: SalesTarget[];
   input_lines: BreakdownLine[];
   build_lines: BreakdownLine[];
   product_value_instant: number;
-  product_value_patient: number;
+  /** Sum of quantity x cheapest ask over the outputs; null when an output has no ask at all. */
+  product_value_patient: number | null;
   /** Null when a required input has no sell orders (its cost is unknown, not 0). */
   input_cost: number | null;
   /** Null when a build material has no sell orders. */
@@ -132,7 +149,7 @@ export interface OfferCalc {
   /** Null when no instant channel exists (contract-priced outputs have no bid book) or
    * when a cost leg has no sell orders. */
   net_profit_instant: number | null;
-  /** Null when a cost leg has no sell orders. */
+  /** Null when a cost leg has no sell orders or an output has no ask. */
   net_profit_patient: number | null;
   isk_per_lp: number | null;
   isk_per_lp_instant: number | null;
@@ -144,7 +161,7 @@ export interface OfferCalc {
   days_of_supply: number | null;
   /** Estimated days for a patient listing of the primary output to fill (queue-aware). */
   days_to_fill: number | null;
-  /** Sell-book units listed at or below the patient walk's average price for the primary output. */
+  /** Sell-book units listed at or below the cheapest ask (the listing price) of the primary output. */
   fill_queue_ahead: number | null;
   avg_daily_volume_28d: number | null;
   cargo_m3: number;
@@ -188,8 +205,12 @@ export interface SummaryLine {
   avgPrice: number | null;
   locationId?: number | null;
   insufficientDepth: boolean;
-  /** Required input or build material with no sell orders: value and price unknown. */
+  /** A line with no sell orders: value and price unknown. A required input or build material
+   * cannot be bought, and an output listing has no ask to be valued at. */
   unpriced?: true;
+  /** A source line of a sell-order listing: `quantity` units valued at the cheapest ask
+   * (avgPrice), read from the order at locationId. No order is consumed. */
+  listing?: true;
 }
 
 export interface SummaryGroup {
@@ -292,7 +313,7 @@ export function lineSignature(lines: BreakdownLine[]): string[] {
     .sort((a, b) => a.localeCompare(b));
 }
 
-export function targetSignature(lines: SalesTarget[]): string[] {
+export function targetSignature(lines: TargetItem[]): string[] {
   return lines
     .map((line) => `${line.source_type_id}:${line.type_id}:${line.quantity}:${line.is_bpc ? 1 : 0}`)
     .sort((a, b) => a.localeCompare(b));

@@ -31,10 +31,10 @@ export interface FlagInputs {
   sellTopQtyShare: number | null;
   sellMinAtJita44: boolean;
   /**
-   * Sell-book units listed at or below the leg's walked list price. Set only
-   * for the output leg, where SLOW_FILL becomes queue-aware: the queue plus
-   * the own quantity fills at the sell-side share (theta) of daily volume.
-   * Cost legs leave it unset and keep the plain quantity-vs-volume rule.
+   * Sell-book units listed at or below the output's listing price, the cheapest
+   * ask. Set only for the output leg, where SLOW_FILL becomes queue-aware: the
+   * queue plus the own quantity fills at the sell-side share (theta) of daily
+   * volume. Cost legs leave it unset and keep the plain quantity-vs-volume rule.
    */
   queueAheadQty?: number | null;
 }
@@ -139,9 +139,10 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
 
 /**
  * Row-level depth flag. `shortLegs` names every priced leg whose walk ran past the
- * persisted levels (output buy or sell walk, required input, build material). It is a
- * row flag, not an output-leg flag, so a short cost leg or patient walk raises it even
- * when the output's buy-order walk is deep enough, and on contract-priced rows too.
+ * persisted levels (the output's buy-order sale, a required input, a build material). It is
+ * a row flag, not an output-leg flag, so a short cost leg raises it even when the output's
+ * buy-order walk is deep enough, and on contract-priced rows too. A sell-order listing is
+ * valued at the cheapest ask and walks nothing, so it is never a short leg.
  */
 export function insufficientDepthFlag(shortLegs: string[]): QualityFlag | null {
   if (shortLegs.length === 0) return null;

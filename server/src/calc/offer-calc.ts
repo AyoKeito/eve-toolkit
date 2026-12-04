@@ -2,7 +2,7 @@ import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { effectiveRuns } from "./budget.js";
 import { freshContractPrice, getContractPrice } from "./contract-prices.js";
-import { walkCost, walkOrders, type OrderLevel } from "./depth.js";
+import { listingValue, walkCost, walkOrders, type OrderLevel } from "./depth.js";
 import type { MarketSnapshot } from "./market-snapshot.js";
 import { feeRates } from "./fees.js";
 import {
@@ -25,6 +25,7 @@ import {
   valuationBasis,
   type Basis,
   type BreakdownLine,
+  type ListingTarget,
   type LpSourceTier,
   type OfferCalc,
   type OfferItem,
@@ -328,7 +329,7 @@ function getContractPriceMemo(db: Db, typeId: number, memo: OfferCalcMemo): Cont
   return value;
 }
 
-// Callers (walkOrders, estimateDaysToFill) only read the returned rows — none
+// Callers (walkOrders, listingValue, estimateDaysToFill) only read the returned rows — none
 // mutates the array or its row objects — so a single memoized array is shared
 // safely across the ~8-9 getBook calls per offer without a defensive copy.
 function getBook(db: Db, typeId: number, side: "sell" | "buy", memo: OfferCalcMemo): OrderLevel[] {
@@ -788,6 +789,53 @@ function summaryLine(line: BreakdownLine): SummaryLine {
   };
 }
 
+/** An output listing line: quantity at the cheapest ask; an output with no ask shows no value instead of 0. */
+function listingSummaryLine(target: ListingTarget): SummaryLine {
+  const line: SummaryLine = {
+    name: target.name,
+    quantity: target.quantity,
+    totalValue: target.walk.total_value,
+    avgPrice: target.walk.avg_price,
+    insufficientDepth: false
+  };
+  return target.walk.ask === null ? { ...line, unpriced: true } : line;
+}
+
+/** The drawer's source lines: the buy orders a buy-order sale consumes, or the ask each listing is valued at. */
+function sourceOrderLines(row: OfferCalc, basis: Basis): SummaryLine[] {
+  const lines: SummaryLine[] = [];
+  if (basis === "instantSell") {
+    for (const target of row.instant_targets) {
+      for (const order of target.walk.orders) {
+        if (order.is_phantom) continue;
+        lines.push({
+          name: target.name,
+          quantity: order.consumed_qty,
+          totalValue: order.consumed_qty * order.price,
+          avgPrice: order.price,
+          locationId: order.location_id,
+          insufficientDepth: false
+        });
+      }
+    }
+    return lines;
+  }
+  for (const target of row.sales_targets) {
+    const { ask, total_value: totalValue } = target.walk;
+    if (ask === null) continue;
+    lines.push({
+      name: target.name,
+      quantity: target.quantity,
+      totalValue,
+      avgPrice: ask.price,
+      locationId: ask.location_id ?? null,
+      insufficientDepth: false,
+      listing: true
+    });
+  }
+  return lines;
+}
+
 /** A required input or build material line: an unpriced leg shows no value instead of 0. */
 function costSummaryLine(line: BreakdownLine): SummaryLine {
   if (!unpricedCostLeg(line)) return summaryLine(line);
@@ -812,21 +860,9 @@ function summaryGroup(lines: SummaryLine[], limit: number): SummaryGroup {
 // ---------------------------------------------------------------------------
 
 export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell"): OfferSummary {
-  const displayTargets = basis === "instantSell" ? row.instant_targets : row.sales_targets;
-  const sourceOrders: SummaryLine[] = [];
-  for (const target of displayTargets) {
-    for (const order of target.walk.orders) {
-      if (order.is_phantom) continue;
-      sourceOrders.push({
-        name: target.name,
-        quantity: order.consumed_qty,
-        totalValue: order.consumed_qty * order.price,
-        avgPrice: order.price,
-        locationId: order.location_id,
-        insufficientDepth: false
-      });
-    }
-  }
+  const productLines =
+    basis === "instantSell" ? row.instant_targets.map(summaryLine) : row.sales_targets.map(listingSummaryLine);
+  const sourceOrders = sourceOrderLines(row, basis);
 
   const {
     products: _products,
@@ -856,7 +892,7 @@ export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell")
         storeCount: row.store_count ?? row.store_options?.length ?? 1,
         storeNames: (row.store_options ?? [storeOption(row)]).map((store) => store.corp_name).join(", ")
       },
-      products: summaryGroup(displayTargets.map(summaryLine), 2),
+      products: summaryGroup(productLines, 2),
       requiredItems: summaryGroup(row.input_lines.map(costSummaryLine), 3),
       buildMaterials: summaryGroup(row.build_lines.map(costSummaryLine), row.build_lines.length),
       sourceOrders: summaryGroup(sourceOrders, 4)
@@ -892,15 +928,32 @@ export function calculateOffer(
   const { targets, inputLines, buildLines, iskCost, inputCost, buildCost, jobCost, capitalRequired, valid } =
     costLegsForRuns(db, offer, products, requiredItems, memo, facility, variant, runs);
   if (!valid) return null;
-  // A seller lists against the ask book: the quantity past its listed depth is priced at
-  // the cheapest listed ask, not at the deepest (possibly troll) one.
-  const patientTargets: SalesTarget[] = targets.map((target) => ({
+  // A seller who lists has to match the cheapest ask to be bought first, so every unit of a
+  // listing is valued at the cheapest ask (owner's decision, 2026-12-04). Nothing is taken
+  // from the book, so the listing has no depth to run out of.
+  const patientTargets: ListingTarget[] = targets.map((target) => ({
     ...target,
-    walk: walkOrders(getBook(db, target.type_id, "sell", memo), target.quantity, "lowest")
+    walk: listingValue(getBook(db, target.type_id, "sell", memo), target.quantity)
   }));
 
   const productValueInstant = targets.reduce((sum, target) => sum + target.walk.total_value, 0);
-  const productValuePatient = patientTargets.reduce((sum, target) => sum + target.walk.total_value, 0);
+  // Contract-priced value skips the percentage market fees: item-exchange contracts pay a flat
+  // creation fee (~10k ISK, noise at BPC price scale) and no sales tax. Market-priced value keeps
+  // the normal tax + broker model.
+  let listedValue = 0;
+  let contractValuePatient = 0;
+  let unvaluedListing = false;
+  for (const target of patientTargets) {
+    const value = target.walk.total_value;
+    if (value === null) {
+      unvaluedListing = true;
+      continue;
+    }
+    listedValue += value;
+    if (memo.contractPricedBooks.has(target.type_id)) contractValuePatient += value;
+  }
+  // An output with no ask at all cannot be valued as a listing: the patient value is unknown, not 0.
+  const productValuePatient = unvaluedListing ? null : listedValue;
   const lpCost = offer.lp_cost * runs;
 
   // Selling into buy orders is always a market transaction and pays sales tax.
@@ -931,25 +984,17 @@ export function calculateOffer(
   const primaryPatient = patientTargets[0];
   const primaryHistory = primaryTarget ? getHistory(db, primaryTarget.type_id, memo) : null;
   const avgDailyVolume = primaryHistory?.avg_daily_volume_28d ?? null;
-  const fill: FillEstimate = primaryPatient
-    ? estimateDaysToFill(
-        getBook(db, primaryPatient.type_id, "sell", memo),
-        primaryPatient.walk.avg_price,
-        primaryPatient.quantity,
-        avgDailyVolume
-      )
-    : emptyFillEstimate;
+  // The listing goes up at the cheapest ask, so the queue ahead of it is what is already listed
+  // at that price. With no ask there is nothing to queue behind and no listing price.
+  const listPrice = primaryPatient?.walk.avg_price ?? null;
+  const fill: FillEstimate =
+    primaryPatient && listPrice !== null
+      ? estimateDaysToFill(getBook(db, primaryPatient.type_id, "sell", memo), listPrice, primaryPatient.quantity, avgDailyVolume)
+      : emptyFillEstimate;
 
-  // Contract-priced product value skips the percentage market fees: item-exchange
-  // contracts pay a flat creation fee (~10k ISK, noise at BPC price scale) and no
-  // sales tax. Market-priced product value keeps the normal tax + broker model.
-  const contractValuePatient = patientTargets.reduce(
-    (sum, target) => (memo.contractPricedBooks.has(target.type_id) ? sum + target.walk.total_value : sum),
-    0
-  );
-  const marketValuePatient = productValuePatient - contractValuePatient;
+  const marketValuePatient = listedValue - contractValuePatient;
   let netPatient =
-    inputCost !== null && buildCost !== null
+    productValuePatient !== null && inputCost !== null && buildCost !== null
       ? marketValuePatient * (1 - patientFees.salesTaxRate - patientFees.brokerFeeRate) +
         contractValuePatient -
         iskCost -
@@ -972,14 +1017,12 @@ export function calculateOffer(
   // would make every such row suspicious-by-construction and hide it. Their cost
   // legs are ordinary market purchases and are checked like any other row's.
   // Plain loops, one pass per leg list: this runs for every row of every live listing,
-  // and on the common row nothing is short or unpriced, so nothing is built.
+  // and on the common row nothing is short or unpriced, so nothing is built. A sell-order
+  // listing takes no order from the book, so it is never a short leg.
   const shortLegs: string[] = [];
   const unpricedLegs: string[] = [];
   for (const target of targets) {
     if (target.walk.insufficient_depth && !contractPriced(target)) shortLegs.push(`output ${target.name} (buy orders)`);
-  }
-  for (const target of patientTargets) {
-    if (target.walk.insufficient_depth && !contractPriced(target)) shortLegs.push(`output ${target.name} (sell orders)`);
   }
   for (const line of inputLines) {
     if (unpricedCostLeg(line)) unpricedLegs.push(`required input ${line.name}`);

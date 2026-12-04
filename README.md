@@ -293,8 +293,12 @@ corporation or faction relaxes the discovery guardrails and returns that owner's
 Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
 warning flag. A row whose required input or build material has no Jita sell orders gets the strong
 `UNPRICED_INPUT` flag, shows its cost and profit as unknown instead of pricing that leg at 0, and
-is hidden with the other suspicious rows. Every row carries a queue-aware estimated fill time
-(`days_to_fill`); the opt-in realistic-patient mode discounts sell-order valuations by fill time
+is hidden with the other suspicious rows. Buy-order sales, required inputs and build materials walk
+the saved top 50 orders per type and side; a leg those orders do not cover gets the strong
+`INSUFFICIENT_DEPTH` flag. A sell-order listing walks nothing: every unit is valued at the cheapest
+ask, so it never raises that flag. Every row carries a queue-aware estimated fill time
+(`days_to_fill`: the units already listed at the cheapest ask plus the listed quantity, against half
+the daily volume); the opt-in realistic-patient mode discounts sell-order valuations by fill time
 and relist fees. The quality flags are defined on the methodology page (`web/lp/about.html`).
 
 ## Docker And Portainer

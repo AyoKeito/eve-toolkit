@@ -871,6 +871,24 @@ test("detail drawer surfaces the estimated patient fill", () => {
   assert.match(detailDrawerJs, /row\?\.fill_queue_ahead/);
 });
 
+test("the methodology, the ISK budget tooltip and the drawer value a sell-order listing at the cheapest ask", () => {
+  // The INSUFFICIENT_DEPTH rule names the legs that walk the book, and the listing is not one of them.
+  const depthRow = aboutHtml.match(/<code>INSUFFICIENT_DEPTH<\/code><\/td><td data-label="Rule">([^<]*)</)?.[1] ?? "";
+  assert.match(depthRow, /buy-order sale, a required input or a build material/);
+  assert.match(depthRow, /A sell-order listing is valued at the cheapest ask and takes no orders, so it is never short\./);
+  assert.doesNotMatch(aboutHtml, /sell-order listing prices it at the cheapest listed ask/);
+  assert.match(aboutHtml, /every unit is valued at the cheapest ask/);
+  assert.match(aboutHtml, /queue_ahead {2}= sell-book units listed at or below the cheapest ask \(the listing price\)/);
+  // No fill estimate for a product with no ask, and the drawer reason it gives.
+  assert.match(aboutHtml, /A product with no sell order and no contract ask gets none either, because it has no price to list at; the drawer then reads "n\/a \(no sell orders\)"\./);
+  assert.doesNotMatch(aboutHtml, /volume-weighted list price|walked list price/);
+  const budgetTitle = html.match(/<input id="iskBudget"[^>]*title="([^"]*)"/)?.[1] ?? "";
+  assert.match(budgetTitle, /buy-order sale, required input or build material needs more than the saved top 50 orders/);
+  assert.match(budgetTitle, /A sell-order listing is valued at the cheapest ask and never gets that flag\./);
+  assert.match(detailDrawerJs, /placed at the cheapest ask, to fill/);
+  assert.doesNotMatch(detailDrawerJs, /walked list price/);
+});
+
 test("ISK/hour column blanks contract-priced rows with an explanatory tooltip", () => {
   assert.match(appJs, /row\.contract_priced/);
   assert.match(appJs, /no sustainable hourly rate exists/i);

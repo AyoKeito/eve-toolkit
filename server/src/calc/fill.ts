@@ -36,10 +36,10 @@ export function queueFillDays(queueAhead: number, qty: number, avgVol: number | 
 }
 
 /**
- * Days for a sell listing to fill assuming the lister joins the book at the
- * walked prices: everything already listed at or below the volume-weighted
- * list price fills first, and only the sell-side share of daily volume
- * (theta) consumes the queue. Null when there is no volume or no list price.
+ * Days for a sell listing to fill when it goes up at `listPrice`, the cheapest
+ * ask: everything already listed at or below that price was listed first and
+ * fills first, and only the sell-side share of daily volume (theta) consumes
+ * the queue. Null when there is no volume or no list price.
  */
 export function estimateDaysToFill(
   sellBook: OrderLevel[],
@@ -47,7 +47,7 @@ export function estimateDaysToFill(
   quantity: number,
   avgDailyVolume28d: number | null
 ): FillEstimate {
-  // tolerate float drift between the walk's average price and book levels
+  // tolerate float drift between the list price and the book levels
   const priceCeiling = listPrice * (1 + 1e-9);
   let queueAhead = 0;
   for (const level of sellBook) {

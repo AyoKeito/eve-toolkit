@@ -34,16 +34,81 @@ function logInvalidBookRow(): void {
 }
 
 /**
- * Price for the quantity the persisted levels do not cover (the phantom tail).
- * - "last": the last consumed level. Walking asks up as a buyer, or bids down as a
- *   seller, that is the worst price seen, so the guess errs against the user.
- * - "lowest": the cheapest consumed level, for a seller who lists against the ask
- *   book. There the last level is the highest ask, often a stale or troll order, and
- *   pricing units nobody has shown demand for at that ask would inflate revenue.
+ * How a sell-order listing is valued: every unit at the cheapest ask (owner's decision,
+ * 2026-12-04). A seller who lists has to match the cheapest ask to be bought first, so the
+ * higher asks behind it are not reachable, and no undercut is subtracted. A listing takes no
+ * order from the book, so it has no depth to run out of.
  */
-export type PhantomTailPrice = "last" | "lowest";
+export interface ListingValue {
+  /** Units listed. */
+  requested_qty: number;
+  /** requested_qty x the cheapest ask; null when the type has no ask at all. */
+  total_value: number | null;
+  /** The cheapest ask, the price of every unit; null when the type has no ask at all. */
+  avg_price: number | null;
+  /** Always false: nothing is taken from the book. */
+  insufficient_depth: false;
+  /** Where the price was read from; null when the type has no ask at all. */
+  ask: ListingAsk | null;
+}
 
-export function walkOrders(levels: OrderLevel[], requestedQty: number, tailPrice: PhantomTailPrice = "last"): WalkResult {
+/**
+ * The level a listing's price was read from: the cheapest valid saved sell order, or the
+ * prices.sell_min or contract-ask level that stands in when no sell order is saved. The stand-in
+ * levels have no order, so their order, location and system are null. The level's size is left
+ * out: the stand-ins carry a synthetic one (Number.MAX_SAFE_INTEGER), and an order's size is not
+ * the listed quantity (requested_qty).
+ */
+export interface ListingAsk {
+  price: number;
+  order_id: number | null;
+  location_id: number | null;
+  system_id: number | null;
+  is_jita44: number | null;
+}
+
+/**
+ * The cheapest valid level of a sell book: the lowest price among the levels with a positive,
+ * finite price and quantity, the first of them on a tie. Null when no level is valid.
+ */
+export function cheapestAsk(levels: OrderLevel[]): OrderLevel | null {
+  let cheapest: OrderLevel | null = null;
+  for (const level of levels) {
+    if (!isPositiveFinite(level.price) || !isPositiveFinite(level.qty)) {
+      logInvalidBookRow();
+      continue;
+    }
+    if (cheapest === null || level.price < cheapest.price) cheapest = level;
+  }
+  return cheapest;
+}
+
+/** A listing of `quantity` units against the sell book `levels`, every unit at the cheapest ask. */
+export function listingValue(levels: OrderLevel[], quantity: number): ListingValue {
+  const qty = isPositiveFinite(quantity) ? quantity : 0;
+  const level = cheapestAsk(levels);
+  if (level === null) return { requested_qty: qty, total_value: null, avg_price: null, insufficient_depth: false, ask: null };
+  return {
+    requested_qty: qty,
+    total_value: qty * level.price,
+    avg_price: level.price,
+    insufficient_depth: false,
+    ask: {
+      price: level.price,
+      order_id: level.order_id ?? null,
+      location_id: level.location_id ?? null,
+      system_id: level.system_id ?? null,
+      is_jita44: level.is_jita44 ?? null
+    }
+  };
+}
+
+/**
+ * Walk the levels for `requestedQty`: a purchase walks asks up, a sale into buy orders walks
+ * bids down. The quantity the persisted levels do not cover (the phantom tail) is priced at
+ * the last consumed level, the worst price seen, so the guess errs against the user.
+ */
+export function walkOrders(levels: OrderLevel[], requestedQty: number): WalkResult {
   const qty = isPositiveFinite(requestedQty) ? requestedQty : 0;
   let remaining = qty;
   let total = 0;
@@ -65,10 +130,7 @@ export function walkOrders(levels: OrderLevel[], requestedQty: number, tailPrice
 
   let phantomValue = 0;
   if (remaining > 0 && consumed.length > 0) {
-    const anchor =
-      tailPrice === "lowest"
-        ? consumed.reduce((lowest, order) => (order.price < lowest.price ? order : lowest))
-        : consumed[consumed.length - 1]!;
+    const anchor = consumed[consumed.length - 1]!;
     if (!isPositiveFinite(anchor.price)) {
       logInvalidBookRow();
     } else {

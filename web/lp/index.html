@@ -209,7 +209,7 @@
             </label>
             <label>
               ISK budget
-              <input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any" title="Optional ISK cap: each row uses the most runs (up to 10,000) whose full capital, priced by walking the order books, fits. Rows with an input nobody sells are left out. A run count that needs more than the saved top 50 orders of any leg gets the Insufficient depth flag, and Hide suspicious then hides the row, so a large budget shortens the list." />
+              <input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any" title="Optional ISK cap: each row uses the most runs (up to 10,000) whose full capital, priced by walking the order books, fits. Rows with an input nobody sells are left out. A run count whose buy-order sale, required input or build material needs more than the saved top 50 orders gets the Insufficient depth flag, and Hide suspicious then hides the row, so a large budget shortens the list. A sell-order listing is valued at the cheapest ask and never gets that flag." />
             </label>
           </div>
           <div class="grid-two ranking-limits">

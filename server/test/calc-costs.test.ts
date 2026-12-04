@@ -3,7 +3,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { effectiveRuns, MAX_RUNS } from "../src/calc/budget.js";
-import { walkCost, walkOrders } from "../src/calc/depth.js";
+import { cheapestAsk, listingValue, walkCost, walkOrders } from "../src/calc/depth.js";
 import { suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -258,7 +258,7 @@ test("rows with an unpriced cost leg are hidden by default on the cached and liv
   db.close();
 });
 
-test("INSUFFICIENT_DEPTH fires for a short patient walk even when the buy-order walk is deep", () => {
+test("a sell-order listing past the saved depth is valued at the cheapest ask, raises no INSUFFICIENT_DEPTH and queues behind that ask only", () => {
   const db = new Database(":memory:");
   migrate(db);
   seedCorp(db);
@@ -296,15 +296,121 @@ test("INSUFFICIENT_DEPTH fires for a short patient walk even when the buy-order 
   const row = calculateOffer(db, offerId, { ...allRows, runs: 10 });
   assert.ok(row);
   assert.equal(row.instant_targets[0]?.walk.insufficient_depth, false); // 20 units bid >= 10
-  assert.equal(row.sales_targets[0]?.walk.insufficient_depth, true); // 5 units listed < 10
-  const depth = row.flags.find((flag) => flag.code === "INSUFFICIENT_DEPTH");
-  assert.ok(depth, "INSUFFICIENT_DEPTH flag missing");
-  assert.equal(depth.severity, "strong");
-  assert.match(depth.message, /output Zainou 'Gypsy' Signature Analysis SA-705 \(sell orders\)/);
+  // 10 units listed against 5 saved asks: every unit at the 132M cheapest ask, read from its order.
+  // Walking up the asks valued them at 3 x 132M + 132.9M + 290.1M + 5 x 132M = 1,479M.
+  assert.deepEqual(row.sales_targets[0]?.walk, {
+    requested_qty: 10,
+    total_value: 1_320_000_000,
+    avg_price: 132_000_000,
+    insufficient_depth: false,
+    // The order the price was read from, without its size: 3 units listed is not the 10 requested.
+    ask: { price: 132_000_000, order_id: 7482141236, location_id: 60003760, system_id: 30000142, is_jita44: 1 }
+  });
+  assert.equal(row.product_value_patient, 10 * 132_000_000);
+  const net = 10 * 132_000_000 * (1 - row.fees.salesTaxRate - row.fees.brokerFeeRate) - 10 * 50_000_000;
+  assert.ok(Math.abs((row.net_profit_patient ?? Number.NaN) - net) < 1e-3);
+  assert.ok(Math.abs((row.isk_per_lp_patient ?? Number.NaN) - net / 1_000_000) < 1e-9);
+  assert.equal(row.isk_per_lp, row.isk_per_lp_patient); // Highest: the listing beats the bids
+  // Nothing is taken from the sell book, so nothing runs short; the buy-order walk is deep enough.
+  assert.equal(row.flags.some((flag) => flag.code === "INSUFFICIENT_DEPTH"), false);
 
-  // The 5 unlisted units are priced at the cheapest ask (132M), not at the 290.1M top ask.
-  const listed = 3 * 132_000_000 + 132_900_000 + 290_100_000;
-  assert.equal(row.product_value_patient, listed + 5 * 132_000_000);
+  // The listing goes up at 132M, so only the 3 units already listed at 132M are ahead of it (the
+  // walk's 163.8M average used to count the 132.9M unit too): (3 + 10) / (0.5 x 0.5) = 52 days.
+  assert.equal(row.fill_queue_ahead, 3);
+  assert.equal(row.days_to_fill, 52);
+  // The fill estimate still warns that 10 units is 20 days of this item's volume.
+  const slow = row.flags.find((flag) => flag.code === "SLOW_FILL");
+  assert.equal(slow?.severity, "strong");
+  assert.equal(suspicious(row.flags), true);
+
+  // The drawer names the ask the listing is valued at instead of listing consumed sell orders.
+  const drawer = summarizeOfferCalc(row).detail_summary;
+  assert.deepEqual(drawer.products.items, [
+    { name: "Zainou 'Gypsy' Signature Analysis SA-705", quantity: 10, totalValue: 1_320_000_000, avgPrice: 132_000_000, insufficientDepth: false }
+  ]);
+  assert.deepEqual(drawer.sourceOrders.items, [
+    {
+      name: "Zainou 'Gypsy' Signature Analysis SA-705",
+      quantity: 10,
+      totalValue: 1_320_000_000,
+      avgPrice: 132_000_000,
+      locationId: 60003760,
+      insufficientDepth: false,
+      listing: true
+    }
+  ]);
+  // The buy-order basis still lists the bids the sale fills: 1+1+1+1+2+3 units, then 1 of the 6 at 123,400.
+  const instant = summarizeOfferCalc(row, "instantSell").detail_summary;
+  assert.deepEqual(
+    instant.sourceOrders.items.map((item) => [item.quantity, item.avgPrice, item.listing]),
+    [
+      [1, 110_300_000, undefined],
+      [1, 110_200_000, undefined],
+      [1, 110_100_000, undefined],
+      [1, 108_400_000, undefined]
+    ]
+  );
+  assert.equal(instant.sourceOrders.total, 7);
+
+  db.close();
+});
+
+test("an output with no sell orders has no listing value: unknown, not 0, and not a depth shortfall", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedType(db, 16_051, "Republic Fleet 220mm Autocannon");
+  // The live Jita book of 2026-12-04: bids, not one sell order, so no sell_min either.
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (16051, NULL, 55300000, 0, 11, NULL, 0)
+  `).run();
+  const book = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (16051, 'buy', ?, ?, ?, ?, 60003760, 30000142, 1)
+  `);
+  book.run(0, 7470979799, 55_300_000, 1);
+  book.run(1, 7482747390, 50_000_000, 5);
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (16051, 3.82142857142857, 96500000, 118800000, 12, 'now')
+  `).run();
+  const offerId = seedOffer(db, 3709, 21_000, 8_400_000, 16_051);
+
+  const row = calculateOffer(db, offerId, allRows);
+  assert.ok(row);
+  assert.deepEqual(row.sales_targets[0]?.walk, { requested_qty: 1, total_value: null, avg_price: null, insufficient_depth: false, ask: null });
+  // Before: a 0 ISK listing value, a -400 ISK/LP sell-order ratio, and INSUFFICIENT_DEPTH (sell orders).
+  assert.equal(row.product_value_patient, null);
+  assert.equal(row.net_profit_patient, null);
+  assert.equal(row.isk_per_lp_patient, null);
+  assert.equal(row.roi_patient, null);
+  // The buy-order sale is real: Highest falls back to it.
+  assert.equal(row.product_value_instant, 55_300_000);
+  assert.equal(row.isk_per_lp, row.isk_per_lp_instant);
+  assert.ok(Math.abs((row.isk_per_lp_instant ?? Number.NaN) - (55_300_000 * (1 - 0.075) - 8_400_000) / 21_000) < 1e-9);
+  assert.equal(row.flags.some((flag) => flag.code === "INSUFFICIENT_DEPTH"), false);
+  // No ask to queue behind and no listing price, so no fill estimate.
+  assert.equal(row.days_to_fill, null);
+  assert.equal(row.fill_queue_ahead, 0);
+  // The empty sell book still makes the row suspicious: two warn flags.
+  assert.deepEqual(
+    row.flags.map((flag) => flag.code),
+    ["THIN_BOOK", "OFF_HUB"]
+  );
+  assert.equal(suspicious(row.flags), true);
+
+  const drawer = summarizeOfferCalc(row).detail_summary;
+  assert.deepEqual(drawer.products.items[0], {
+    name: "Republic Fleet 220mm Autocannon",
+    quantity: 1,
+    totalValue: null,
+    avgPrice: null,
+    insufficientDepth: false,
+    unpriced: true
+  });
+  assert.equal(drawer.products.totalCost, null);
+  assert.equal(drawer.sourceOrders.total, 0);
 
   db.close();
 });
@@ -347,17 +453,228 @@ test("INSUFFICIENT_DEPTH fires for a short required input, on market and contrac
   db.close();
 });
 
-test("walkOrders prices a seller's phantom tail at the cheapest listed ask when asked to", () => {
+test("listingValue values every unit at the cheapest valid ask, however many units and however deep the book", () => {
+  // Real ask levels of Zainou 'Gypsy' SA-705 (2026-12-03).
   const levels = [
-    { price: 132, qty: 3 },
-    { price: 290, qty: 1 }
+    { price: 132_000_000, qty: 3, order_id: 7482141236, location_id: 60003760 },
+    { price: 132_900_000, qty: 1, order_id: 7423915370, location_id: 60003760 },
+    { price: 290_100_000, qty: 1, order_id: 6955359498, location_id: 60003760 }
   ];
-  assert.equal(walkOrders(levels, 6).total_value, 3 * 132 + 290 + 2 * 290);
-  const lowest = walkOrders(levels, 6, "lowest");
-  assert.equal(lowest.total_value, 3 * 132 + 290 + 2 * 132);
-  assert.equal(lowest.avg_price, (3 * 132 + 290) / 4); // real fills only
-  assert.equal(lowest.orders.at(-1)?.is_phantom, true);
-  assert.equal(lowest.orders.at(-1)?.price, 132);
+  for (const quantity of [1, 3, 5, 10, 1_000_000]) {
+    assert.deepEqual(listingValue(levels, quantity), {
+      requested_qty: quantity,
+      total_value: quantity * 132_000_000,
+      avg_price: 132_000_000,
+      insufficient_depth: false,
+      ask: { price: 132_000_000, order_id: 7482141236, location_id: 60003760, system_id: null, is_jita44: null }
+    });
+  }
+  // A buyer walking the same book still pays up the asks and extrapolates past them.
+  assert.equal(walkOrders(levels, 6).total_value, 3 * 132_000_000 + 132_900_000 + 2 * 290_100_000);
+
+  // The first rows are invalid (no price, no quantity, a negative price): the cheapest valid
+  // level is the fourth row, not the first, and not the 90 ISK row that has no quantity.
+  const originalWarn = console.warn;
+  console.warn = () => {};
+  try {
+    const damaged = [
+      { price: 0, qty: 5 },
+      { price: 90, qty: 0 },
+      { price: -1, qty: 3 },
+      { price: 120, qty: 3, order_id: 41 },
+      { price: 120, qty: 8, order_id: 42 },
+      { price: 125, qty: 2, order_id: 43 }
+    ];
+    assert.equal(cheapestAsk(damaged), damaged[3]);
+    assert.deepEqual(listingValue(damaged, 4), {
+      requested_qty: 4,
+      total_value: 480,
+      avg_price: 120,
+      insufficient_depth: false,
+      ask: { price: 120, order_id: 41, location_id: null, system_id: null, is_jita44: null }
+    });
+    assert.equal(cheapestAsk([{ price: Number.NaN, qty: 1 }, { price: 5, qty: -1 }]), null);
+  } finally {
+    console.warn = originalWarn;
+  }
+
+  // No ask at all: no value rather than 0.
+  assert.deepEqual(listingValue([], 3), { requested_qty: 3, total_value: null, avg_price: null, insufficient_depth: false, ask: null });
+});
+
+test("a sell-order listing with no saved sell orders is valued at prices.sell_min for every unit, with no queue ahead", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedType(db, 17_647, "Caldari BY-1 Nexus Chip");
+  // A prices row with no prices_book rows: the book falls back to sell_min as one level.
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (17647, 495700, 382300, 25, 11, 0.000158202816010125, 1)
+  `).run();
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (17647, 65.6428571428571, 382300, 517872.41, 28, 'now')
+  `).run();
+  const offerId = seedOffer(db, 9001, 1_000, 0, 17_647);
+
+  const row = calculateOffer(db, offerId, { ...allRows, runs: 40 });
+  assert.ok(row);
+  assert.deepEqual(row.sales_targets[0]?.walk, {
+    requested_qty: 40,
+    total_value: 40 * 495_700,
+    avg_price: 495_700,
+    insufficient_depth: false,
+    // The stand-in level has no order and a synthetic size (Number.MAX_SAFE_INTEGER): only its price is served.
+    ask: { price: 495_700, order_id: null, location_id: null, system_id: null, is_jita44: null }
+  });
+  assert.equal(row.product_value_patient, 40 * 495_700);
+  assert.equal(row.flags.some((flag) => flag.code === "INSUFFICIENT_DEPTH"), false);
+  // The stand-in level is no listed order, so nothing queues ahead: 40 / (0.5 x 65.64) days.
+  assert.equal(row.fill_queue_ahead, 0);
+  assert.equal(row.days_to_fill, 40 / (0.5 * 65.6428571428571));
+  // The drawer has no order to name, only the price.
+  assert.deepEqual(summarizeOfferCalc(row).detail_summary.sourceOrders.items, [
+    { name: "Caldari BY-1 Nexus Chip", quantity: 40, totalValue: 40 * 495_700, avgPrice: 495_700, locationId: null, insufficientDepth: false, listing: true }
+  ]);
+
+  db.close();
+});
+
+// The live Caldari Navy Hookbill Blueprint offer (1000002019350, CBD Corporation): 30,000 LP and 20
+// Caldari BY-1 Nexus Chips for a one-run copy, sold on contracts at 6M per run (12 asks, 2026-12-03).
+function seedHookbillBlueprintOffer(db: Db): number {
+  seedCorp(db);
+  db.prepare("INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES (17620, 'Caldari Navy Hookbill Blueprint', 9, 'Blueprint', 0.01)").run();
+  db.prepare("INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES (17619, 'Caldari Navy Hookbill', 6, 'Ship', 2500)").run();
+  seedType(db, 17_647, "Caldari BY-1 Nexus Chip");
+  seedType(db, 34, "Tritanium");
+  insertBlueprintRecipe(db, 17_620, 17_619, [{ type_id: 34, quantity: 32_000 }]);
+  seedSellBook(db, 17_647, [
+    [495_700, 1],
+    [495_800, 2],
+    [497_900, 147]
+  ]);
+  seedSellBook(db, 34, [[3.95, 7_758_344_315]]);
+  seedSellBook(db, 17_619, [
+    [8_422_000, 2],
+    [8_450_000, 5],
+    [8_900_000, 40]
+  ]);
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (17619, 138.142857142857, 8355000, 8422000, 28, 'now')
+  `).run();
+  // The blueprint itself has a prices row with no orders, as the live one does.
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (17620, NULL, NULL, 0, 0, NULL, 0)
+  `).run();
+  db.prepare(
+    "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (17620, 12, 6000000, 7100000, 1, 1, ?)"
+  ).run(new Date().toISOString());
+  return seedOffer(db, 19_350, 30_000, 0, 17_620, [[17_647, 20]]);
+}
+
+test("the (sell) row values a contract-priced copy at the cheapest contract ask per run, and the manufacture row its product at the cheapest ask", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  const offerId = seedHookbillBlueprintOffer(db);
+
+  const sell = calculateOffer(db, offerId + SELL_VARIANT_OFFSET, { ...allRows, bpc: "sell", runs: 3 });
+  assert.ok(sell);
+  assert.equal(sell.offer_name, "Caldari Navy Hookbill Blueprint (sell)");
+  assert.equal(sell.contract_priced, true);
+  assert.deepEqual(sell.sales_targets[0]?.walk, {
+    requested_qty: 3,
+    total_value: 18_000_000,
+    avg_price: 6_000_000,
+    insufficient_depth: false,
+    ask: { price: 6_000_000, order_id: null, location_id: null, system_id: null, is_jita44: null }
+  });
+  assert.equal(sell.product_value_patient, 18_000_000);
+  // Contract value pays no market fee; the 60 chips cost 495,700 + 2 x 495,800 + 57 x 497,900.
+  const chips = 495_700 + 2 * 495_800 + 57 * 497_900;
+  assert.equal(sell.input_cost, chips);
+  assert.equal(sell.net_profit_patient, 18_000_000 - chips);
+  assert.ok(sell.flags.some((flag) => flag.code === "CONTRACT_PRICED"));
+  assert.equal(sell.flags.some((flag) => flag.code === "INSUFFICIENT_DEPTH"), false);
+
+  // The manufacture row lists 10 built hulls against 2 + 5 + 40 asks: 10 x 8,422,000, not a walk up
+  // to 8.45M and 8.9M. The fixture has no bids, and 200 chips are more than the 150 listed, so the
+  // buy-order sale and the chips are short legs; the listing is not.
+  const build = calculateOffer(db, offerId, { ...allRows, bpc: "manufacture", runs: 10 });
+  assert.ok(build);
+  assert.equal(build.offer_name, "Caldari Navy Hookbill Blueprint (manufacture)");
+  assert.equal(build.contract_priced, false);
+  assert.equal(build.product_value_patient, 10 * 8_422_000);
+  assert.equal(
+    build.flags.find((flag) => flag.code === "INSUFFICIENT_DEPTH")?.message,
+    "Persisted order-book depth does not cover the requested fill for output Caldari Navy Hookbill (buy orders), required input Caldari BY-1 Nexus Chip; the missing quantity is extrapolated from the listed orders."
+  );
+  assert.equal(build.sales_targets[0]?.walk.ask?.order_id, 17_619 * 100);
+  assert.equal(build.fill_queue_ahead, 2);
+  assert.equal(build.days_to_fill, (2 + 10) / (0.5 * 138.142857142857));
+
+  db.close();
+});
+
+test("a row with several products values each at its own cheapest ask, and is unknown when one has no ask", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedType(db, 17_647, "Caldari BY-1 Nexus Chip");
+  seedType(db, 17_619, "Caldari Navy Hookbill");
+  seedType(db, 16_051, "Republic Fleet 220mm Autocannon");
+  seedSellBook(db, 17_647, [
+    [495_700, 1],
+    [495_800, 2],
+    [497_900, 147]
+  ]);
+  seedSellBook(db, 17_619, [
+    [8_422_000, 2],
+    [8_450_000, 5]
+  ]);
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (16051, NULL, 55300000, 0, 11, NULL, 0)
+  `).run();
+  // Live offers have one product each; the calculator supports several, so both shapes are checked.
+  const twoProducts = seedOffer(db, 9101, 10_000, 1_000_000, 17_647);
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, 17619, 2)").run(twoProducts);
+  const withUnlisted = seedOffer(db, 9102, 10_000, 1_000_000, 17_647);
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, 16051, 1)").run(withUnlisted);
+
+  const row = calculateOffer(db, twoProducts, { ...allRows, runs: 5 });
+  assert.ok(row);
+  // 5 chips against 1 + 2 + 147 asks and 10 hulls against 2 + 5 asks: both at the first ask.
+  assert.deepEqual(
+    row.sales_targets.map((target) => [target.name, target.quantity, target.walk.total_value]),
+    [
+      ["Caldari Navy Hookbill", 10, 10 * 8_422_000],
+      ["Caldari BY-1 Nexus Chip", 5, 5 * 495_700]
+    ]
+  );
+  assert.equal(row.product_value_patient, 10 * 8_422_000 + 5 * 495_700);
+  // Neither book has a bid, so the buy-order sales are short; the listings never are.
+  const depth = row.flags.find((flag) => flag.code === "INSUFFICIENT_DEPTH");
+  assert.match(depth?.message ?? "", /output Caldari Navy Hookbill \(buy orders\), output Caldari BY-1 Nexus Chip \(buy orders\);/);
+  assert.doesNotMatch(depth?.message ?? "", /sell orders/);
+  assert.equal(summarizeOfferCalc(row).detail_summary.sourceOrders.total, 2);
+
+  const unlisted = calculateOffer(db, withUnlisted, allRows);
+  assert.ok(unlisted);
+  assert.equal(unlisted.product_value_patient, null);
+  assert.equal(unlisted.net_profit_patient, null);
+  assert.equal(unlisted.isk_per_lp_patient, null);
+  const drawer = summarizeOfferCalc(unlisted).detail_summary;
+  assert.equal(drawer.products.unpriced, true);
+  assert.deepEqual(
+    drawer.sourceOrders.items.map((item) => item.name),
+    ["Caldari BY-1 Nexus Chip"]
+  );
+
+  db.close();
 });
 
 test("an ISK budget buys the largest run count whose depth-walked capital fits it", () => {

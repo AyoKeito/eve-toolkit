@@ -7,13 +7,25 @@ import { iconChip } from "./flags.js";
 // breakdowns, and the patient-fill estimate. summarizeDetailDrawer (ui-model) shapes the
 // row into the grouped summary this renders.
 
+// A required input or build material with no sell orders: the row carries UNPRICED_INPUT, and the
+// chip's "?" opens that row of the flag table.
+export const unpricedCostChip = { code: "UNPRICED_INPUT", severity: "strong", message: "No sell orders: cost unknown" };
+// An output with no ask: no row flag exists for it. The chip borrows the no-price icon of
+// UNPRICED_INPUT, and its "?" opens Depth Walking, which describes a listing with no value.
+export const unpricedListingChip = {
+  code: "UNPRICED_INPUT",
+  severity: "strong",
+  message: "No sell orders: listing value unknown",
+  docAnchor: "depth-walking"
+};
+
 function renderDetailList(group, renderItem, options = {}) {
   const list = document.createElement("ul");
   list.className = "detail-list";
   for (const item of group.items) {
     const li = document.createElement("li");
     li.innerHTML = renderItem(item);
-    if (item.unpriced) li.append(iconChip({ code: "UNPRICED_INPUT", severity: "strong", message: "No sell orders: cost unknown" }));
+    if (item.unpriced) li.append(iconChip(options.unpricedChip ?? unpricedCostChip));
     else if (item.insufficientDepth) li.append(iconChip({ code: "INSUFFICIENT_DEPTH", severity: "strong" }));
     list.append(li);
   }
@@ -41,9 +53,36 @@ function detailSectionTitle(title, countLabel) {
   return `<h3>${title}<span>${countLabel}</span></h3>`;
 }
 
-function fillEstimateText(row) {
+// A product line. A sell-order listing of an output with no sell orders has no value: say so instead of "- ISK".
+export function productLineHtml(item) {
+  const value = item.unpriced ? "no sell orders" : `${compact(item.totalValue)} ISK`;
+  return `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / ${value}</span>`;
+}
+
+// A source line. A buy-order sale lists the buy orders it fills. A sell-order listing takes no
+// order: every unit is valued at the cheapest ask, and the line names the order it was read from.
+export function sourceOrderHtml(item) {
+  const location = item.locationId ?? "n/a";
+  if (item.listing) {
+    return `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units valued at the cheapest ask ${ratio(item.avgPrice)} / ${location}</span>`;
+  }
+  return `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} @ ${ratio(item.avgPrice)} / ${location}</span>`;
+}
+
+// days_to_fill is null when the primary output has no 28-day volume to fill against, or no ask to
+// list at. An output with no ask also makes product_value_patient null, so that names the second
+// cause. (With several products, product_value_patient is null when any of them has no ask.)
+function noFillReason(row) {
+  const volume = row?.avg_daily_volume_28d;
+  const noHistory = isNoValue(volume) || !(volume > 0);
+  const noAsk = row?.product_value_patient === null;
+  if (noAsk && noHistory) return "no sell orders, no market history";
+  return noAsk ? "no sell orders" : "no market history";
+}
+
+export function fillEstimateText(row) {
   const days = row?.days_to_fill;
-  if (isNoValue(days)) return "Est. patient fill: n/a (no market history)";
+  if (isNoValue(days)) return `Est. patient fill: n/a (${noFillReason(row)})`;
   const dayLabel = days < 10 ? ratioFormat.format(days) : numericFormat.format(Math.round(days));
   const queue = row?.fill_queue_ahead;
   const queuePart = isNoValue(queue) ? "" : `, queue ${numericFormat.format(Math.round(queue))} units ahead`;
@@ -85,10 +124,10 @@ function detailSummaryBlock(summary, row) {
 
   const products = document.createElement("section");
   products.innerHTML = detailSectionTitle("Products", `${numericFormat.format(summary.products.total)} total`);
-  products.append(renderDetailList(summary.products, (item) => `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / ${compact(item.totalValue)} ISK</span>`));
+  products.append(renderDetailList(summary.products, productLineHtml, { unpricedChip: unpricedListingChip }));
   const fillEstimate = document.createElement("p");
   fillEstimate.className = "fill-estimate";
-  fillEstimate.title = "Estimated days for a sell listing of the primary output to fill: orders queued at or below the walked list price plus your quantity, against the sell-side half of daily volume.";
+  fillEstimate.title = "Estimated days for a sell listing of the primary output, placed at the cheapest ask, to fill: the units already listed at that price plus your quantity, against the sell-side half of daily volume.";
   fillEstimate.textContent = fillEstimateText(row);
   products.append(fillEstimate);
   detail.append(products);
@@ -111,7 +150,7 @@ function detailSummaryBlock(summary, row) {
 
   const orders = document.createElement("section");
   orders.innerHTML = detailSectionTitle("Source orders", `${numericFormat.format(summary.sourceOrders.total)} total`);
-  orders.append(renderDetailList(summary.sourceOrders, (item) => `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} @ ${ratio(item.avgPrice)} / ${item.locationId ?? "n/a"}</span>`));
+  orders.append(renderDetailList(summary.sourceOrders, sourceOrderHtml));
   detail.append(orders);
 
   return detail;

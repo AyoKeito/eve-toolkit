@@ -217,9 +217,10 @@ function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSumm
     is_fw: row.is_fw === 1,
     is_vanity: false,
     product_value_instant: 0,
-    product_value_patient: 0,
-    // No persisted summary means the costs and profits are unknown, not 0. persistCalcs writes a
-    // summary for every row, so this only runs for a calc row inserted some other way.
+    // No persisted summary means the listing value, costs and profits are unknown, not 0.
+    // persistCalcs writes a summary for every row, so this only runs for a calc row inserted
+    // some other way. product_value_instant has no unknown state in OfferSummary and stays 0.
+    product_value_patient: null,
     input_cost: null,
     build_cost: null,
     job_cost: 0,

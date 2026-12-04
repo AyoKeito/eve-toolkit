@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { load as loadHtml } from "cheerio";
 import * as uiModel from "../../web/lp/ui-model.js";
-import type { CorpListState, CorpOption, FactionOption } from "../../web/lp/ui-model.js";
+import type { CorpListState, CorpOption, FactionOption, OfferRow } from "../../web/lp/ui-model.js";
 import {
   accessTierLabel,
   classifyCloudflarePurge,
@@ -282,6 +282,109 @@ test("summarizeDetailDrawer caps dense detail sections for the first viewport", 
   assert.equal(summary.buildMaterials.names, "Tritanium, Pyerite, Mexallon, Isogen, Nocxium");
   assert.equal(summary.buildMaterials.totalCost, 11192012);
   assert.equal(summary.sourceOrders.items.length, 1);
+});
+
+test("the drawer shows a sell-order listing as units valued at the cheapest ask, not as consumed orders", async () => {
+  // A /api/offers/:id row: the listing's walk carries the ask it is valued at, and no consumed orders.
+  const summary = summarizeDetailDrawer({
+    corp_name: "Zainou",
+    sales_targets: [
+      {
+        name: "Zainou 'Gypsy' Signature Analysis SA-705",
+        quantity: 10,
+        walk: {
+          requested_qty: 10,
+          total_value: 1_320_000_000,
+          avg_price: 132_000_000,
+          insufficient_depth: false,
+          ask: { price: 132_000_000, order_id: 7482141236, location_id: 60003760, system_id: 30000142, is_jita44: 1 }
+        }
+      }
+    ] as unknown as OfferRow["sales_targets"]
+  });
+  assert.ok(summary);
+  // The same line the server's sourceOrderLines builds: 10 x 132M.
+  assert.deepEqual(summary.sourceOrders.items, [
+    {
+      name: "Zainou 'Gypsy' Signature Analysis SA-705",
+      quantity: 10,
+      totalValue: 1_320_000_000,
+      avgPrice: 132_000_000,
+      locationId: 60003760,
+      insufficientDepth: false,
+      listing: true
+    }
+  ]);
+  assert.equal(summary.products.items[0]?.totalValue, 1_320_000_000);
+
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const sourceOrderHtml = drawer.sourceOrderHtml as (item: unknown) => string;
+  const productLineHtml = drawer.productLineHtml as (item: unknown) => string;
+  const listing = loadHtml(sourceOrderHtml(summary.sourceOrders.items[0]))("span").text();
+  assert.match(listing, /^10 units valued at the cheapest ask 132\D?000\D?000 \/ 60003760$/);
+  // A buy-order sale keeps its consumed-order line.
+  const consumed = loadHtml(sourceOrderHtml({ name: "Zainou 'Gypsy' Signature Analysis SA-705", quantity: 2, avgPrice: 103_800_000, locationId: 60003760 }))("span").text();
+  assert.match(consumed, /^2 @ 103\D?800\D?000 \/ 60003760$/);
+  // An output with no ask says so instead of "- ISK", from a served summary or a full row alike.
+  const noAsk = summarizeDetailDrawer({
+    sales_targets: [
+      { name: "Republic Fleet 220mm Autocannon", quantity: 1, walk: { requested_qty: 1, total_value: null, avg_price: null, insufficient_depth: false, ask: null } }
+    ] as unknown as OfferRow["sales_targets"]
+  });
+  assert.ok(noAsk);
+  assert.deepEqual(noAsk.products.items[0], {
+    name: "Republic Fleet 220mm Autocannon",
+    quantity: 1,
+    totalValue: null,
+    avgPrice: null,
+    locationId: null,
+    insufficientDepth: false,
+    unpriced: true
+  });
+  assert.equal(noAsk.sourceOrders.total, 0);
+  const unlisted = loadHtml(productLineHtml(noAsk.products.items[0]))("span").text();
+  assert.equal(unlisted, "1 units / no sell orders");
+});
+
+test("the drawer says why a row has no fill estimate: no ask to list at, no market history, or both", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const fillEstimateText = drawer.fillEstimateText as (row: unknown) => string;
+  // Real rows of a production copy (2026-12-04), as /api/offers serves them.
+  // Republic Fleet 220mm Autocannon: 12 days of history at 3.8 a day, but not one sell order.
+  assert.equal(
+    fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: 3.82142857142857, product_value_patient: null }),
+    "Est. patient fill: n/a (no sell orders)"
+  );
+  // Vehement Blueprint (manufacture): the built hull has an ask but no 28-day volume.
+  assert.equal(
+    fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: null, product_value_patient: 22_695_000_000 }),
+    "Est. patient fill: n/a (no market history)"
+  );
+  // Gratuity for Warden Connection Harmonic: neither.
+  assert.equal(
+    fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: null, product_value_patient: null }),
+    "Est. patient fill: n/a (no sell orders, no market history)"
+  );
+  // A row with an estimate is unchanged: Zainou 'Gypsy' SA-705 at runs=10.
+  assert.equal(
+    fillEstimateText({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5, product_value_patient: 1_320_000_000 }),
+    "Est. patient fill: ~52 days, queue 3 units ahead, ~0/day sell-side"
+  );
+});
+
+test("the no-ask chip on a product opens Depth Walking, and a cost leg's chip the UNPRICED_INPUT row", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const flags = await importWebModule("web/lp/flags.js");
+  const flagDocHref = flags.flagDocHref as (flag: unknown) => string;
+  // An output with no ask is no row flag, so its chip does not point at the flag table.
+  assert.equal(flagDocHref(drawer.unpricedListingChip), "/lp/about.html#depth-walking");
+  assert.equal(flagDocHref(drawer.unpricedCostChip), "/lp/about.html#quality-flags");
+  assert.equal(flagDocHref({ code: "INSUFFICIENT_DEPTH", severity: "strong" }), "/lp/about.html#quality-flags");
+  assert.equal(flagDocHref({ code: "RISK_LOWSEC", severity: "warn" }), "/lp/about.html#risk-and-access");
+  // The section the chip opens describes the no-ask case.
+  const about = loadHtml(fs.readFileSync(path.resolve("web/lp/about.html"), "utf8"));
+  const depthWalking = about("#depth-walking").nextUntil("h2").text();
+  assert.match(depthWalking, /A product with no sell order and no contract ask at all has no listing value/);
 });
 
 test("resolveCorpOption resolves exact visible corporation names", () => {

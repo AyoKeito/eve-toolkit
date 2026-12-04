@@ -27,7 +27,7 @@ test("walkOrders depth-walks and extrapolates the missing tail", () => {
   assert.equal(result.orders.length, 3);
 });
 
-test("calculateOffer keeps source order metadata on depth-walked orders", () => {
+test("calculateOffer keeps the source order metadata of the ask a listing is valued at", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -49,9 +49,9 @@ test("calculateOffer keeps source order metadata on depth-walked orders", () => 
   const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
 
   assert.ok(row);
-  assert.equal(row.sales_targets[0]?.walk.orders[0]?.order_id, 12345);
-  assert.equal(row.sales_targets[0]?.walk.orders[0]?.system_id, 30000142);
-  assert.equal(row.sales_targets[0]?.walk.orders[0]?.is_jita44, 1);
+  assert.equal(row.sales_targets[0]?.walk.ask?.order_id, 12345);
+  assert.equal(row.sales_targets[0]?.walk.ask?.system_id, 30000142);
+  assert.equal(row.sales_targets[0]?.walk.ask?.is_jita44, 1);
 
   db.close();
 });
@@ -516,7 +516,7 @@ test("realistic patient discounts the patient valuation by fill time and relist 
   assert.equal(on.net_profit_instant, off.net_profit_instant);
 
   const relists = Math.ceil((off.days_to_fill as number) / 2) - 1;
-  const relistCost = relists * (1 - 0.8) * off.fees.brokerFeeRate * off.product_value_patient;
+  const relistCost = relists * (1 - 0.8) * off.fees.brokerFeeRate * (off.product_value_patient as number);
   const offNetInstant = off.net_profit_instant as number;
   const expected =
     offNetInstant +
@@ -1666,12 +1666,13 @@ test("patient profit applies broker fee exactly once (not doubled)", () => {
   assert.ok(row);
 
   const fees = row.fees;
+  const productValuePatient = row.product_value_patient as number;
   // patient profit should deduct salesTax + brokerFee once, not twice
-  const expectedPatient = row.product_value_patient * (1 - fees.salesTaxRate - fees.brokerFeeRate);
+  const expectedPatient = productValuePatient * (1 - fees.salesTaxRate - fees.brokerFeeRate);
   assert.equal(row.net_profit_patient, expectedPatient);
 
   // Confirm it is NOT equal to the double-fee formula
-  const doubleFeeBugValue = row.product_value_patient * (1 - fees.salesTaxRate - 2 * fees.brokerFeeRate);
+  const doubleFeeBugValue = productValuePatient * (1 - fees.salesTaxRate - 2 * fees.brokerFeeRate);
   assert.notEqual(row.net_profit_patient, doubleFeeBugValue);
 
   db.close();
@@ -1708,7 +1709,7 @@ test("walkOrders avg_price reflects only real fills, not the extrapolated phanto
   assert.equal(result.orders[result.orders.length - 1]?.is_phantom, true);
 });
 
-test("summarizeOfferCalc sourceOrders excludes phantom tail orders", () => {
+test("summarizeOfferCalc sourceOrders excludes phantom tail orders, and a listing names one ask instead of consumed orders", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -1720,25 +1721,30 @@ test("summarizeOfferCalc sourceOrders excludes phantom tail orders", () => {
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
     VALUES (?, 1200000, 1000000, 1, 1, 1)
   `).run(100);
-  // Only 1 unit in the sell book; requesting 3 — will produce a phantom for the remaining 2
+  // 1 unit in each book; requesting 3
   db.prepare(`
-    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
-    VALUES (?, 'sell', 0, 99001, 1200000, 1, 60003760, 30000142, 1)
-  `).run(100);
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44) VALUES
+    (100, 'sell', 0, 99001, 1200000, 1, 60003760, 30000142, 1),
+    (100, 'buy', 0, 99002, 1000000, 1, 60003760, 30000142, 1)
+  `).run();
 
   const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
   assert.ok(row);
 
-  // Patient sell walk should be insufficient and have a phantom
-  assert.equal(row.sales_targets[0]?.walk.insufficient_depth, true);
-  const phantomOrder = row.sales_targets[0]?.walk.orders.find((o) => o.is_phantom);
-  assert.ok(phantomOrder, "expected a phantom order in the walk");
+  // The buy-order walk is short and extrapolates a phantom for the 2 missing units.
+  assert.equal(row.instant_targets[0]?.walk.insufficient_depth, true);
+  assert.ok(row.instant_targets[0]?.walk.orders.find((order) => order.is_phantom), "expected a phantom order in the walk");
+  // Only the 1 real fill appears, not the phantom for the 2 remaining units.
+  const instant = summarizeOfferCalc(row, "instantSell");
+  assert.equal(instant.detail_summary.sourceOrders.total, 1);
+  assert.equal(instant.detail_summary.sourceOrders.items[0]?.quantity, 1);
+  assert.equal(instant.detail_summary.sourceOrders.items[0]?.listing, undefined);
 
-  // summarizeOfferCalc should NOT include phantom in sourceOrders
-  // Only the 1 real fill should appear, not the phantom for the 2 remaining units
-  const summary = summarizeOfferCalc(row);
-  assert.equal(summary.detail_summary.sourceOrders.total, 1);
-  assert.equal(summary.detail_summary.sourceOrders.items[0]?.quantity, 1);
+  // The listing takes nothing: one line, all 3 units at the 1.2M ask, from order 99001's station.
+  const patient = summarizeOfferCalc(row);
+  assert.deepEqual(patient.detail_summary.sourceOrders.items, [
+    { name: "Shallow Module", quantity: 3, totalValue: 3_600_000, avgPrice: 1_200_000, locationId: 60003760, insufficientDepth: false, listing: true }
+  ]);
 
   db.close();
 });

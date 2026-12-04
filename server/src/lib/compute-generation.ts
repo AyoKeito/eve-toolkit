@@ -24,7 +24,11 @@ import { prepareCached } from "./prepare-cache.js";
 // Bumped 9 -> 10 for the faction filter: /api/corps gained `factions`, and the offers key gained
 // `faction` (corp wins over it, it wins over corpSearch). A v9 /api/corps body has no factions,
 // and its generation-only ETag would otherwise stay valid after the deploy.
-const responsePayloadVersion = 10;
+// Bumped 10 -> 11: a sell-order listing is valued at the cheapest ask for every unit instead of
+// walking up the asks. v10 bodies carry the walked patient values (up to several times quantity x
+// cheapest ask at runs=10), INSUFFICIENT_DEPTH on short sell-order listings, and drawer source
+// orders that present listed units as consumed sell orders.
+const responsePayloadVersion = 11;
 
 export interface ComputeDirtyMarker {
   seq: number;

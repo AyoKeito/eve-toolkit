@@ -149,6 +149,20 @@ export function summarizeDetailDrawer(row) {
   const sourceOrders = [];
 
   for (const target of salesTargets) {
+    // A sell-order listing consumes no order: it is valued at the cheapest ask, read from one level.
+    // Same line as sourceOrderLines in server/src/calc/offer-calc.ts: quantity x the ask.
+    const ask = target.walk?.ask;
+    if (ask) {
+      sourceOrders.push({
+        label: target.name || "Unknown item",
+        quantity: target.quantity ?? null,
+        totalValue: target.walk.total_value ?? null,
+        price: ask.price ?? null,
+        locationId: ask.location_id ?? null,
+        listing: true
+      });
+      continue;
+    }
     for (const order of target.walk?.orders || []) {
       sourceOrders.push({
         label: target.name || "Unknown item",
@@ -171,7 +185,7 @@ export function summarizeDetailDrawer(row) {
       jobCost: row.job_cost ?? null,
       storeCount: row.store_count ?? row.store_options?.length ?? 1
     },
-    products: cappedItems(salesTargets, 2),
+    products: cappedItems(salesTargets, 2, normalizeListingLine),
     requiredItems: cappedItems(inputLines, 3, normalizeCostLine),
     buildMaterials: cappedItems(buildLines, buildLines.length, normalizeCostLine),
     sourceOrders: cappedItems(sourceOrders, 4)
@@ -574,8 +588,17 @@ function normalizeLine(line) {
     totalValue: line.walk?.total_value ?? line.totalValue ?? null,
     avgPrice: line.walk?.avg_price ?? line.avgPrice ?? line.price ?? null,
     locationId: line.locationId ?? null,
-    insufficientDepth: Boolean(line.walk?.insufficient_depth)
+    insufficientDepth: Boolean(line.walk?.insufficient_depth),
+    ...(line.listing ? { listing: true } : {})
   };
+}
+
+// A sell-order listing whose output has no ask at all has no value (mirrors listingSummaryLine in
+// server/src/calc/offer-calc.ts). A walk without an `ask` field is an older row: left as it was.
+function normalizeListingLine(line) {
+  const normalized = normalizeLine(line);
+  if (!(line.walk && "ask" in line.walk && line.walk.ask === null)) return normalized;
+  return { ...normalized, totalValue: null, avgPrice: null, unpriced: true };
 }
 
 // Required inputs and build materials: a leg whose walk filled nothing had no sell orders,

@@ -24,7 +24,7 @@ export interface OfferRow {
   is_fw?: boolean;
   is_vanity?: boolean;
   product_value_instant?: number;
-  product_value_patient?: number;
+  product_value_patient?: number | null;
   input_cost?: number | null;
   capital_required?: number | null;
   build_cost?: number | null;
@@ -65,15 +65,21 @@ export interface OfferLine {
   quantity?: number;
   walk?: {
     filled_qty?: number;
-    total_value?: number;
-    avg_price?: number;
+    total_value?: number | null;
+    avg_price?: number | null;
     insufficient_depth?: boolean;
+    /** Buy-order sale and cost legs: the orders the walk consumed. */
     orders?: Array<{
       consumed_qty?: number;
       qty?: number;
       price?: number;
       location_id?: number;
     }>;
+    /** Sell-order listing: the cheapest ask every unit is valued at; null when there is none. */
+    ask?: {
+      price?: number;
+      location_id?: number | null;
+    } | null;
   };
 }
 
@@ -156,6 +162,8 @@ export interface DetailLineGroup {
     locationId?: number | null;
     insufficientDepth?: boolean;
     unpriced?: boolean;
+    /** A sell-order listing source line: quantity units valued at the cheapest ask avgPrice. */
+    listing?: boolean;
   }>;
   remaining: number;
   total: number;

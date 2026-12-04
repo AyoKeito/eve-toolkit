@@ -79,6 +79,14 @@ function iconNode(name, className = "chip-icon") {
   return svg;
 }
 
+// The methodology section a chip's "?" opens. A drawer chip that is not a row flag names its own
+// section in docAnchor; risk chips open the risk section; every other code its row in the flag table.
+export function flagDocHref(flag) {
+  if (flag?.docAnchor) return `/lp/about.html#${flag.docAnchor}`;
+  const code = flag?.code || "RISK_UNKNOWN";
+  return code.startsWith("RISK_") ? "/lp/about.html#risk-and-access" : "/lp/about.html#quality-flags";
+}
+
 export function iconChip(flag) {
   const code = flag?.code || "RISK_UNKNOWN";
   const label = flag.message || flagNames[code] || String(code).replaceAll("_", " ");
@@ -96,7 +104,7 @@ export function iconChip(flag) {
   text.textContent = label;
   const link = document.createElement("a");
   link.className = "flag-doc-link";
-  link.href = code.startsWith("RISK_") ? "/lp/about.html#risk-and-access" : "/lp/about.html#quality-flags";
+  link.href = flagDocHref(flag);
   link.textContent = "?";
   link.title = "Flag definitions in the methodology";
   link.addEventListener("click", (event) => event.stopPropagation());

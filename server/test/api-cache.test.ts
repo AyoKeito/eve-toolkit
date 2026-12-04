@@ -8,7 +8,7 @@ import Fastify from "fastify";
 import fastifyEtag from "@fastify/etag";
 import { migrate } from "../src/db.js";
 import { registerHealthRoutes } from "../src/api/health.js";
-import { registerOfferRoutes } from "../src/api/offers.js";
+import { offerListEtagInput, registerOfferRoutes } from "../src/api/offers.js";
 import { registerCorpRoutes } from "../src/api/corp.js";
 import {
   bumpComputeGeneration,
@@ -16,7 +16,8 @@ import {
   computeGenerationEtag,
   currentComputeGeneration,
   markComputeDirty,
-  readComputeDirty
+  readComputeDirty,
+  responseEtag
 } from "../src/lib/compute-generation.js";
 import {
   applyLpPerHour,
@@ -313,6 +314,14 @@ test("materializeCanonicalResponses writes default JSON, CSV, and corps blobs", 
   const defaultBody = rows.find((row) => row.cache_key === "/api/offers/top ")?.body.toString("utf8") ?? "";
   assert.match(defaultBody, /Cache Module/);
   assert.doesNotMatch(defaultBody, /Suspicious Module/);
+  // These calc rows have no stored summary, so the body comes from the fallback row: the listing
+  // value, costs and profits are unknown (null), not 0. The drawer reads a null listing value as
+  // "no sell orders"; before, the fallback said 0 and the drawer blamed missing market history.
+  const fallbackRow = (JSON.parse(defaultBody) as { rows: Array<Record<string, unknown>> }).rows[0]!;
+  assert.equal(fallbackRow.offer_name, "Cache Module");
+  assert.equal(fallbackRow.product_value_patient, null);
+  assert.equal(fallbackRow.input_cost, null);
+  assert.equal(fallbackRow.net_profit_patient, null);
 
   db.close();
 });
@@ -737,13 +746,63 @@ test("a v9 /api/corps body without factions is not served after the deploy, and 
   );
 
   assert.equal(readMaterializedResponse(db, responseCacheKey("/api/corps", {})), null);
-  assert.match(computeGenerationEtag(generation), /-v10"$/);
+  assert.notEqual(computeGenerationEtag(generation), v9Etag);
   const app = Fastify();
   await registerCorpRoutes(app, db, createLiveComputeBudget());
   const response = await app.inject({ url: "/api/corps", headers: { "if-none-match": v9Etag } });
   assert.equal(response.statusCode, 200, "a browser holding the v9 body gets the new one");
   assert.equal(response.headers.etag, computeGenerationEtag(generation));
   assert.deepEqual(response.json().factions, [{ faction_id: 500001, name: "Caldari State", corp_count: 1, corp_ids: [1000035] }]);
+
+  await app.close();
+  db.close();
+});
+
+test("v10 bodies that walk sell-order listings up the asks are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // What the last v10 compute materialized for the default list: the Zainou 'Gypsy' SA-705 listing
+  // walked up 3 asks at 132M, 1 at 132.9M and 1 at 290.1M, with the source orders shown as consumed.
+  const v10Etag = `W/"gen-${generation}-v10"`;
+  const insert = db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, ?, ?, NULL, ?, 'now')
+  `);
+  insert.run(
+    responseCacheKey("/api/offers/top", {}),
+    generation,
+    "application/json; charset=utf-8",
+    Buffer.from(
+      JSON.stringify({
+        rows: [
+          {
+            offer_name: "Zainou 'Gypsy' Signature Analysis SA-705",
+            product_value_patient: 954_900_000,
+            detail_summary: { sourceOrders: { items: [{ quantity: 1, avgPrice: 290_100_000, insufficientDepth: false }] } }
+          }
+        ]
+      })
+    ),
+    v10Etag
+  );
+  insert.run(responseCacheKey("/api/offers/top.csv", {}), generation, "text/csv; charset=utf-8", Buffer.from("rank,isk_per_lp_patient\n1,668.4\n"), v10Etag);
+
+  assert.equal(readMaterializedResponse(db, responseCacheKey("/api/offers/top", {})), null);
+  assert.equal(readMaterializedResponse(db, responseCacheKey("/api/offers/top.csv", {})), null);
+  assert.match(computeGenerationEtag(generation), /-v11"$/);
+
+  // A browser revalidating the v10 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const listEtag = responseEtag(generation, offerListEtagInput(responseCacheKey("/api/offers/top", canonicalOfferQuery({})), {}));
+  const v10ListEtag = listEtag.replace(/-v11-/, "-v10-");
+  assert.notEqual(v10ListEtag, listEtag);
+  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": v10ListEtag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v10 body gets the new one");
+  assert.equal(response.headers.etag, listEtag);
+  assert.deepEqual(response.json(), { rows: [] });
 
   await app.close();
   db.close();
