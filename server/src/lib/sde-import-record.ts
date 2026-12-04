@@ -15,8 +15,10 @@ import type { Db } from "../db.js";
  *   3        factions.jsonl into the factions table (faction names for the LP faction filter).
  *   4        station names leave out the operation name where npcStations.jsonl sets
  *            useOperationName false (190 of 5,211 stations in build 3772124).
+ *   5        a station on a planet or moon with a uniqueName (mapPlanets.jsonl, mapMoons.jsonl)
+ *            takes that name as its place (28 of 5,211 stations in build 3772124).
  */
-export const sdeImporterVersion = 4;
+export const sdeImporterVersion = 5;
 
 export interface SdeImportRecord {
   buildNumber: number | null;

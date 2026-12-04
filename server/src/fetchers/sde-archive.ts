@@ -44,6 +44,16 @@ export class SdeArchiveReader {
   async readJsonl<T = unknown>(memberName: string, onRow: (row: T) => void | Promise<void>): Promise<number> {
     return readJsonlMember(this.archivePath, memberName, onRow);
   }
+
+  /**
+   * Like readJsonl, but only the lines that contain `needle` are decoded and parsed; every other
+   * line is passed over as bytes. For a member where few rows carry a field: build 3772124 has
+   * 182 rows with "uniqueName" among the 412,864 of mapPlanets.jsonl and mapMoons.jsonl (275 MB
+   * unpacked). The caller checks the parsed row, since the needle can also sit inside a value.
+   */
+  async readJsonlLinesContaining<T = unknown>(memberName: string, needle: string, onRow: (row: T) => void): Promise<number> {
+    return readJsonlMemberLinesContaining(this.archivePath, memberName, needle, onRow);
+  }
 }
 
 function configuredUrl(): string {
@@ -219,6 +229,87 @@ async function readJsonlMember<T>(
             resolve(count);
           })
           .catch((error: unknown) => reject(error));
+      });
+      stream.on("error", (error) => reject(error));
+    });
+  });
+}
+
+const newlineByte = 0x0a;
+
+/**
+ * Streams a member as bytes and parses only the lines that contain `needle`. The bytes after a
+ * chunk's last newline are kept and joined to the next chunk, so a line split between chunks is
+ * read whole, and only whole lines are decoded, so a UTF-8 character split between chunks is too.
+ * A matching line that is not valid JSON is counted and logged like readJsonlMember's.
+ */
+async function readJsonlMemberLinesContaining<T>(
+  zipPath: string,
+  memberName: string,
+  needle: string,
+  onRow: (row: T) => void
+): Promise<number> {
+  const pattern = Buffer.from(needle, "utf8");
+  if (pattern.length === 0 || pattern.includes(newlineByte)) {
+    throw new Error(`readJsonlLinesContaining needs a needle of one or more characters without a newline, got ${JSON.stringify(needle)}`);
+  }
+  return withEntryStream(zipPath, memberName, (stream) => {
+    let count = 0;
+    let badLines = 0;
+
+    function parseLine(bytes: Buffer, start: number, end: number): void {
+      const text = bytes.toString("utf8", start, end).trim();
+      if (!text) return;
+      let parsed: T;
+      try {
+        parsed = JSON.parse(text) as T;
+      } catch {
+        badLines += 1;
+        return;
+      }
+      onRow(parsed);
+      count += 1;
+    }
+
+    /** Parses every line of bytes[0, end) that holds the pattern; `end` is a line boundary. */
+    function scan(bytes: Buffer, end: number): void {
+      let from = 0;
+      for (;;) {
+        const hit = bytes.indexOf(pattern, from);
+        if (hit < 0 || hit >= end) return;
+        const lineStart = bytes.lastIndexOf(newlineByte, hit) + 1;
+        const newline = bytes.indexOf(newlineByte, hit);
+        const lineEnd = newline < 0 || newline > end ? end : newline;
+        parseLine(bytes, lineStart, lineEnd);
+        from = lineEnd + 1;
+      }
+    }
+
+    return new Promise<number>((resolve, reject) => {
+      let carry: Buffer = Buffer.alloc(0);
+      stream.on("data", (chunk: Buffer) => {
+        try {
+          const bytes = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
+          const lastNewline = bytes.lastIndexOf(newlineByte);
+          if (lastNewline < 0) {
+            carry = bytes;
+            return;
+          }
+          scan(bytes, lastNewline);
+          carry = bytes.subarray(lastNewline + 1);
+        } catch (error) {
+          stream.destroy();
+          reject(error);
+        }
+      });
+      stream.on("end", () => {
+        try {
+          scan(carry, carry.length);
+          if (badLines > 0) console.warn(`[sde-archive] skipped ${badLines} malformed JSON line(s) in ${memberName}`);
+          resolve(count);
+        } catch (error) {
+          reject(error);
+        }
       });
       stream.on("error", (error) => reject(error));
     });

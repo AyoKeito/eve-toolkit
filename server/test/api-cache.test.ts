@@ -944,6 +944,92 @@ test("v12 bodies that flag a row with no sell orders THIN_BOOK and OFF_HUB are n
   db.close();
 });
 
+test("v13 bodies that name an HQ station on a named planet without its name are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  // Emperor Family and its HQ, the Amarr trade hub, as importer version 5 writes them; ESI names the
+  // station "Amarr VIII (Oris) - Emperor Family Academy" (2026-12-04). The offer, its product and
+  // the Jita book of the product are production rows of 2026-12-04.
+  db.prepare(`
+    INSERT INTO corporations(corp_id, name, faction_id, hq_station_id, hq_station_name, hq_system_id, hq_system_name,
+      hq_security_status, risk_tier, access_risk_tier, lp_source_tier, has_lp_store, has_earnable_lp_source, has_l4_l5_security_agent)
+    VALUES (1000086, 'Emperor Family', 500003, 60008494, 'Amarr VIII (Oris) - Emperor Family Academy', 30002187, 'Amarr',
+      0.949, 'HIGHSEC', 'HIGHSEC', 'STANDARD', 1, 1, 1)
+  `).run();
+  db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (13287, 'Limited Cybernetic Subprocessor', 1)").run();
+  db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1000086003417, 3417, 1000086, 750, 750000, 'now', '{}')"
+  ).run();
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1000086003417, 13287, 1)").run();
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44)
+    VALUES (13287, 600000, 400000, 28, 10, 0.00263157894736842, 1)
+  `).run();
+  const book = db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (13287, ?, ?, ?, ?, ?, 60003760, 30000142, 1)
+  `);
+  book.run("buy", 0, 7484867087, 400000, 19);
+  book.run("sell", 0, 7483220715, 600000, 1);
+  book.run("sell", 1, 7474359985, 611900, 34);
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (13287, 30.7142857142857, 422532.32, 624234.69, 28, 'now')
+  `).run();
+  recomputeAndPersist(db);
+  const generation = bumpComputeGeneration(db);
+  const key = responseCacheKey("/api/offers/top", canonicalOfferQuery({ hideSuspicious: false, hideNoSecurity: false }));
+  // What a v13 server sent: the HQ station built from the system and the planet number.
+  const v13Etag = `W/"gen-${generation}-v13"`;
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    key,
+    generation,
+    Buffer.from(
+      JSON.stringify({
+        rows: [
+          {
+            rank: 1,
+            offer_id: 1000086003417,
+            offer_name: "Limited Cybernetic Subprocessor",
+            corp_id: 1000086,
+            corp_name: "Emperor Family",
+            corp_station: "Amarr VIII - Emperor Family Academy",
+            detail_summary: { store: { corpName: "Emperor Family", station: "Amarr VIII - Emperor Family Academy", storeCount: 1 } }
+          }
+        ]
+      })
+    ),
+    v13Etag
+  );
+
+  assert.equal(readMaterializedResponse(db, key), null);
+  assert.notEqual(computeGenerationEtag(generation), v13Etag);
+
+  // A browser revalidating the v13 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const url = "/api/offers/top?hideSuspicious=false&hideNoSecurity=false";
+  const listEtag = (await app.inject(url)).headers.etag;
+  assert.equal(typeof listEtag, "string");
+  const v13ListEtag = String(listEtag).replace(/-v\d+-/, "-v13-");
+  assert.notEqual(v13ListEtag, listEtag);
+  const response = await app.inject({ url, headers: { "if-none-match": v13ListEtag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v13 body gets the new one");
+  assert.equal(response.headers.etag, listEtag);
+  const rows = (response.json() as { rows: Array<{ offer_id: number; corp_station: string }> }).rows;
+  assert.deepEqual(
+    rows.map((row) => [row.offer_id, row.corp_station]),
+    [[1000086003417, "Amarr VIII (Oris) - Emperor Family Academy"]]
+  );
+
+  await app.close();
+  db.close();
+});
+
 test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");

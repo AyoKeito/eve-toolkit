@@ -169,9 +169,14 @@ thread with its own read-only connection; the HTTP thread runs only the write. O
 copy (2026-12-04), moving from build 3766037 to 3772124 changed 1 of 112,279 rows: the worker
 parsed for 1.2 s and compared for 0.2 s, and the write took 3 ms. A test build that changes every
 row took 257 ms to write; the previous importer rewrote every row on every import and held the
-HTTP thread for 254 to 665 ms. The worker's heap peaked at 244 to 250 MB, and the process RSS at
-445 to 450 MB against 372 to 381 MB with the previous importer; the worker exits after each
-import. `npm run import-sde`, `npm run refresh-sde` and the re-import at startup after an
+HTTP thread for 254 to 665 ms. When the worker was added, its heap peaked at 244 to 250 MB and
+the process RSS at 445 to 450 MB, against 372 to 381 MB with the previous importer; the worker
+exits after each import. Importer version 5 also reads the planet and moon names (below). One
+script ran a whole import with the worker on a production copy at importer version 4, four times
+with each version (2026-12-04). With version 5 the worker parsed for 2.0 s instead of 1.2 to
+1.3 s, the import took 2.4 to 2.5 s instead of 1.7 to 1.8 s, and the process RSS peaked at 454 to
+461 MB instead of 430 to 439 MB. The worker's heap peaked at 249 to 259 MB with both versions.
+`npm run import-sde`, `npm run refresh-sde` and the re-import at startup after an
 importer change (below) start no worker: they read, parse and compare on the main thread of their
 own process. The CLI serves no requests, and the startup re-import runs before the HTTP port
 opens. Each import logs one `sde_imported` line with `parse_ms`, `compare_ms`, `rows_written` and
@@ -203,12 +208,36 @@ Tribunal, 3 Refinery), and ESI names those without it: `Kanta IV - Royal Amarr I
 the same corporation's `Emrayur III - Moon 1 - Royal Amarr Institute School` keeps it. A row
 without a boolean `useOperationName` keeps the operation name, and the import logs those rows
 once per run as a `stations_without_use_operation_name` warning with their count and up to 20
-station ids. The re-import that brings this rule (importer version 4) runs at startup. From a
-database already at importer version 3 it took 1.5 s on a production copy (2026-12-04) and
-rewrote 208 rows: the 190 station names and the HQ station names of 18 corporations, 10 of them
-with an LP store. Production had no importer version recorded, so its first start re-imports
-every table: 1.4 s and 32,257 rows on the same copy. After a startup re-import the app asks
-Cloudflare to purge the missions and agents API prefix, as the scheduled refresh does.
+station ids. The re-import that brought this rule (importer version 4) rewrote 208 rows of a
+production copy at importer version 3 in 1.5 s (2026-12-04): the 190 station names and the HQ
+station names of 18 corporations, 10 of them with an LP store.
+
+Some planets and moons have a name of their own, the `uniqueName` of their row in
+`mapPlanets.jsonl` or `mapMoons.jsonl`. Where the body a station orbits (its `orbitID`) has one,
+its English `uniqueName` replaces the system, planet and moon part of the station name:
+`Amarr VIII (Oris) - Emperor Family Academy`, and for a moon, whose `uniqueName` already names the
+planet, `Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory`. Build
+3772124 has 44 such planets and 138 such moons, and 28 stations orbit them; ESI gave all 28 these
+names on 2026-12-04, and kept the built name for `Kor-Azor Prime II - Kor-Azor Family Bureau`, on
+an unnamed planet of the same system, and for `Zarzakh - Deathless Custodians - The Fulcrum`,
+which orbits a star. The two files are 275 MB unpacked, so the import parses only their lines that
+contain `"uniqueName"`, 182 of 412,864. A missing `mapPlanets.jsonl` or `mapMoons.jsonl` stops the
+import with an error that names the file, as for every other member it reads. The `sde_imported`
+line counts the rows with a `uniqueName` as `named_planets` and `named_moons`: 44 and 138 in build
+3772124. A file with no such row, as in a build that dropped or renamed the field, does not stop
+the import. The stations on its planets or moons get the built names, and the import logs a
+`celestial_unique_names_missing` warning that names the file. A `uniqueName` without an English
+name leaves the built name, and the import logs those stations once per run as a
+`stations_without_english_unique_name` warning with their count and up to 20 station ids.
+
+The re-import that brings the planet and moon names (importer version 5) runs at startup. From a
+database at importer version 4 it took 2.2 s on a production copy (2026-12-04), against 1.4 to
+1.5 s for the same re-import by version 4, and rewrote 39 rows: the 28 station names and the HQ
+station names of 11 corporations, 9 of them with an LP store. Production had no importer version
+recorded on that date, so its first start re-imports every table: 2.2 s and 32,296 rows on a copy
+of the production database as it was.
+After a startup re-import the app asks Cloudflare to purge the missions and agents API prefix, as
+the scheduled refresh does.
 
 Each import stores the importer version (`sdeImporterVersion` in
 `server/src/lib/sde-import-record.ts`) as `importerVersion` in its `source_imports` row. When a

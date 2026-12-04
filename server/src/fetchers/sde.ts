@@ -68,6 +68,15 @@ async function readRows(reader: SdeArchiveReader, memberName: string): Promise<A
   return rows;
 }
 
+/** The rows of `memberName` that have the key `field`; lines without its name are not parsed. */
+async function readRowsWithField(reader: SdeArchiveReader, memberName: string, field: string): Promise<Array<Record<string, unknown>>> {
+  const rows: Array<Record<string, unknown>> = [];
+  await reader.readJsonlLinesContaining<Record<string, unknown>>(memberName, JSON.stringify(field), (row) => {
+    if (isPlainObject(row) && Object.hasOwn(row, field)) rows.push(row);
+  });
+  return rows;
+}
+
 function lpSourceTier(corpId: number, name: string): LpSourceTier {
   return specialLpCorpIds.has(corpId) || name === "CONCORD" || name === "DED" ? "SPECIAL" : "STANDARD";
 }
@@ -253,6 +262,9 @@ interface SdeRowSets {
   npcCharacterRows: Array<Record<string, unknown>>;
   agentsInSpaceRows: Array<Record<string, unknown>>;
   stationOperationRows: Array<Record<string, unknown>>;
+  /** Only the mapPlanets.jsonl and mapMoons.jsonl rows that have a uniqueName. */
+  namedPlanetRows: Array<Record<string, unknown>>;
+  namedMoonRows: Array<Record<string, unknown>>;
 }
 
 async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
@@ -274,6 +286,9 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
   const npcCharacterRows = await readRows(reader, "npcCharacters.jsonl");
   const agentsInSpaceRows = await readRows(reader, "agentsInSpace.jsonl");
   const stationOperationRows = await readRows(reader, "stationOperations.jsonl");
+  // Required too. Only the lines that name the field are parsed: 182 of 412,864 in build 3772124.
+  const namedPlanetRows = await readRowsWithField(reader, "mapPlanets.jsonl", "uniqueName");
+  const namedMoonRows = await readRowsWithField(reader, "mapMoons.jsonl", "uniqueName");
   return {
     categoryRows,
     groupRows,
@@ -289,7 +304,9 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
     corpDivisionRows,
     npcCharacterRows,
     agentsInSpaceRows,
-    stationOperationRows
+    stationOperationRows,
+    namedPlanetRows,
+    namedMoonRows
   };
 }
 
@@ -305,6 +322,40 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
 // operation ("Kanta IV - Royal Amarr Institute", "Somouh IX - Moon 1 - HZO Refinery"), and the
 // same owners' stations with the field true with it ("Emrayur III - Moon 1 - Royal Amarr Institute
 // School"). Checked against ESI for 13 false and 5 true rows on 2026-12-04.
+//
+// A station's orbitID is the planet or moon it orbits. Where that body has a uniqueName in
+// mapPlanets.jsonl or mapMoons.jsonl, its English uniqueName is the place part of the name, whole:
+// a moon's already names its planet ("Amarr VIII (Oris) - Moon 4 - Expert Distribution Retail
+// Center", "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory"). Build
+// 3772124 has 44 such planets and 138 such moons, orbited by 11 and 17 stations; ESI gave all 28
+// these names on 2026-12-04. Every other station keeps the built place, also where its system has a
+// named body ("Kor-Azor Prime II - Kor-Azor Family Bureau") and for the one station whose orbitID
+// is neither a planet nor a moon ("Zarzakh - Deathless Custodians - The Fulcrum"), as ESI names
+// them. A uniqueName without an English name leaves the built place, and the import logs those
+// stations once per run as stations_without_english_unique_name. The sde_imported line counts the
+// rows with a uniqueName (named_planets, named_moons). A map file with none at all most likely
+// lost or renamed the field in a new build (CCP dropped the names from npcStations.jsonl before):
+// the import goes on with the built places and logs celestial_unique_names_missing, naming the file.
+
+interface CelestialUniqueNames {
+  /** English uniqueName by planet or moon id. */
+  names: Map<number, string>;
+  /** Planets and moons whose uniqueName has no English name. */
+  withoutEnglish: Set<number>;
+}
+
+function celestialUniqueNames(rows: Array<Record<string, unknown>>): CelestialUniqueNames {
+  const names = new Map<number, string>();
+  const withoutEnglish = new Set<number>();
+  for (const row of rows) {
+    const id = integerValue(row, ["_key"]);
+    if (id === null) continue;
+    const name = localizedName(row.uniqueName, "").trim();
+    if (name) names.set(id, name);
+    else withoutEnglish.add(id);
+  }
+  return { names, withoutEnglish };
+}
 
 const romanOnes = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"];
 const romanTens = ["", "X", "XX", "XXX", "XL", "L", "LX", "LXX", "LXXX", "XC"];
@@ -332,7 +383,8 @@ function constructStationName(
   ownerCorpId: number | null,
   corpNames: Map<number, string>,
   operationNames: Map<number, string>,
-  useOperationName: boolean
+  useOperationName: boolean,
+  orbitUniqueName: string | undefined
 ): string {
   const celestialIndex = integerValue(row, ["celestialIndex", "celestial_index"]);
   const orbitIndex = integerValue(row, ["orbitIndex", "orbit_index"]);
@@ -342,8 +394,12 @@ function constructStationName(
   if (!corpName && !operationName) return `Station ${stationId} (${systemName})`;
 
   let place = systemName;
-  if (celestialIndex !== null && celestialIndex > 0) place += ` ${romanNumeral(celestialIndex)}`;
-  if (orbitIndex !== null && orbitIndex > 0) place += ` - Moon ${orbitIndex}`;
+  if (orbitUniqueName !== undefined) {
+    place = orbitUniqueName;
+  } else {
+    if (celestialIndex !== null && celestialIndex > 0) place += ` ${romanNumeral(celestialIndex)}`;
+    if (orbitIndex !== null && orbitIndex > 0) place += ` - Moon ${orbitIndex}`;
+  }
   return `${place} - ${[corpName, operationName].filter(Boolean).join(" ")}`;
 }
 
@@ -619,11 +675,13 @@ function buildStations(
   stationRows: Array<Record<string, unknown>>,
   systems: Map<number, SystemInfo>,
   corpNames: Map<number, string>,
-  operationNames: Map<number, string>
+  operationNames: Map<number, string>,
+  celestialNames: CelestialUniqueNames
 ): { plan: SdeTablePlan; stations: Map<number, StationInfo> } {
   const stations = new Map<number, StationInfo>();
   const rows: SqlValue[][] = [];
   const withoutUseOperationName: number[] = [];
+  const withoutEnglishUniqueName: number[] = [];
   for (const row of stationRows) {
     const stationId = integerValue(row, ["stationID", "station_id", "_key"]);
     const systemId = integerValue(row, ["solarSystemID", "solar_system_id", "systemID", "system_id"]);
@@ -633,11 +691,15 @@ function buildStations(
     // A row without the boolean keeps the operation name, as most stations have it, and is logged below.
     const flag = row.useOperationName;
     if (typeof flag !== "boolean") withoutUseOperationName.push(stationId);
+    // A station on a body whose uniqueName has no English name keeps the built place, and is logged below.
+    const orbitId = integerValue(row, ["orbitID", "orbit_id"]);
+    if (orbitId !== null && celestialNames.withoutEnglish.has(orbitId)) withoutEnglishUniqueName.push(stationId);
+    const orbitUniqueName = orbitId === null ? undefined : celestialNames.names.get(orbitId);
     // Prefer an explicit name if CCP ever re-adds one; otherwise rebuild the in-game name.
     const name = rowName(
       row,
       ["name", "stationName", "station_name"],
-      constructStationName(row, stationId, systemName, ownerCorpId, corpNames, operationNames, flag !== false)
+      constructStationName(row, stationId, systemName, ownerCorpId, corpNames, operationNames, flag !== false, orbitUniqueName)
     );
     stations.set(stationId, { name, systemId, ownerCorpId });
     rows.push([
@@ -656,6 +718,16 @@ function buildStations(
         event: "stations_without_use_operation_name",
         count: withoutUseOperationName.length,
         station_ids: withoutUseOperationName.slice(0, 20)
+      })
+    );
+  }
+  if (withoutEnglishUniqueName.length > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "sde-import",
+        event: "stations_without_english_unique_name",
+        count: withoutEnglishUniqueName.length,
+        station_ids: withoutEnglishUniqueName.slice(0, 20)
       })
     );
   }
@@ -792,7 +864,8 @@ function buildSdeImportPlan(rowSets: SdeRowSets, recipes: BlueprintRecipeRow[], 
   const systems = buildSystems(rowSets.systemRows);
   const corpNames = buildNameMap(rowSets.corporationRows, ["corporationID", "corporation_id", "_key"], ["name", "corporationName", "corporation_name"]);
   const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
-  const stations = buildStations(rowSets.stationRows, systems.systems, corpNames, operationNames);
+  const celestialNames = celestialUniqueNames([...rowSets.namedPlanetRows, ...rowSets.namedMoonRows]);
+  const stations = buildStations(rowSets.stationRows, systems.systems, corpNames, operationNames, celestialNames);
   const corporations = buildCorporations(rowSets.corporationRows, systems.systems, stations.stations);
   const blueprintTables = buildBlueprintTables(recipes);
   const agentTypes = buildIdNameRows(agentTypeTable, rowSets.agentTypeRows);
@@ -912,6 +985,8 @@ export interface PreparedSdeImport {
   parseMs: number;
   /** Reading the stored rows and comparing them. */
   compareMs: number;
+  /** Rows of mapPlanets.jsonl and mapMoons.jsonl with a uniqueName: 44 and 138 in build 3772124. */
+  uniqueNameRows: { planets: number; moons: number };
   /** Set when a worker thread prepared it (sde-import-worker.ts). */
   worker?: { startMs: number; heapPeakMb: number };
 }
@@ -948,8 +1023,17 @@ export async function prepareSdeImport(reader: SdeArchiveReader, db: Db): Promis
     comparedWithImportAt: compared.comparedWithImportAt,
     rowsCompared: compared.diffs.reduce((sum, diff) => sum + diff.storedRows, 0),
     parseMs: Math.round(parsed - started),
-    compareMs: Math.round(performance.now() - parsed)
+    compareMs: Math.round(performance.now() - parsed),
+    uniqueNameRows: { planets: rowSets.namedPlanetRows.length, moons: rowSets.namedMoonRows.length }
   };
+}
+
+/** The map files of `prepared` that had no row with a uniqueName. */
+function mapFilesWithoutUniqueNames(prepared: PreparedSdeImport): string[] {
+  return [
+    ...(prepared.uniqueNameRows.planets === 0 ? ["mapPlanets.jsonl"] : []),
+    ...(prepared.uniqueNameRows.moons === 0 ? ["mapMoons.jsonl"] : [])
+  ];
 }
 
 function applyTableChanges(appDb: Db, changes: SdeTableChanges): void {
@@ -1114,11 +1198,30 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
       rows_written: applied.rowsWritten,
       rows_deleted: applied.rowsDeleted,
       apply_ms: applied.applyMs,
+      named_planets: prepared.uniqueNameRows.planets,
+      named_moons: prepared.uniqueNameRows.moons,
       ...(prepared.worker === undefined
         ? {}
         : { worker_start_ms: prepared.worker.startMs, worker_heap_peak_mb: prepared.worker.heapPeakMb })
     })
   );
+
+  // Logged once per import, after the commit, like the warning below. The stations on those
+  // planets and moons got the names built from the system and the planet and moon numbers.
+  const filesWithoutUniqueNames = mapFilesWithoutUniqueNames(prepared);
+  if (filesWithoutUniqueNames.length > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "sde-import",
+        event: "celestial_unique_names_missing",
+        files: filesWithoutUniqueNames,
+        message:
+          `${filesWithoutUniqueNames.join(" and ")} ${filesWithoutUniqueNames.length === 1 ? "has" : "have"} no row with a uniqueName ` +
+          "(build 3772124 has 44 in mapPlanets.jsonl and 138 in mapMoons.jsonl); stations on those planets and moons " +
+          "got the names built from the system and the planet and moon numbers"
+      })
+    );
+  }
 
   // Logged once per import, after the commit. Not a /api/health issue: the data is CCP's, the
   // operator cannot fix it, and those corporations keep working (see corporationsWithoutFactionName).

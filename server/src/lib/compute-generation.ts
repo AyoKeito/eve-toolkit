@@ -40,7 +40,11 @@ import { prepareCached } from "./prepare-cache.js";
 // about an order that does not exist), and no queue-aware SLOW_FILL. v12 bodies of lists and CSVs
 // with hideSuspicious=false and of /api/offers/:id carry the old flags on those rows (547 rows of
 // the default filters with hideSuspicious=false, production copy, 2026-12-04).
-const responsePayloadVersion = 13;
+// Bumped 13 -> 14: the deploy re-imports the SDE at startup (importer version 5), which names 28
+// stations on a planet or moon with a uniqueName by that name ("Amarr VIII (Oris) - Emperor Family
+// Academy" instead of "Amarr VIII - Emperor Family Academy"), among them the HQ stations of 9
+// LP-store corporations that rows carry as corp_station and the drawer shows as the HQ station.
+const responsePayloadVersion = 14;
 
 export interface ComputeDirtyMarker {
   seq: number;

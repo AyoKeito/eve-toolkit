@@ -77,7 +77,7 @@ const SDE_MEMBERS = [
   "categories.jsonl", "groups.jsonl", "mapSolarSystems.jsonl", "npcStations.jsonl",
   "npcCorporations.jsonl", "blueprints.jsonl", "mapRegions.jsonl", "mapConstellations.jsonl",
   "agentTypes.jsonl", "npcCorporationDivisions.jsonl", "npcCharacters.jsonl",
-  "agentsInSpace.jsonl", "stationOperations.jsonl"
+  "agentsInSpace.jsonl", "stationOperations.jsonl", "mapPlanets.jsonl", "mapMoons.jsonl"
 ];
 
 // factions.jsonl must have a row (importSde refuses an SDE without faction names): a real one

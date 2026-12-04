@@ -439,7 +439,7 @@ export function safeCron(
 }
 
 /** The lock directory a scheduled job and the catch-up share for `job`. */
-function jobLockDir(lockRoot: string, job: string): string {
+export function jobLockDir(lockRoot: string, job: string): string {
   return path.join(lockRoot, `scheduler-${job.replace(/[^a-z0-9_-]/gi, "_")}.lock`);
 }
 
@@ -926,16 +926,35 @@ export async function runKillmailRetentionJob(
   return result;
 }
 
-export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {}): SchedulerHandle {
+/**
+ * Where startScheduler keeps its locks and its log, how it registers cron tasks, and where its SDE
+ * jobs get the archive. index.ts sets none of them: the locks go under dataDir, the log is
+ * scheduler.log under LOG_DIR, the tasks are node-cron's, and the archive is CCP's latest or the
+ * cached copy of it. A test sets them to run the scheduler's jobs without the live data directory,
+ * a cron timer or the network.
+ */
+export interface SchedulerEnvironment {
+  /** Directory of the per-job locks (jobLockDir) and the compute lock. */
+  lockRoot?: string;
+  logger?: SchedulerLogger;
+  /** Registers each cron task (scheduleCron's `schedule`). */
+  schedule?: CronScheduleFn;
+  /** Where the SDE jobs read the archive (schedulerSdeJobs's `archive`). */
+  sdeArchive?: OpenSdeArchiveOptions;
+}
+
+export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {}, environment: SchedulerEnvironment = {}): SchedulerHandle {
   const tasks: ScheduledTask[] = [];
-  const logger = createSchedulerLogger();
+  const lockRoot = environment.lockRoot ?? dataDir;
+  const logger = environment.logger ?? createSchedulerLogger();
+  const lockedJob = (job: string): SafeCronOptions => ({ lock: { lockDir: jobLockDir(lockRoot, job) } });
   const inFlight = new Set<Promise<void>>();
   // Aborted by stop(): long batched jobs (killmail-retention) finish their current batch and return.
   const stopping = new AbortController();
   const onFetcherRan = (fetcher: ScheduledFetcher): void => reportFetcherRan(hooks, fetcher);
   // SDE imports started here read, parse and compare the archive on a worker thread; the HTTP
   // thread runs only the transaction that writes the changed rows.
-  const sdeJobs = schedulerSdeJobs(db, dbPath, hooks);
+  const sdeJobs = schedulerSdeJobs(db, dbPath, hooks, environment.sdeArchive);
 
   for (const { cron: expression, job, marksComputeDirty } of fetcherSchedule) {
     tasks.push(
@@ -943,7 +962,8 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
         logger,
         job,
         expression,
-        safeCron(logger, inFlight, job, () => runScheduledFetcher(db, { job, marksComputeDirty }, hooks), { lock: {} })
+        safeCron(logger, inFlight, job, () => runScheduledFetcher(db, { job, marksComputeDirty }, hooks), lockedJob(job)),
+        environment.schedule
       )
     );
   }
@@ -951,12 +971,12 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
   const maintenanceActions: Record<MaintenanceJob, { action: () => Promise<unknown> | unknown; locked: boolean }> = {
     // Not locked here: runDebouncedCompute takes the compute lock itself, after its debounce check.
     "compute-debounced": {
-      action: () => runDebouncedCompute(db, hooks.recompute ? { recomputeAndPersist: hooks.recompute } : {}),
+      action: () =>
+        runDebouncedCompute(db, { lockDir: computeLockDir(lockRoot), ...(hooks.recompute ? { recomputeAndPersist: hooks.recompute } : {}) }),
       locked: false
     },
     "fetcher-catch-up": {
-      action: () =>
-        runHourlyCatchUp(db, dbPath, { lockRoot: dataDir, logger, onFetcherRan, sdeRefreshRun: sdeJobs.refreshJob }),
+      action: () => runHourlyCatchUp(db, dbPath, { lockRoot, logger, onFetcherRan, sdeRefreshRun: sdeJobs.refreshJob }),
       locked: true
     },
     "killmail-retention": {
@@ -976,7 +996,9 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
 
   for (const { cron: expression, job } of maintenanceSchedule) {
     const { action, locked } = maintenanceActions[job];
-    tasks.push(scheduleCron(logger, job, expression, safeCron(logger, inFlight, job, action, locked ? { lock: {} } : {})));
+    tasks.push(
+      scheduleCron(logger, job, expression, safeCron(logger, inFlight, job, action, locked ? lockedJob(job) : {}), environment.schedule)
+    );
   }
 
   const warmupDeps: StartupWarmupDeps = {
@@ -984,9 +1006,13 @@ export function startScheduler(db: Db, dbPath: string, hooks: SchedulerHooks = {
     importSde: sdeJobs.warmupImport,
     recomputeAndPersist: hooks.recompute ?? inProcessRecompute
   };
-  void safeCron(logger, inFlight, "startup-warmup", () => runStartupWarmup(db, { lockRoot: dataDir, logger, deps: warmupDeps }), {
-    lock: {}
-  })();
+  void safeCron(
+    logger,
+    inFlight,
+    "startup-warmup",
+    () => runStartupWarmup(db, { lockRoot, logger, deps: warmupDeps }),
+    lockedJob("startup-warmup")
+  )();
 
   return {
     stop() {

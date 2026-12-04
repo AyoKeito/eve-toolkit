@@ -19,9 +19,12 @@ import {
   SdeImportOutdatedError,
   type SdeImportPreparer
 } from "../src/fetchers/sde.js";
-import { openSdeArchive } from "../src/fetchers/sde-archive.js";
+import { openSdeArchive, SdeArchiveReader } from "../src/fetchers/sde-archive.js";
+import type { ScheduledTask as CronTask, TaskContext } from "node-cron";
 import { sdeImportWorkerPreparer } from "../src/fetchers/sde-import-worker.js";
-import { schedulerSdeJobs } from "../src/jobs/scheduler.js";
+import { fetcherSchedule } from "../src/jobs/schedule.js";
+import { jobLockDir, schedulerSdeJobs, startScheduler, type CronScheduleFn } from "../src/jobs/scheduler.js";
+import { tryAcquireRefreshLock, type RefreshLockHandle } from "../src/lib/refresh-lock.js";
 import { readComputeDirty, readKvString } from "../src/lib/compute-generation.js";
 import { readSdeImportRecord, sdeImporterVersion } from "../src/lib/sde-import-record.js";
 import { readSdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
@@ -215,6 +218,24 @@ function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRow
     {
       name: "mapConstellations.jsonl",
       rows: [{"_key": 20000020, "factionID": 500001, "name": {"de": "Kimotoro", "en": "Kimotoro"}, "regionID": 10000002, "wormholeClassID": 7}]
+    },
+    // The planet and moons the stations below orbit (their orbitID), without coordinates,
+    // statistics, attributes and id lists. None has a uniqueName.
+    {
+      name: "mapPlanets.jsonl",
+      rows: [{"_key": 40009934, "celestialIndex": 8, "orbitID": 40009916, "solarSystemID": 30000156, "typeID": 2016}]
+    },
+    {
+      name: "mapMoons.jsonl",
+      rows: [
+        {"_key": 40009087, "celestialIndex": 4, "orbitID": 40009082, "orbitIndex": 4, "solarSystemID": 30000142, "typeID": 52673},
+        {"_key": 40009233, "celestialIndex": 2, "orbitID": 40009231, "orbitIndex": 1, "solarSystemID": 30000144, "typeID": 14},
+        {"_key": 40092137, "celestialIndex": 8, "orbitID": 40092132, "orbitIndex": 3, "solarSystemID": 30001446, "typeID": 14},
+        {"_key": 40126343, "celestialIndex": 4, "orbitID": 40126339, "orbitIndex": 3, "solarSystemID": 30001978, "typeID": 14},
+        {"_key": 40177539, "celestialIndex": 9, "orbitID": 40177532, "orbitIndex": 7, "solarSystemID": 30002798, "typeID": 14},
+        {"_key": 40285060, "celestialIndex": 8, "orbitID": 40285059, "orbitIndex": 1, "solarSystemID": 30004504, "typeID": 14},
+        {"_key": 40316813, "celestialIndex": 9, "orbitID": 40316810, "orbitIndex": 3, "solarSystemID": 30005001, "typeID": 14}
+      ]
     },
     {
       name: "npcStations.jsonl",
@@ -693,6 +714,225 @@ test("importSde keeps the operation name of a station row without a boolean useO
   db.close();
 });
 
+// Real build 3772124 rows for four more stations and what they orbit. ESI (2026-12-04) names them:
+//   60008494 "Amarr VIII (Oris) - Emperor Family Academy" (planet 40139403 has a uniqueName)
+//   60002212 "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory" (moon
+//            40319255 has one; its orbitIndex is 1)
+//   60008692 "Kor-Azor Prime II - Kor-Azor Family Bureau" (planet 40319247 has none, in the same system)
+//   60015187 "Zarzakh - Deathless Custodians - The Fulcrum" (orbits the star 40488503, neither a planet
+//            nor a moon, and has no celestialIndex)
+const uniqueNameStations = [
+  {"_key": 60008494, "celestialIndex": 8, "operationID": 32, "orbitID": 40139403, "ownerID": 1000086, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30002187, "typeID": 1932, "useOperationName": true},
+  {"_key": 60002212, "celestialIndex": 4, "operationID": 20, "orbitID": 40319255, "orbitIndex": 1, "ownerID": 1000019, "reprocessingEfficiency": 0.3, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30005038, "typeID": 1529, "useOperationName": true},
+  {"_key": 60008692, "celestialIndex": 2, "operationID": 33, "orbitID": 40319247, "ownerID": 1000089, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.05, "solarSystemID": 30005038, "typeID": 1932, "useOperationName": true},
+  {"_key": 60015187, "operationID": 121, "orbitID": 40488503, "ownerID": 1000438, "reprocessingEfficiency": 0.5, "reprocessingHangarFlag": 4, "reprocessingStationsTake": 0.025, "solarSystemID": 30100000, "typeID": 78334, "useOperationName": true}
+];
+const uniqueNamePlanets = [
+  {"_key": 40139403, "celestialIndex": 8, "orbitID": 40139383, "solarSystemID": 30002187, "typeID": 11, "uniqueName": {"de": "Amarr VIII (Oris)", "en": "Amarr VIII (Oris)"}},
+  {"_key": 40319247, "celestialIndex": 2, "orbitID": 40319244, "solarSystemID": 30005038, "typeID": 2014},
+  {"_key": 40319254, "celestialIndex": 4, "orbitID": 40319244, "solarSystemID": 30005038, "typeID": 11, "uniqueName": {"de": "Kor-Azor Prime IV (Eclipticum)", "en": "Kor-Azor Prime IV (Eclipticum)"}}
+];
+const uniqueNameMoons = [
+  {"_key": 40319255, "celestialIndex": 4, "orbitID": 40319254, "orbitIndex": 1, "solarSystemID": 30005038, "typeID": 14, "uniqueName": {"de": "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum", "en": "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum"}}
+];
+
+function uniqueNameEntries(planets: unknown[] = uniqueNamePlanets, moons: unknown[] = uniqueNameMoons): ZipEntry[] {
+  let entries = realSdeEntries();
+  entries = replaceEntryRows(entries, "npcStations.jsonl", (rows) => [...rows, ...uniqueNameStations]);
+  entries = replaceEntryRows(entries, "mapPlanets.jsonl", (rows) => [...rows, ...planets]);
+  entries = replaceEntryRows(entries, "mapMoons.jsonl", (rows) => [...rows, ...moons]);
+  entries = replaceEntryRows(entries, "mapSolarSystems.jsonl", (rows) => [
+    ...rows,
+    {"_key": 30002187, "border": true, "constellationID": 20000322, "hub": true, "luminosity": 0.08442, "name": {"de": "Amarr", "en": "Amarr"}, "regionID": 10000043, "regional": true, "securityClass": "A", "securityStatus": 0.949, "starID": 40139383},
+    {"_key": 30005038, "border": true, "constellationID": 20000737, "hub": true, "luminosity": 0.05937, "name": {"de": "Kor-Azor Prime", "en": "Kor-Azor Prime"}, "regionID": 10000065, "regional": true, "securityClass": "B1", "securityStatus": 0.913908, "starID": 40319244},
+    {"_key": 30100000, "constellationID": 20010000, "factionID": 500029, "name": {"de": "Zarzakh", "en": "Zarzakh"}, "regionID": 10001000, "securityStatus": -1.0, "starID": 40488503}
+  ]);
+  entries = replaceEntryRows(entries, "npcCorporations.jsonl", (rows) => [
+    ...rows,
+    {"_key": 1000019, "ceoID": 3004125, "deleted": false, "enemyID": 1000020, "extent": "G", "factionID": 500001, "friendID": 1000005, "hasPlayerPersonnelManager": false, "iconID": 1597, "initialPrice": 78, "lpOfferTables": [6, 7, 59, 62], "mainActivityID": 7, "memberLimit": -1, "minSecurity": 0.0, "minimumJoinStanding": 1, "name": {"de": "Ishukone Corporation", "en": "Ishukone Corporation"}, "raceID": 1, "sendCharTerminationMessage": false, "shares": 19893328259, "size": "L", "sizeFactor": 2.0, "solarSystemID": 30001393, "stationID": 60002065, "taxRate": 0.0, "tickerName": "ISH", "uniqueName": true},
+    {"_key": 1000086, "ceoID": 3003985, "deleted": false, "enemyID": 1000093, "extent": "N", "factionID": 500003, "friendID": 1000281, "hasPlayerPersonnelManager": false, "iconID": 1502, "initialPrice": 20, "lpOfferTables": [5, 58, 61, 62], "mainActivityID": 14, "memberLimit": -1, "minSecurity": 2.0, "minimumJoinStanding": 1, "name": {"de": "Emperor Family", "en": "Emperor Family"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 100000000, "size": "L", "sizeFactor": 1.5, "solarSystemID": 30002187, "stationID": 60008494, "taxRate": 0.0, "tickerName": "EF", "uniqueName": true},
+    {"_key": 1000089, "ceoID": 3019598, "deleted": false, "enemyID": 1000281, "extent": "R", "factionID": 500003, "friendID": 1000085, "hasPlayerPersonnelManager": false, "iconID": 1505, "initialPrice": 20, "lpOfferTables": [5, 58, 61, 62], "mainActivityID": 14, "memberLimit": -1, "minSecurity": 1.0, "minimumJoinStanding": 1, "name": {"de": "Kor-Azor Family", "en": "Kor-Azor Family"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 100000000, "size": "M", "sizeFactor": 1.25, "solarSystemID": 30005038, "stationID": 60008686, "taxRate": 0.0, "tickerName": "KAF", "uniqueName": true},
+    {"_key": 1000438, "deleted": false, "enemyID": 1000297, "extent": "G", "factionID": 500029, "friendID": 1000441, "hasPlayerPersonnelManager": false, "iconID": 20996, "initialPrice": 0, "mainActivityID": 9, "memberLimit": -1, "minSecurity": -10.0, "minimumJoinStanding": 1, "name": {"de": "Deathless Custodians", "en": "Deathless Custodians"}, "secondaryActivityID": 2, "sendCharTerminationMessage": false, "shares": 0, "size": "S", "solarSystemID": 30100000, "stationID": 60015187, "taxRate": 0.0, "tickerName": "DTH-C", "uniqueName": true}
+  ]);
+  return replaceEntryRows(entries, "stationOperations.jsonl", (rows) => [
+    ...rows,
+    {"_key": 20, "activityID": 7, "border": 0.4, "corridor": 0.1, "fringe": 0.0, "hub": 0.5, "manufacturingFactor": 0.95, "operationName": {"de": "Fabrik", "en": "Factory"}, "ratio": 0.8, "researchFactor": 0.98},
+    {"_key": 121, "activityID": 14, "border": 0.0, "corridor": 0.0, "fringe": 0.0, "hub": 0.0, "manufacturingFactor": 0.98, "operationName": {"de": "– Der Stützpunkt", "en": "- The Fulcrum"}, "ratio": 0.0, "researchFactor": 0.98}
+  ]);
+}
+
+const uniqueNameStationIds = [60008494, 60002212, 60008692, 60015187, 60003760, 60001825];
+
+function englishNameWarnings(warnings: string[]): unknown[] {
+  return warnings.filter((line) => line.includes('"stations_without_english_unique_name"')).map((line) => JSON.parse(line) as unknown);
+}
+
+function uniqueNamesMissingWarnings(warnings: string[]): Array<{ files: string[]; message: string }> {
+  return warnings
+    .filter((line) => line.includes('"celestial_unique_names_missing"'))
+    .map((line) => JSON.parse(line) as { files: string[]; message: string });
+}
+
+test("importSde names a station on a planet or moon with a uniqueName by that name, as ESI does, and no other station", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const archivePath = writeArchive("eve-sde-import-unique-names-", uniqueNameEntries());
+  const db = new Database(":memory:");
+  migrate(db);
+
+  const lines = await importLogLines(() => importSde(db, { archivePath, archiveUrl: "file://fixture.zip" }));
+
+  // The fixture's map files have 2 planets (Amarr VIII, Kor-Azor Prime IV) and 1 moon with a uniqueName.
+  assert.deepEqual(
+    lines.map((line) => [line.named_planets, line.named_moons]),
+    [[2, 1]]
+  );
+  assert.deepEqual(uniqueNamesMissingWarnings(warnings), []);
+
+  // Before: "Amarr VIII - Emperor Family Academy" and "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory".
+  assert.deepEqual(stationNames(db, uniqueNameStationIds), {
+    60008494: "Amarr VIII (Oris) - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory",
+    60008692: "Kor-Azor Prime II - Kor-Azor Family Bureau",
+    60015187: "Zarzakh - Deathless Custodians - The Fulcrum",
+    60003760: "Jita IV - Moon 4 - Caldari Navy Assembly Plant",
+    60001825: "Josameto VIII - Nugoeihuvi Corporation Publisher"
+  });
+  // The HQ station name of the corporation, which the LP list and drawer show, follows.
+  assert.equal(
+    db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000086").pluck().get(),
+    "Amarr VIII (Oris) - Emperor Family Academy"
+  );
+  assert.deepEqual(englishNameWarnings(warnings), [], "every uniqueName of build 3772124 has an English name");
+  db.close();
+});
+
+test("importSde keeps the built name of a station whose planet or moon has a uniqueName without English, and logs those stations once", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  // Variants: Amarr VIII's uniqueName without "en", Griklaeum's with an empty one.
+  const planets = uniqueNamePlanets.map((row) => (row._key === 40139403 ? { ...row, uniqueName: { de: "Amarr VIII (Oris)" } } : row));
+  const moons = uniqueNameMoons.map((row) => ({ ...row, uniqueName: { de: row.uniqueName.de, en: " " } }));
+  const archivePath = writeArchive("eve-sde-import-unique-no-en-", uniqueNameEntries(planets, moons));
+  const db = new Database(":memory:");
+  migrate(db);
+
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+
+  assert.deepEqual(stationNames(db, [60008494, 60002212, 60008692]), {
+    60008494: "Amarr VIII - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory",
+    60008692: "Kor-Azor Prime II - Kor-Azor Family Bureau"
+  });
+  assert.deepEqual(englishNameWarnings(warnings), [
+    { component: "sde-import", event: "stations_without_english_unique_name", count: 2, station_ids: [60008494, 60002212] }
+  ]);
+  db.close();
+});
+
+test("importSde warns once, naming the file, when mapPlanets.jsonl or mapMoons.jsonl has no row with a uniqueName", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  // A build that dropped the field: the same rows without uniqueName.
+  const withoutUniqueName = (rows: Array<Record<string, unknown>>) => rows.map(({ uniqueName: _dropped, ...rest }) => rest);
+
+  // Both files: every station gets the built name.
+  const both = writeArchive("eve-sde-import-unique-none-", uniqueNameEntries(withoutUniqueName(uniqueNamePlanets), withoutUniqueName(uniqueNameMoons)));
+  const db = new Database(":memory:");
+  migrate(db);
+  const bothLines = await importLogLines(() => importSde(db, { archivePath: both, archiveUrl: "file://fixture.zip" }));
+  assert.deepEqual(
+    bothLines.map((line) => [line.named_planets, line.named_moons]),
+    [[0, 0]]
+  );
+  assert.deepEqual(stationNames(db, [60008494, 60002212]), {
+    60008494: "Amarr VIII - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory"
+  });
+  const bothWarnings = uniqueNamesMissingWarnings(warnings);
+  assert.deepEqual(
+    bothWarnings.map((warning) => warning.files),
+    [["mapPlanets.jsonl", "mapMoons.jsonl"]]
+  );
+  assert.match(bothWarnings[0].message, /^mapPlanets\.jsonl and mapMoons\.jsonl have no row with a uniqueName/);
+  db.close();
+
+  // Only mapMoons.jsonl, prepared on the worker as the scheduler does: the count crosses to the
+  // thread that writes and logs, and the planet's station keeps its uniqueName.
+  warnings.length = 0;
+  const moonsOnly = writeArchive("eve-sde-import-unique-no-moons-", uniqueNameEntries(uniqueNamePlanets, withoutUniqueName(uniqueNameMoons)));
+  const file = fileDb("eve-sde-import-unique-no-moons-");
+  const moonLines = await importLogLines(() =>
+    importSde(file.db, { archivePath: moonsOnly, archiveUrl: "file://fixture.zip", prepare: sdeImportWorkerPreparer(file.dbPath) })
+  );
+  assert.deepEqual(
+    moonLines.map((line) => [line.prepared_on, line.named_planets, line.named_moons]),
+    [["worker", 2, 0]]
+  );
+  assert.deepEqual(stationNames(file.db, [60008494, 60002212]), {
+    60008494: "Amarr VIII (Oris) - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory"
+  });
+  const moonWarnings = uniqueNamesMissingWarnings(warnings);
+  assert.deepEqual(
+    moonWarnings.map((warning) => warning.files),
+    [["mapMoons.jsonl"]]
+  );
+  assert.match(moonWarnings[0].message, /^mapMoons\.jsonl has no row with a uniqueName/);
+  file.db.close();
+});
+
+test("importSde refuses an SDE without mapPlanets.jsonl or mapMoons.jsonl, names the file and writes nothing", async () => {
+  for (const member of ["mapPlanets.jsonl", "mapMoons.jsonl"]) {
+    await assertEntriesRejectedUntouched(
+      uniqueNameEntries().filter((entry) => entry.name !== member),
+      new RegExp(`SDE archive member not found: ${member.replace(".", "\\.")}`)
+    );
+  }
+});
+
+// The two map files hold 412,864 rows (275 MB unpacked) on build 3772124 and 182 of them carry a
+// uniqueName. readJsonl parses every row, so the import must reach them only through the line
+// filter (readJsonlLinesContaining).
+test("importSde never reads mapPlanets.jsonl or mapMoons.jsonl with the reader that parses every row", async (t) => {
+  const parsedInFull: string[] = [];
+  const filtered: string[] = [];
+  const readJsonl = SdeArchiveReader.prototype.readJsonl;
+  const readJsonlLinesContaining = SdeArchiveReader.prototype.readJsonlLinesContaining;
+  t.mock.method(SdeArchiveReader.prototype, "readJsonl", function (this: SdeArchiveReader, memberName: string, onRow: (row: unknown) => void) {
+    parsedInFull.push(memberName);
+    return readJsonl.call(this, memberName, onRow);
+  });
+  t.mock.method(
+    SdeArchiveReader.prototype,
+    "readJsonlLinesContaining",
+    function (this: SdeArchiveReader, memberName: string, needle: string, onRow: (row: unknown) => void) {
+      filtered.push(`${memberName} ${needle}`);
+      return readJsonlLinesContaining.call(this, memberName, needle, onRow);
+    }
+  );
+  const archivePath = writeArchive("eve-sde-import-map-readers-", uniqueNameEntries());
+  const db = new Database(":memory:");
+  migrate(db);
+
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+
+  assert.ok(parsedInFull.includes("npcStations.jsonl"), "the spy sees the members the import parses in full");
+  assert.deepEqual(
+    parsedInFull.filter((member) => member === "mapPlanets.jsonl" || member === "mapMoons.jsonl"),
+    []
+  );
+  assert.deepEqual(filtered.sort(), ['mapMoons.jsonl "uniqueName"', 'mapPlanets.jsonl "uniqueName"']);
+  assert.deepEqual(stationNames(db, [60008494]), { 60008494: "Amarr VIII (Oris) - Emperor Family Academy" });
+  db.close();
+});
+
 async function assertEntriesRejectedUntouched(entries: ZipEntry[], message: RegExp): Promise<void> {
   const archivePath = writeArchive("eve-sde-import-reject-", entries);
   const db = new Database(":memory:");
@@ -822,7 +1062,9 @@ test("importSde with empty blueprints.jsonl does not delete existing blueprint d
       { name: "npcCorporationDivisions.jsonl", rows: [] },
       { name: "npcCharacters.jsonl", rows: [] },
       { name: "agentsInSpace.jsonl", rows: [] },
-      { name: "stationOperations.jsonl", rows: [] }
+      { name: "stationOperations.jsonl", rows: [] },
+      { name: "mapPlanets.jsonl", rows: [] },
+      { name: "mapMoons.jsonl", rows: [] }
     ])
   );
 
@@ -904,7 +1146,7 @@ test("reimportSdeIfImporterChanged heals a database imported by the v1 importer,
   createLegacyBpManufacture(db);
   recordV1Import(db);
   assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: null });
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 4/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 1, the current importer is version 5/);
   assert.equal(readComputeDirty(db), null);
 
   const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
@@ -946,7 +1188,7 @@ test("a database imported by importer version 2 re-imports once on start and get
     })
   );
   assert.equal(db.prepare("SELECT COUNT(*) FROM factions").pluck().get(), 0);
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 2, the current importer is version 4/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 2, the current importer is version 5/);
 
   const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
 
@@ -974,7 +1216,7 @@ test("a database imported by importer version 3 re-imports once on start and onl
   for (const [id, name] of Object.entries(v3Names)) db.prepare("UPDATE stations SET name=? WHERE station_id=?").run(name, Number(id));
   db.prepare("UPDATE corporations SET hq_station_name=? WHERE corp_id=1000033").run(v3Names[60003454]);
   db.prepare("UPDATE source_imports SET metadata_json=json_set(metadata_json, '$.importerVersion', 3) WHERE source='ccp-jsonl-sde'").run();
-  assert.throws(() => recomputeAndPersist(db), /written by importer version 3, the current importer is version 4/);
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 3, the current importer is version 5/);
 
   const reader = await openSdeArchive({ archivePath, archiveUrl: "file://fixture.zip" });
   const prepared = await prepareSdeImport(reader, db);
@@ -993,7 +1235,49 @@ test("a database imported by importer version 3 re-imports once on start and onl
     db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000033").pluck().get(),
     "Maurasi VIII - Moon 14 - Caldari Business Tribunal"
   );
-  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: 4 });
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: sdeImporterVersion });
+  assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
+  assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
+  db.close();
+});
+
+test("a database imported by importer version 4 re-imports once on start and only the stations on named planets and moons change", async () => {
+  const archivePath = writeArchive("eve-sde-upgrade-v4-", uniqueNameEntries(), "eve-online-static-data-3772124-jsonl.zip");
+  const cacheDir = path.dirname(archivePath);
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath, archiveUrl: "file://fixture.zip" });
+  // Production after importer version 4: the place built from the system and the indexes.
+  const v4Names: Record<number, string> = {
+    60008494: "Amarr VIII - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory"
+  };
+  for (const [id, name] of Object.entries(v4Names)) db.prepare("UPDATE stations SET name=? WHERE station_id=?").run(name, Number(id));
+  db.prepare("UPDATE corporations SET hq_station_name=? WHERE corp_id=1000086").run(v4Names[60008494]);
+  db.prepare("UPDATE source_imports SET metadata_json=json_set(metadata_json, '$.importerVersion', 4) WHERE source='ccp-jsonl-sde'").run();
+  assert.throws(() => recomputeAndPersist(db), /written by importer version 4, the current importer is version 5/);
+
+  const reader = await openSdeArchive({ archivePath, archiveUrl: "file://fixture.zip" });
+  const prepared = await prepareSdeImport(reader, db);
+  assert.deepEqual(prepared.tables.find((table) => table.table === "stations")?.upserts.map((row) => row[0]), [60008494, 60002212]);
+  assert.ok(prepared.tables.find((table) => table.table === "corporations")?.upserts.some((row) => row[0] === 1000086));
+
+  const upgrade = await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch });
+
+  assert.equal(upgrade?.previousImporterVersion, 4);
+  assert.deepEqual(stationNames(db, uniqueNameStationIds), {
+    60008494: "Amarr VIII (Oris) - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory",
+    60008692: "Kor-Azor Prime II - Kor-Azor Family Bureau",
+    60015187: "Zarzakh - Deathless Custodians - The Fulcrum",
+    60003760: "Jita IV - Moon 4 - Caldari Navy Assembly Plant",
+    60001825: "Josameto VIII - Nugoeihuvi Corporation Publisher"
+  });
+  assert.equal(
+    db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000086").pluck().get(),
+    "Amarr VIII (Oris) - Emperor Family Academy"
+  );
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: sdeImporterVersion });
   assert.equal(readKvString(db, "compute_dirty_reason"), "sde-importer-upgrade");
   assert.equal(await reimportSdeIfImporterChanged(db, { cacheDir, fetchImpl: failingFetch }), null, "only once");
   db.close();
@@ -1509,4 +1793,74 @@ test("the scheduler's SDE jobs prepare on a worker thread: the 12:03 check (also
   assert.deepEqual(sdeDump(scheduled.db), sdeDump(warmup.db));
   warmup.db.close();
   scheduled.db.close();
+});
+
+test("startScheduler prepares its SDE imports on a worker thread: the warmup import, the catch-up's SDE check and the 12:03 check", async () => {
+  const archivePath = writeArchive("eve-sde-start-scheduler-", realSdeEntries());
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-start-scheduler-cache-"));
+  const lockRoot = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-start-scheduler-locks-"));
+  const { db, dbPath } = fileDb("eve-sde-start-scheduler-");
+  // The cron tasks are recorded instead of scheduled: no timer starts, and the test runs a job by
+  // calling what node-cron would call at its slot.
+  const slots = new Map<string, () => unknown>();
+  const stopped: string[] = [];
+  const schedule: CronScheduleFn = (_expression, task, options) => {
+    const job = String(options.name);
+    slots.set(job, () => task({ date: new Date() } as TaskContext));
+    return { on: () => undefined, stop: () => stopped.push(job), destroy: () => undefined } as unknown as CronTask;
+  };
+  // Every fetcher's lock and the backup's are held, so the warmup's fetches and the catch-up's
+  // fetchers and backup skip with refresh_lock_busy instead of calling ESI or writing a backup.
+  const held: RefreshLockHandle[] = [];
+  for (const job of [...fetcherSchedule.map((entry) => entry.job), "snapshot"]) {
+    const lock = await tryAcquireRefreshLock({ job: "test:hold", lockDir: jobLockDir(lockRoot, job), heartbeatMs: 0 });
+    assert.ok(lock.acquired, `the test holds the ${job} lock`);
+    held.push(lock.lock);
+  }
+  const events: Array<Record<string, unknown>> = [];
+  const logger = {
+    write(entry: Record<string, unknown>) {
+      events.push(entry);
+    }
+  };
+  // The HEAD fails, so each SDE check cannot tell CCP's build and imports the archive given.
+  const sdeArchive = { archivePath, archiveUrl: "file://fixture.zip", fetchImpl: failingFetch, cacheDir };
+  const changed: string[] = [];
+  const hooks = { recompute: async () => 0, computeInputsChanged: (source: string) => changed.push(source) };
+
+  let scheduler: ReturnType<typeof startScheduler> | undefined;
+  try {
+    // The warmup starts with the scheduler; the database has no SDE import yet.
+    const warmupLines = await importLogLines(async () => {
+      scheduler = startScheduler(db, dbPath, hooks, { lockRoot, logger, schedule, sdeArchive });
+      await scheduler.waitForIdle();
+    });
+    // The hourly catch-up finds the SDE check never ran; the 12:03 job then runs it again.
+    const catchUpLines = await importLogLines(async () => slots.get("fetcher-catch-up")!());
+    const scheduledLines = await importLogLines(async () => slots.get("sde-refresh")!());
+
+    assert.deepEqual(
+      { warmup: warmupLines.map((line) => line.prepared_on), catchUp: catchUpLines.map((line) => line.prepared_on), scheduled: scheduledLines.map((line) => line.prepared_on) },
+      { warmup: ["worker"], catchUp: ["worker"], scheduled: ["worker"] }
+    );
+    assert.deepEqual(events.filter((event) => event.event === "failure"), []);
+    assert.deepEqual(
+      events.filter((event) => event.event === "warmup_skip").map((event) => event.fetcher),
+      ["esi-lp", "esi-prices-cold", "esi-adjusted-prices", "esi-history"]
+    );
+    assert.deepEqual(
+      events.filter((event) => event.event === "catch_up_skip").map((event) => event.fetcher),
+      ["esi-lp", "esi-adjusted-prices", "esi-history", "killmails", "esi-contracts", "snapshot"]
+    );
+    assert.deepEqual(changed, ["sde-refresh", "sde-refresh"]);
+    assert.equal(readSdeRefreshStatus(db)?.outcome, "imported");
+  } finally {
+    scheduler?.stop();
+    await scheduler?.waitForIdle();
+    for (const lock of held) lock.release();
+    db.close();
+    fs.rmSync(lockRoot, { recursive: true, force: true });
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+  }
+  assert.deepEqual(stopped.sort(), [...slots.keys()].sort(), "stop() stops every task the scheduler registered");
 });
