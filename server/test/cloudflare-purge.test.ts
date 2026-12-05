@@ -45,6 +45,7 @@ const STATIC_PURGE_PATHS = [
   "/favicon.ico",
   "/lp/",
   "/lp/about.html",
+  "/lp/about.js",
   "/lp/favicon.svg",
   "/lp/lp.css",
   "/lp/theme.css",

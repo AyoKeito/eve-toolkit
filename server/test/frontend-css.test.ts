@@ -160,7 +160,14 @@ test("about page methodology table is not styled like the fixed leaderboard tabl
   assert.match(style, /\.methodology-table\s*\{[\s\S]*table-layout:\s*auto[\s\S]*width:\s*100%[\s\S]*min-width:\s*0/);
   assert.match(style, /\.methodology-table\s+th,\s*\.methodology-table\s+td\s*\{[\s\S]*white-space:\s*normal/);
   assert.match(style, /@media\s*\(max-width:\s*700px\)\s*\{[\s\S]*\.methodology-table\s+thead\s*\{[\s\S]*display:\s*none/);
-  assert.match(style, /\.methodology-table\s+td::before\s*\{[\s\S]*content:\s*attr\(data-label\)/);
+  // On a phone each flag is a card of plain block cells; only the severity carries its column's
+  // name. Before: every cell was a two-column grid, which scattered a rule's links and codes.
+  assert.match(style, /\.methodology-table\s+td:nth-child\(3\)::before\s*\{[^}]*content:\s*attr\(data-label\)/);
+  assert.doesNotMatch(style, /\.methodology-table\s+td\s*\{[^}]*display:\s*grid/);
+  // The leaderboard's own column rules (a third column that never wraps, a shadow on the second)
+  // do not reach the flag table. Before: one long severity took 440px and squeezed the rules.
+  assert.match(style, /\.methodology-table td:nth-child\(2\),\s*\.methodology-table td:nth-child\(3\)\s*\{[^}]*white-space:\s*normal/);
+  assert.match(style, /\.methodology-table td:nth-child\(2\)::before,\s*\.methodology-table th:nth-child\(2\)::before\s*\{\s*content:\s*none;\s*\}/);
   // formula <pre> blocks are wider than a phone viewport — they scroll instead of bleeding
   assert.match(style, /pre\s*\{[\s\S]*overflow-x:\s*auto/);
 });
@@ -170,11 +177,15 @@ test("flag chips expand to show labels and the methodology grows a TOC", () => {
   assert.match(style, /\.chip\.flag \.flag-label\s*\{\s*display:\s*none;\s*\}/);
   assert.match(style, /\.chip\.flag\.open \.flag-label\s*\{[\s\S]*?display:\s*inline[\s\S]*?white-space:\s*normal/);
   assert.match(style, /\.flag-doc-link\s*\{/);
-  assert.match(style, /\.methodology-toc\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+  // The contents list is a rail that stays in view beside the text, and a plain block on a
+  // narrow screen. Before: a wrapped row of chips above one long card.
+  assert.match(style, /\.methodology-toc\s*\{[^}]*position:\s*sticky;[^}]*top:\s*104px/);
+  assert.match(style, /@media \(max-width: 900px\) \{[\s\S]*?\.methodology-toc\s*\{[^}]*position:\s*static/);
+  assert.match(style, /\.methodology-toc a\[aria-current\]\s*\{[^}]*border-left-color:\s*var\(--accent\)/);
   // Anchor jumps must not bury the heading under the sticky desktop topbar. A flag chip's "?" opens
   // the flag's own row (flags.js flagDocHref): the row clears the topbar like the headings and is
   // marked while it is the page's target. Before: no row had an id.
-  assert.match(style, /\.summary-strip h2\[id\],\s*\.methodology-table tr\[id\]\s*\{\s*scroll-margin-top:\s*104px;\s*\}/);
+  assert.match(style, /\.about-content h2\[id\],\s*\.methodology-table tr\[id\]\s*\{\s*scroll-margin-top:\s*104px;\s*\}/);
   const target = style.match(/\.methodology-table tr:target > td\s*\{([^}]*)\}/);
   assert.ok(target, "no style marks the targeted flag row");
   assert.match(target[1]!, /background:\s*color-mix\(in srgb, var\(--accent\) 14%, var\(--panel-2\)\)/);

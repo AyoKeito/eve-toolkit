@@ -50,6 +50,8 @@ const staticPurgePaths = [
   "/favicon.ico",
   "/lp/",
   "/lp/about.html",
+  // The methodology page's own script; it imports nothing.
+  "/lp/about.js",
   "/lp/favicon.svg",
   "/lp/lp.css",
   "/lp/theme.css",

@@ -686,7 +686,9 @@ test("every flag code has a row with its own id in the about page's flag table, 
   const about = loadHtml(fs.readFileSync(path.resolve("web/lp/about.html"), "utf8"));
   const table = about("#quality-flags").nextAll("table.methodology-table").first();
   assert.equal(table.length, 1, "the flag table follows #quality-flags");
-  const tableRows = table.find("tbody > tr");
+  // A heading row opens each group of flags (server/test/about-page.test.ts); every other row is a flag's.
+  const tableRows = table.find("tbody > tr").not(".flag-group");
+  assert.equal(table.find("tbody > tr.flag-group [id], tbody > tr.flag-group[id], tbody > tr.flag-group code").length, 0);
   // The codes with no row of their own in the flag table, by id.
   const codesWithoutRow = (codes: readonly string[]) =>
     codes.filter((code) => {

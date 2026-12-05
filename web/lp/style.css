@@ -1006,7 +1006,7 @@ td:nth-child(13) {
 
 /* anchor targets must clear the sticky topbar (~88px tall on the about page); a flag chip's "?"
    opens its own row of the flag table (flags.js flagDocHref) */
-.summary-strip h2[id],
+.about-content h2[id],
 .methodology-table tr[id] {
   scroll-margin-top: 104px;
 }
@@ -1020,42 +1020,387 @@ td:nth-child(13) {
   box-shadow: inset 3px 0 0 var(--accent);
 }
 
+/* ---------- Methodology page (about.html) ----------
+   A contents rail beside one reading column. The page keeps the leaderboard's colours, font and
+   controls and sets its own reading scale: 15px copy on a line of about 70 characters, where the
+   leaderboard uses 13px for dense rows. Sections sit on the page background; only objects get a
+   panel: the ISK per LP ledger, formula blocks, the flag table and the fold-away detail blocks. */
+.about-page {
+  /* body copy: brighter than --muted, calmer than --text, which is kept for headings and leads */
+  --about-copy: #c3cfd6;
+  --about-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+.about-layout {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 820px);
+  gap: 0 56px;
+  justify-content: center;
+  align-items: start;
+  padding: 36px 24px 96px;
+}
+
+/* the contents rail: stays in view below the sticky topbar; about.js marks the section being read */
 .methodology-toc {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0 0 18px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--panel-2);
+  position: sticky;
+  top: 104px;
+  max-height: calc(100vh - 128px);
+  overflow-y: auto;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+/* on a wide screen the list is always open and has no "Contents" bar (see the 900px rules) */
+.methodology-toc summary {
+  display: none;
+}
+
+.methodology-toc ul {
+  margin: 0;
+  padding: 0;
+  border-left: 1px solid var(--line);
+  list-style: none;
+}
+
+.methodology-toc li {
+  margin: 0;
 }
 
 .methodology-toc a {
-  padding: 3px 9px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
+  display: block;
+  margin-left: -1px;
+  padding: 6px 0 6px 14px;
+  border-left: 2px solid transparent;
   color: var(--muted);
-  font-size: 12px;
   text-decoration: none;
-  white-space: nowrap;
 }
 
 .methodology-toc a:hover {
   color: var(--text);
-  border-color: var(--accent);
+}
+
+.methodology-toc a:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.methodology-toc a[aria-current] {
+  border-left-color: var(--accent);
+  color: var(--text);
+}
+
+.methodology-toc .toc-part {
+  margin: 20px 0 8px;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.methodology-toc .toc-toggle {
+  margin-top: 20px;
+  font-size: 12px;
+}
+
+/* The button is hidden in the markup until about.js can serve it. `button { display: inline-flex }`
+   above outranks the browser's own rule for [hidden], so without this it showed with scripts off. */
+.methodology-toc .toc-toggle[hidden] {
+  display: none;
+}
+
+.about-content {
+  min-width: 0;
+  color: var(--about-copy);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+.about-content > section {
+  padding: 36px 0 16px;
+  border-top: 1px solid var(--line);
+}
+
+.about-content > section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.about-content h2 {
+  margin: 0 0 14px;
+  color: var(--text);
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.012em;
+}
+
+.about-content p,
+.about-content ul {
+  max-width: 70ch;
+  margin: 0 0 14px;
+}
+
+.about-content ul {
+  padding-left: 20px;
+}
+
+.about-content li {
+  margin-bottom: 7px;
+}
+
+.about-content li::marker {
+  color: var(--subtle);
+}
+
+.about-content strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.about-content a {
+  text-underline-offset: 2px;
+}
+
+/* a section's opening summary: one or two sentences in the heading colour */
+.about-content .about-lead {
+  max-width: 62ch;
+  margin-bottom: 20px;
+  color: var(--text);
+  font-size: 17px;
+  line-height: 1.55;
+}
+
+.about-content code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--panel-3);
+  color: var(--text);
+  font: 0.86em/1.4 var(--about-mono);
+  /* an API path or a long identifier wraps instead of widening a phone's page */
+  overflow-wrap: anywhere;
+}
+
+.about-content pre {
+  margin: 4px 0 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font: 12.5px/1.6 var(--about-mono);
+}
+
+.about-content pre code {
+  padding: 0;
+  background: none;
+  font: inherit;
+  overflow-wrap: normal;
+}
+
+/* The fold-away detail blocks. Each is a bordered row whose summary names what is inside; no
+   element inside one carries an id, so a link never lands in a closed block. */
+.about-content details {
+  margin: 0 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+}
+
+.about-content summary {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 42px;
+  padding: 8px 14px;
+  border-radius: 7px;
+  color: var(--text);
+  font-weight: 550;
+  line-height: 1.35;
+  list-style: none;
+  cursor: pointer;
+}
+
+.about-content summary::-webkit-details-marker {
+  display: none;
+}
+
+.about-content summary::before {
+  content: "";
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  margin-left: 2px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(-45deg);
+}
+
+.about-content details[open] > summary::before {
+  transform: rotate(45deg) translate(-2px, -2px);
+}
+
+.about-content summary:hover {
+  background: var(--panel-2);
+}
+
+.about-content details[open] > summary {
+  border-bottom: 1px solid var(--line);
+  border-radius: 7px 7px 0 0;
+}
+
+.about-content details > :not(summary) {
+  margin-right: 16px;
+  margin-left: 16px;
+}
+
+.about-content details > summary + * {
+  margin-top: 14px;
+}
+
+.about-content details > ul {
+  margin-left: 16px;
+}
+
+/* a detail block inside a list item (the 28-day window under Data sources) */
+.about-content li > details {
+  margin-top: 8px;
+}
+
+/* the first detail block after running text keeps a little more air */
+.about-content p + details,
+.about-content ul + details,
+.about-content pre + details,
+.about-content figure + details {
+  margin-top: 22px;
+}
+
+/* The ISK per LP ledger under "What this tool ranks": the calculation as the steps of a ledger,
+   split into two columns where the two ways of selling differ. Built from divs with table roles,
+   so none of the leaderboard's table rules (sticky cells, nowrap, fixed widths) reach it. */
+.ledger {
+  margin: 26px 0 28px;
+}
+
+.ledger figcaption {
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.ledger-grid {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  box-shadow: var(--shadow);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.ledger-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.45fr) minmax(0, 1.45fr);
+  border-top: 1px solid var(--line);
+}
+
+.ledger-row > * {
+  padding: 10px 14px;
+}
+
+.ledger-row > * + * {
+  border-left: 1px solid color-mix(in srgb, var(--line) 64%, transparent);
+}
+
+/* the column headings look like the leaderboard's table headings */
+.ledger-head {
+  border-top: 0;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.ledger-step {
+  display: flex;
+  gap: 10px;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ledger-op {
+  flex: 0 0 14px;
+  color: var(--muted);
+  font-family: var(--about-mono);
+  font-weight: 700;
+  text-align: center;
+}
+
+.ledger-op.ledger-plus {
+  color: var(--success);
+}
+
+.ledger-op.ledger-minus {
+  color: color-mix(in srgb, var(--danger) 78%, var(--text));
+}
+
+.ledger-both {
+  grid-column: 2 / 4;
+}
+
+/* a rule above each "=" line, as under a column of figures */
+.ledger-row.ledger-sum,
+.ledger-row.ledger-result {
+  border-top-color: var(--line-strong);
+}
+
+.ledger-row.ledger-result {
+  border-top-width: 3px;
+  border-top-style: double;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+}
+
+.ledger-result .ledger-step,
+.ledger-result .ledger-op {
+  color: var(--accent);
+}
+
+/* the note before the three sections for whoever runs the site */
+.about-part {
+  margin-top: 20px;
+  padding-top: 28px;
+  border-top: 1px solid var(--line-strong);
+}
+
+.about-content .about-part-title {
+  margin-bottom: 4px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.about-content .about-part p:last-child {
+  margin-bottom: 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.about-content .about-part + section {
+  padding-top: 28px;
+  border-top: 0;
 }
 
 .methodology-table {
   table-layout: auto;
-  /* the base leaderboard table is width: max-content — unwrapped prose here
-     would push the table past the 980px methodology column */
+  /* the base leaderboard table is width: max-content; unwrapped prose here
+     would push the table past the methodology column */
   width: 100%;
   max-width: 100%;
   min-width: 0;
-  margin: 10px 0 14px;
+  margin: 22px 0 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
+  background: var(--panel);
+  font-size: 14px;
+  line-height: 1.5;
   overflow: hidden;
 }
 
@@ -1083,12 +1428,79 @@ td:nth-child(13) {
 
 .methodology-table td:nth-child(1),
 .methodology-table th:nth-child(1) {
-  width: 190px;
+  width: 236px;
+}
+
+.methodology-table thead th {
+  padding: 8px 12px;
 }
 
 .methodology-table td:nth-child(3),
 .methodology-table th:nth-child(3) {
-  width: 160px;
+  width: 150px;
+}
+
+.methodology-table td {
+  padding: 10px 12px;
+  background: transparent;
+}
+
+/* The leaderboard's column rules match these cells too, and some come later in this file: its
+   third column never wraps, its second has tighter lines and a shadow on its edge (::before). */
+.methodology-table td:nth-child(2),
+.methodology-table td:nth-child(3) {
+  line-height: inherit;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: normal;
+}
+
+.methodology-table td:nth-child(2)::before,
+.methodology-table th:nth-child(2)::before {
+  content: none;
+}
+
+/* the rest of a long rule, folded inside its cell */
+.about-content .flag-more {
+  margin: 6px 0 0;
+  border: 0;
+  background: transparent;
+}
+
+.about-content .flag-more > summary {
+  display: inline-flex;
+  gap: 9px;
+  min-height: 0;
+  padding: 2px 0;
+  border: 0;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.about-content .flag-more > summary:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.about-content .flag-more > p {
+  margin: 6px 0 0;
+}
+
+/* a heading row for each group of flags (what the flags in it warn about) */
+.methodology-table .flag-group th {
+  width: auto;
+  padding: 9px 12px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 650;
+  text-transform: none;
+}
+
+/* the last row of each group has no bottom border (tr:last-child), so the heading draws the line */
+.methodology-table tbody + tbody .flag-group th {
+  border-top: 1px solid var(--line);
 }
 
 .methodology-table code {
@@ -1134,21 +1546,189 @@ pre {
     width: 100%;
   }
 
+  /* A card per flag: the chip and code, the rule, then the severity. The cells are plain blocks;
+     as grid containers they scattered a rule's links and codes over two columns. */
   .methodology-table td {
-    display: grid;
-    grid-template-columns: 96px minmax(0, 1fr);
-    gap: 12px;
-    padding: 8px 10px;
+    display: block;
+    padding: 0 12px 10px;
     border-right: 0;
+    border-bottom: 0;
     text-align: left;
   }
 
-  .methodology-table td::before {
-    content: attr(data-label);
+  .methodology-table td:nth-child(1) {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-top: 12px;
+  }
+
+  .methodology-table td:nth-child(1) .chip.flag {
+    margin-bottom: 0;
+  }
+
+  /* only the severity needs its column's name on a card */
+  .methodology-table td:nth-child(3) {
+    padding-bottom: 12px;
     color: var(--muted);
-    font-size: 11px;
-    font-weight: 800;
-    text-transform: uppercase;
+  }
+
+  .methodology-table td:nth-child(3)::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+  }
+
+  /* a group heading is a plain label between the cards, not a card */
+  .methodology-table tr.flag-group {
+    margin: 22px 0 8px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .methodology-table .flag-group th,
+  .methodology-table tbody + tbody .flag-group th {
+    display: block;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    font-size: 14px;
+  }
+
+  .methodology-table tbody:first-of-type tr.flag-group {
+    margin-top: 0;
+  }
+}
+
+/* Methodology page on a narrow screen: one column, and the contents list becomes a fold-away
+   block at the top (about.js closes it on load; without the script it stays open). */
+@media (max-width: 900px) {
+  .about-layout {
+    display: block;
+    padding: 16px 14px 72px;
+  }
+
+  /* the topbar is not sticky here (mobile.css), so a link target sits near the top */
+  .about-content h2[id],
+  .methodology-table tr[id] {
+    scroll-margin-top: 16px;
+  }
+
+  .methodology-toc {
+    position: static;
+    max-height: none;
+    margin-bottom: 26px;
+    overflow: visible;
+    font-size: 14px;
+  }
+
+  .methodology-toc details {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--panel-2);
+  }
+
+  .methodology-toc summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 44px;
+    padding: 0 14px;
+    color: var(--text);
+    font-weight: 600;
+    list-style: none;
+    cursor: pointer;
+  }
+
+  .methodology-toc summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .methodology-toc summary::after {
+    content: "";
+    width: 7px;
+    height: 7px;
+    margin-right: 4px;
+    border-right: 1.5px solid var(--muted);
+    border-bottom: 1.5px solid var(--muted);
+    transform: rotate(45deg) translate(-2px, -2px);
+  }
+
+  .methodology-toc details[open] > summary::after {
+    transform: rotate(-135deg) translate(-2px, -2px);
+  }
+
+  .methodology-toc details[open] > summary {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .methodology-toc ul {
+    padding: 4px 14px;
+    border-left: 0;
+  }
+
+  .methodology-toc a {
+    margin-left: 0;
+    padding: 10px 0;
+    border-left: 0;
+  }
+
+  .methodology-toc a[aria-current] {
+    color: var(--muted);
+  }
+
+  .methodology-toc .toc-part {
+    margin: 8px 14px 0;
+  }
+
+  .methodology-toc .toc-toggle {
+    min-height: 40px;
+    margin-top: 10px;
+    font-size: 13px;
+  }
+
+  .about-content > section {
+    padding: 34px 0 18px;
+  }
+
+  .about-content h2 {
+    font-size: 21px;
+  }
+
+  .about-content .about-lead {
+    font-size: 16px;
+  }
+
+  .about-content pre {
+    padding: 12px;
+    font-size: 12px;
+  }
+
+  .about-content summary {
+    min-height: 44px;
+  }
+
+  .ledger-grid {
+    font-size: 13px;
+  }
+
+  .ledger-row {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr) minmax(0, 1.1fr);
+  }
+
+  .ledger-row > * {
+    padding: 9px 10px;
+  }
+
+  .ledger-step {
+    gap: 6px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .about-content summary::before,
+  .methodology-toc summary::after {
+    transition: transform 140ms ease;
   }
 }
 

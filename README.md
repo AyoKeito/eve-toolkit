@@ -533,6 +533,14 @@ ask, so it never raises that flag. Every row carries a queue-aware estimated fil
 the daily volume); the opt-in realistic-patient mode discounts sell-order valuations by fill time
 and relist fees. The quality flags are defined on the methodology page (`web/lp/about.html`).
 
+The methodology page is layered for players: each section opens with a one or two sentence summary,
+the long detail sits in `<details>` blocks, and the three sections on running the site (refresh
+cadence, loading and diagnostics, API and health) come last. Two rules keep its links working, and
+`server/test/about-page.test.ts` checks both: the flag table is never inside a detail block, and no
+element inside a detail block carries an `id`, so a link never lands in a closed block.
+`web/lp/about.js` adds the button that opens or closes every block, marks the section being read in
+the contents list, and folds that list away below 900px; the page reads the same without it.
+
 ## Docker And Portainer
 
 The app runs as a single Compose service on port `3004`:

@@ -8,7 +8,7 @@ const lpWebDir = path.resolve("web/lp");
 const missionsWebDir = path.resolve("web/missions");
 
 test("LP frontend assets live under the lp web namespace", () => {
-  for (const fileName of ["index.html", "about.html", "favicon.svg", "app.js", "diagnostics.js", "ui-model.js", "theme.css", "style.css", "mobile.css", "polish.css", "lp.css"]) {
+  for (const fileName of ["index.html", "about.html", "about.js", "favicon.svg", "app.js", "diagnostics.js", "ui-model.js", "theme.css", "style.css", "mobile.css", "polish.css", "lp.css"]) {
     assert.ok(fs.existsSync(path.join(lpWebDir, fileName)), `missing web/lp/${fileName}`);
   }
 });
