@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
+import zlib from "node:zlib";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { getBlueprintRecipe } from "../src/calc/manufacture.js";
@@ -32,6 +33,12 @@ import { readSdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
 interface ZipEntry {
   name: string;
   rows: unknown[];
+  /**
+   * Write the entry deflated (method 8) instead of stored, passing the deflated bytes through this
+   * function first: an identity gives a readable entry, a cut one a corrupt entry. The sizes and
+   * the CRC in the headers stay those of the rows.
+   */
+  deflated?: (bytes: Buffer) => Buffer;
 }
 
 function crc32(buffer: Buffer): number {
@@ -66,32 +73,34 @@ function zipBuffer(entries: ZipEntry[]): Buffer {
     const name = Buffer.from(entry.name);
     const content = Buffer.from(`${entry.rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
     const crc = crc32(content);
+    const method = entry.deflated === undefined ? 0 : 8;
+    const data = entry.deflated === undefined ? content : entry.deflated(zlib.deflateRawSync(content));
     const localHeader = Buffer.concat([
       u32(0x04034b50),
       u16(20),
       u16(0),
-      u16(0),
+      u16(method),
       u16(0),
       u16(0),
       u32(crc),
-      u32(content.length),
+      u32(data.length),
       u32(content.length),
       u16(name.length),
       u16(0),
       name
     ]);
-    localParts.push(localHeader, content);
+    localParts.push(localHeader, data);
     centralParts.push(
       Buffer.concat([
         u32(0x02014b50),
         u16(20),
         u16(20),
         u16(0),
-        u16(0),
+        u16(method),
         u16(0),
         u16(0),
         u32(crc),
-        u32(content.length),
+        u32(data.length),
         u32(content.length),
         u16(name.length),
         u16(0),
@@ -103,7 +112,7 @@ function zipBuffer(entries: ZipEntry[]): Buffer {
         name
       ])
     );
-    offset += localHeader.length + content.length;
+    offset += localHeader.length + data.length;
   }
 
   const central = Buffer.concat(centralParts);
@@ -156,6 +165,13 @@ const realFactionRows = [
   {"_key": 500014, "corporationID": 1000129, "iconID": 1720, "memberRaces": [8], "name": {"de": "ORE", "en": "ORE"}, "sizeFactor": 3.0, "solarSystemID": 30004504, "uniqueName": true},
   {"_key": 500016, "corporationID": 1000130, "iconID": 1004, "memberRaces": [1, 2, 4, 8], "name": {"de": "Servant Sisters of EVE", "en": "Servant Sisters of EVE"}, "sizeFactor": 3.0, "solarSystemID": 30001978, "uniqueName": true}
 ];
+
+// A planet and a moon with a uniqueName, without coordinates, statistics, attributes and id lists,
+// and with the localized names cut to "de"/"en". Every real build has such rows (44 planets and 138
+// moons in build 3772124), so the fixture has one of each, and importing it logs no
+// celestial_unique_names_missing warning. No fixture station orbits Uplingur IV or its Moon 1.
+const uplingurPlanetRow = {"_key": 40002444, "celestialIndex": 4, "orbitID": 40002417, "solarSystemID": 30000037, "typeID": 12, "uniqueName": {"de": "Uplingur IV (Ndoria)", "en": "Uplingur IV (Ndoria)"}};
+const uplingurMoonRow = {"_key": 40002445, "celestialIndex": 4, "orbitID": 40002444, "orbitIndex": 1, "solarSystemID": 30000037, "typeID": 14, "uniqueName": {"de": "Uplingur IV (Ndoria) - Moon 1", "en": "Uplingur IV (Ndoria) - Moon 1"}};
 
 function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRows: unknown[] = realFactionRows): ZipEntry[] {
   return [
@@ -220,10 +236,11 @@ function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRow
       rows: [{"_key": 20000020, "factionID": 500001, "name": {"de": "Kimotoro", "en": "Kimotoro"}, "regionID": 10000002, "wormholeClassID": 7}]
     },
     // The planet and moons the stations below orbit (their orbitID), without coordinates,
-    // statistics, attributes and id lists. None has a uniqueName.
+    // statistics, attributes and id lists; none of them has a uniqueName. Then Uplingur IV and its
+    // Moon 1, which have one and which no station here orbits.
     {
       name: "mapPlanets.jsonl",
-      rows: [{"_key": 40009934, "celestialIndex": 8, "orbitID": 40009916, "solarSystemID": 30000156, "typeID": 2016}]
+      rows: [{"_key": 40009934, "celestialIndex": 8, "orbitID": 40009916, "solarSystemID": 30000156, "typeID": 2016}, uplingurPlanetRow]
     },
     {
       name: "mapMoons.jsonl",
@@ -234,7 +251,8 @@ function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRow
         {"_key": 40126343, "celestialIndex": 4, "orbitID": 40126339, "orbitIndex": 3, "solarSystemID": 30001978, "typeID": 14},
         {"_key": 40177539, "celestialIndex": 9, "orbitID": 40177532, "orbitIndex": 7, "solarSystemID": 30002798, "typeID": 14},
         {"_key": 40285060, "celestialIndex": 8, "orbitID": 40285059, "orbitIndex": 1, "solarSystemID": 30004504, "typeID": 14},
-        {"_key": 40316813, "celestialIndex": 9, "orbitID": 40316810, "orbitIndex": 3, "solarSystemID": 30005001, "typeID": 14}
+        {"_key": 40316813, "celestialIndex": 9, "orbitID": 40316810, "orbitIndex": 3, "solarSystemID": 30005001, "typeID": 14},
+        uplingurMoonRow
       ]
     },
     {
@@ -773,6 +791,12 @@ function uniqueNamesMissingWarnings(warnings: string[]): Array<{ files: string[]
     .map((line) => JSON.parse(line) as { files: string[]; message: string });
 }
 
+function mapFilesMissingWarnings(warnings: string[]): Array<{ files: string[]; message: string }> {
+  return warnings
+    .filter((line) => line.includes('"celestial_map_files_missing"'))
+    .map((line) => JSON.parse(line) as { files: string[]; message: string });
+}
+
 test("importSde names a station on a planet or moon with a uniqueName by that name, as ESI does, and no other station", async (t) => {
   const warnings: string[] = [];
   t.mock.method(console, "warn", (line: unknown) => {
@@ -784,12 +808,14 @@ test("importSde names a station on a planet or moon with a uniqueName by that na
 
   const lines = await importLogLines(() => importSde(db, { archivePath, archiveUrl: "file://fixture.zip" }));
 
-  // The fixture's map files have 2 planets (Amarr VIII, Kor-Azor Prime IV) and 1 moon with a uniqueName.
+  // The fixture's map files have 3 planets (Uplingur IV, Amarr VIII, Kor-Azor Prime IV) and 2 moons
+  // (Uplingur IV - Moon 1, Griklaeum) with a uniqueName.
   assert.deepEqual(
     lines.map((line) => [line.named_planets, line.named_moons]),
-    [[2, 1]]
+    [[3, 2]]
   );
   assert.deepEqual(uniqueNamesMissingWarnings(warnings), []);
+  assert.deepEqual(mapFilesMissingWarnings(warnings), []);
 
   // Before: "Amarr VIII - Emperor Family Academy" and "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory".
   assert.deepEqual(stationNames(db, uniqueNameStationIds), {
@@ -839,11 +865,16 @@ test("importSde warns once, naming the file, when mapPlanets.jsonl or mapMoons.j
   t.mock.method(console, "warn", (line: unknown) => {
     warnings.push(String(line));
   });
-  // A build that dropped the field: the same rows without uniqueName.
-  const withoutUniqueName = (rows: Array<Record<string, unknown>>) => rows.map(({ uniqueName: _dropped, ...rest }) => rest);
+  // A build that dropped the field: the same rows without uniqueName, in every row of the file,
+  // also the shared fixture's Uplingur IV rows.
+  const withoutUniqueNames = (entries: ZipEntry[], ...files: string[]) =>
+    files.reduce(
+      (current, file) => replaceEntryRows(current, file, (rows) => (rows as SdeRow[]).map(({ uniqueName: _dropped, ...rest }) => rest)),
+      entries
+    );
 
   // Both files: every station gets the built name.
-  const both = writeArchive("eve-sde-import-unique-none-", uniqueNameEntries(withoutUniqueName(uniqueNamePlanets), withoutUniqueName(uniqueNameMoons)));
+  const both = writeArchive("eve-sde-import-unique-none-", withoutUniqueNames(uniqueNameEntries(), "mapPlanets.jsonl", "mapMoons.jsonl"));
   const db = new Database(":memory:");
   migrate(db);
   const bothLines = await importLogLines(() => importSde(db, { archivePath: both, archiveUrl: "file://fixture.zip" }));
@@ -861,19 +892,20 @@ test("importSde warns once, naming the file, when mapPlanets.jsonl or mapMoons.j
     [["mapPlanets.jsonl", "mapMoons.jsonl"]]
   );
   assert.match(bothWarnings[0].message, /^mapPlanets\.jsonl and mapMoons\.jsonl have no row with a uniqueName/);
+  assert.deepEqual(mapFilesMissingWarnings(warnings), [], "both files are there");
   db.close();
 
   // Only mapMoons.jsonl, prepared on the worker as the scheduler does: the count crosses to the
   // thread that writes and logs, and the planet's station keeps its uniqueName.
   warnings.length = 0;
-  const moonsOnly = writeArchive("eve-sde-import-unique-no-moons-", uniqueNameEntries(uniqueNamePlanets, withoutUniqueName(uniqueNameMoons)));
+  const moonsOnly = writeArchive("eve-sde-import-unique-no-moons-", withoutUniqueNames(uniqueNameEntries(), "mapMoons.jsonl"));
   const file = fileDb("eve-sde-import-unique-no-moons-");
   const moonLines = await importLogLines(() =>
     importSde(file.db, { archivePath: moonsOnly, archiveUrl: "file://fixture.zip", prepare: sdeImportWorkerPreparer(file.dbPath) })
   );
   assert.deepEqual(
     moonLines.map((line) => [line.prepared_on, line.named_planets, line.named_moons]),
-    [["worker", 2, 0]]
+    [["worker", 3, 0]]
   );
   assert.deepEqual(stationNames(file.db, [60008494, 60002212]), {
     60008494: "Amarr VIII (Oris) - Emperor Family Academy",
@@ -885,16 +917,248 @@ test("importSde warns once, naming the file, when mapPlanets.jsonl or mapMoons.j
     [["mapMoons.jsonl"]]
   );
   assert.match(moonWarnings[0].message, /^mapMoons\.jsonl has no row with a uniqueName/);
+  assert.deepEqual(mapFilesMissingWarnings(warnings), [], "both files are there");
   file.db.close();
 });
 
-test("importSde refuses an SDE without mapPlanets.jsonl or mapMoons.jsonl, names the file and writes nothing", async () => {
-  for (const member of ["mapPlanets.jsonl", "mapMoons.jsonl"]) {
+// An archive without one or both map files, imported over the complete one. The stations of the
+// fixture that change are the two on named bodies: Amarr VIII (Oris)'s (a planet) and Griklaeum's
+// (a moon). Griklaeum's uniqueName names its planet too, so without mapPlanets.jsonl that station
+// keeps its whole name. Of the corporations, only Emperor Family's HQ station name (Amarr VIII
+// (Oris)'s) changes.
+const namedPlanetStation = "Amarr VIII (Oris) - Emperor Family Academy";
+const builtPlanetStation = "Amarr VIII - Emperor Family Academy";
+const namedMoonStation = "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation Factory";
+const builtMoonStation = "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory";
+const missingMapFileCases = [
+  {
+    missing: ["mapPlanets.jsonl", "mapMoons.jsonl"],
+    counts: [null, null],
+    names: { 60008494: builtPlanetStation, 60002212: builtMoonStation },
+    changedStations: [60002212, 60008494],
+    changedCorporations: [1000086]
+  },
+  {
+    missing: ["mapPlanets.jsonl"],
+    counts: [null, 2],
+    names: { 60008494: builtPlanetStation, 60002212: namedMoonStation },
+    changedStations: [60008494],
+    changedCorporations: [1000086]
+  },
+  {
+    missing: ["mapMoons.jsonl"],
+    counts: [3, null],
+    names: { 60008494: namedPlanetStation, 60002212: builtMoonStation },
+    changedStations: [60002212],
+    changedCorporations: []
+  }
+];
+
+function changedRowKeys(before: SdeDump, after: SdeDump, table: string, key: string): number[] {
+  const stored = new Map(before[table]!.map((row) => [row[key] as number, JSON.stringify(row)]));
+  return after[table]!.filter((row) => stored.get(row[key] as number) !== JSON.stringify(row)).map((row) => row[key] as number);
+}
+
+// The fixture's Lost Agent (3990002) is located at a planet id, so every import of it logs one
+// agents_skipped line while it prepares. A worker thread has its own console, which a mock on this
+// thread does not replace, so on a worker that line goes to the test run's stderr. The tests of the
+// missing map files prepare on a worker and are not about agents, so their archives leave it out.
+function withoutUnplaceableAgent(entries: ZipEntry[]): ZipEntry[] {
+  return replaceEntryRows(entries, "npcCharacters.jsonl", (rows) => (rows as SdeRow[]).filter((row) => row._key !== 3990002));
+}
+
+// The shared fixture carries one named planet and one named moon, as real SDE data always does.
+// Without them every test that imports it printed celestial_unique_names_missing: 32 lines per
+// test run before they were added.
+test("importSde of the shared fixture logs no warning about planet or moon names", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const db = new Database(":memory:");
+  migrate(db);
+
+  const lines = await importLogLines(() =>
+    importSde(db, { archivePath: writeArchive("eve-sde-import-quiet-", realSdeEntries()), archiveUrl: "file://fixture.zip" })
+  );
+
+  assert.deepEqual(
+    lines.map((line) => [line.named_planets, line.named_moons]),
+    [[1, 1]]
+  );
+  assert.deepEqual(uniqueNamesMissingWarnings(warnings), []);
+  assert.deepEqual(mapFilesMissingWarnings(warnings), []);
+  assert.deepEqual(englishNameWarnings(warnings), []);
+  db.close();
+});
+
+test("importSde logs both warnings once when one map file is absent and the other has no row with a uniqueName", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const entries = replaceEntryRows(
+    uniqueNameEntries().filter((entry) => entry.name !== "mapPlanets.jsonl"),
+    "mapMoons.jsonl",
+    (rows) => (rows as SdeRow[]).map(({ uniqueName: _dropped, ...rest }) => rest)
+  );
+  const db = new Database(":memory:");
+  migrate(db);
+
+  const lines = await importLogLines(() =>
+    importSde(db, { archivePath: writeArchive("eve-sde-import-absent-and-unnamed-", entries), archiveUrl: "file://fixture.zip" })
+  );
+
+  assert.deepEqual(
+    lines.map((line) => [line.named_planets, line.named_moons]),
+    [[null, 0]]
+  );
+  assert.deepEqual(
+    mapFilesMissingWarnings(warnings).map((warning) => warning.files),
+    [["mapPlanets.jsonl"]]
+  );
+  assert.deepEqual(
+    uniqueNamesMissingWarnings(warnings).map((warning) => warning.files),
+    [["mapMoons.jsonl"]]
+  );
+  assert.deepEqual(stationNames(db, [60008494, 60002212]), {
+    60008494: "Amarr VIII - Emperor Family Academy",
+    60002212: "Kor-Azor Prime IV - Moon 1 - Ishukone Corporation Factory"
+  });
+  db.close();
+});
+
+test("importSde goes on without mapPlanets.jsonl or mapMoons.jsonl, builds the names that file gave, and warns once, naming it", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const complete = writeArchive("eve-sde-import-map-complete-", withoutUnplaceableAgent(uniqueNameEntries()));
+  // What an import of the complete archive writes over itself: the corporations whose agent flags
+  // from the static lists differ from the stored ones (see the same-build test below). An import
+  // without a map file writes those rows, the changed station rows, and the corporations whose HQ
+  // station name changed (Emperor Family is among the former already).
+  const sameBuild = new Database(":memory:");
+  migrate(sameBuild);
+  await importLogLines(() => importSde(sameBuild, { archivePath: complete, archiveUrl: "file://complete.zip" }));
+  const sameBuildPrepared = await prepareSdeImport(await openSdeArchive({ archivePath: complete, archiveUrl: "file://complete.zip" }), sameBuild);
+  const sameBuildChanges = sameBuildPrepared.tables.filter((table) => table.upserts.length > 0 || table.deletes.length > 0);
+  assert.deepEqual(
+    sameBuildChanges.map((table) => table.table),
+    ["corporations"]
+  );
+  const sameBuildCorporations = sameBuildChanges[0]!.upserts.map((row) => row[0] as number);
+  sameBuild.close();
+  for (const kase of missingMapFileCases) {
+    const archivePath = writeArchive(
+      "eve-sde-import-map-missing-",
+      withoutUnplaceableAgent(uniqueNameEntries()).filter((entry) => !kase.missing.includes(entry.name))
+    );
+    for (const onWorker of [false, true]) {
+      const what = `without ${kase.missing.join(" and ")}, prepared on the ${onWorker ? "worker" : "calling thread"}`;
+      const { db, dbPath } = fileDb("eve-sde-import-map-missing-");
+      await importLogLines(() => importSde(db, { archivePath: complete, archiveUrl: "file://complete.zip" }));
+      const before = sdeDump(db);
+      warnings.length = 0;
+
+      const lines = await importLogLines(() =>
+        importSde(db, { archivePath, archiveUrl: "file://fixture.zip", ...(onWorker ? { prepare: sdeImportWorkerPreparer(dbPath) } : {}) })
+      );
+
+      assert.deepEqual(
+        lines.map((line) => [line.prepared_on, line.named_planets, line.named_moons, line.rows_written, line.rows_deleted]),
+        [[onWorker ? "worker" : "calling_thread", ...kase.counts, kase.changedStations.length + new Set([...sameBuildCorporations, ...kase.changedCorporations]).size, 0]],
+        what
+      );
+      assert.deepEqual(
+        stationNames(db, uniqueNameStationIds),
+        {
+          ...kase.names,
+          60008692: "Kor-Azor Prime II - Kor-Azor Family Bureau",
+          60015187: "Zarzakh - Deathless Custodians - The Fulcrum",
+          60003760: "Jita IV - Moon 4 - Caldari Navy Assembly Plant",
+          60001825: "Josameto VIII - Nugoeihuvi Corporation Publisher"
+        },
+        what
+      );
+      // Only those stations, and Emperor Family's HQ station name with Amarr VIII (Oris)'s, change.
+      const after = sdeDump(db);
+      assert.deepEqual(changedRowKeys(before, after, "stations", "station_id").sort((a, b) => a - b), kase.changedStations, what);
+      assert.deepEqual(changedRowKeys(before, after, "corporations", "corp_id"), kase.changedCorporations, what);
+      assert.equal(db.prepare("SELECT hq_station_name FROM corporations WHERE corp_id=1000086").pluck().get(), kase.names[60008494], what);
+      // The rest of the import ran and is recorded.
+      assert.equal(db.prepare("SELECT COUNT(*) FROM stations").pluck().get(), 12, what);
+      assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: sdeImporterVersion }, what);
+
+      const missingWarnings = mapFilesMissingWarnings(warnings);
+      assert.deepEqual(
+        missingWarnings.map((warning) => warning.files),
+        [kase.missing],
+        `${what}: one warning per import, on the thread that writes`
+      );
+      assert.match(missingWarnings[0].message, new RegExp(`^${kase.missing.join(" and ").replaceAll(".", "\\.")} (is|are) not in the SDE archive`));
+      assert.deepEqual(uniqueNamesMissingWarnings(warnings), [], `${what}: the file that is there has its names`);
+      db.close();
+    }
+  }
+});
+
+test("importSde still refuses an SDE without any other member it reads, names the member and writes nothing", async () => {
+  const required = realSdeEntries()
+    .map((entry) => entry.name)
+    .filter((name) => !["_sde.jsonl", "mapPlanets.jsonl", "mapMoons.jsonl"].includes(name));
+  assert.equal(required.length, 15);
+  for (const member of required) {
     await assertEntriesRejectedUntouched(
-      uniqueNameEntries().filter((entry) => entry.name !== member),
+      realSdeEntries().filter((entry) => entry.name !== member),
       new RegExp(`SDE archive member not found: ${member.replace(".", "\\.")}`)
     );
   }
+  // Prepared on the worker, the refusal crosses to the thread that writes, which writes nothing.
+  const archivePath = writeArchive("eve-sde-import-no-stations-", realSdeEntries().filter((entry) => entry.name !== "npcStations.jsonl"));
+  const { db, dbPath } = fileDb("eve-sde-import-no-stations-");
+  await assert.rejects(
+    importSde(db, { archivePath, archiveUrl: "file://fixture.zip", prepare: sdeImportWorkerPreparer(dbPath) }),
+    /SDE archive member not found: npcStations\.jsonl/
+  );
+  assert.equal(db.prepare("SELECT COUNT(*) FROM types").pluck().get(), 0);
+  assert.equal(db.prepare("SELECT COUNT(*) FROM source_imports").pluck().get(), 0);
+  db.close();
+});
+
+// Only a member the archive does not have is passed over. One it has but cannot read fails the
+// import as before: here mapPlanets.jsonl deflated and cut short, which the ZIP reader reports as
+// "unexpected end of file". (A malformed JSON line that names uniqueName is skipped and logged, as
+// in every member: sde-archive.test.ts.)
+test("importSde refuses a mapPlanets.jsonl it cannot read and writes nothing, also on the worker", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  const deflate = (cut: boolean) =>
+    uniqueNameEntries().map((entry) =>
+      entry.name === "mapPlanets.jsonl" ? { ...entry, deflated: (bytes: Buffer) => (cut ? bytes.subarray(0, Math.floor(bytes.length / 2)) : bytes) } : entry
+    );
+  // The same entry deflated whole is read: the failure below is the cut, not the deflating.
+  const readable = writeArchive("eve-sde-import-map-deflated-", deflate(false));
+  const db = new Database(":memory:");
+  migrate(db);
+  await importLogLines(() => importSde(db, { archivePath: readable, archiveUrl: "file://fixture.zip" }));
+  assert.deepEqual(stationNames(db, [60008494]), { 60008494: namedPlanetStation });
+  assert.deepEqual(mapFilesMissingWarnings(warnings), []);
+  db.close();
+
+  const corrupt = deflate(true);
+  await assertEntriesRejectedUntouched(corrupt, /unexpected end of file/);
+  const archivePath = writeArchive("eve-sde-import-map-corrupt-", corrupt);
+  const file = fileDb("eve-sde-import-map-corrupt-");
+  await assert.rejects(
+    importSde(file.db, { archivePath, archiveUrl: "file://fixture.zip", prepare: sdeImportWorkerPreparer(file.dbPath) }),
+    /^Error: SDE import preparation of .*eve-sde-import-map-corrupt-.*fixture\.zip failed: unexpected end of file$/
+  );
+  assert.equal(file.db.prepare("SELECT COUNT(*) FROM stations").pluck().get(), 0);
+  assert.equal(file.db.prepare("SELECT COUNT(*) FROM source_imports").pluck().get(), 0);
+  file.db.close();
 });
 
 // The two map files hold 412,864 rows (275 MB unpacked) on build 3772124 and 182 of them carry a
@@ -1063,8 +1327,8 @@ test("importSde with empty blueprints.jsonl does not delete existing blueprint d
       { name: "npcCharacters.jsonl", rows: [] },
       { name: "agentsInSpace.jsonl", rows: [] },
       { name: "stationOperations.jsonl", rows: [] },
-      { name: "mapPlanets.jsonl", rows: [] },
-      { name: "mapMoons.jsonl", rows: [] }
+      { name: "mapPlanets.jsonl", rows: [uplingurPlanetRow] },
+      { name: "mapMoons.jsonl", rows: [uplingurMoonRow] }
     ])
   );
 
@@ -1763,6 +2027,46 @@ test("applySdeImport refuses an import prepared before another SDE import was re
   db.close();
 });
 
+// celestial_map_files_missing comes from the counts the prepare step returns, and importSde logs it
+// after the commit from the last prepare only: an import that prepares twice logs it once.
+test("importSde logs celestial_map_files_missing once when it prepares again after another import was recorded", async (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const buildA = writeArchive("eve-sde-race-map-a-", realSdeEntries());
+  const buildB = writeArchive("eve-sde-race-map-b-", laterBuildEntries());
+  const buildC = writeArchive("eve-sde-race-map-c-", sdeEntriesOfBuild(3772126).filter((entry) => entry.name !== "mapMoons.jsonl"));
+  const db = new Database(":memory:");
+  migrate(db);
+  await importSde(db, { archivePath: buildA, archiveUrl: "file://a.zip" });
+  warn.mock.resetCalls();
+
+  let prepares = 0;
+  const racingPrepare: SdeImportPreparer = async (reader) => {
+    const prepared = await prepareSdeImport(reader, db);
+    prepares += 1;
+    if (prepares === 1) await importSde(db, { archivePath: buildB, archiveUrl: "file://b.zip" });
+    return prepared;
+  };
+  const lines = await importLogLines(() => importSde(db, { archivePath: buildC, archiveUrl: "file://c.zip", prepare: racingPrepare }));
+
+  assert.equal(prepares, 2);
+  const warnings = warn.mock.calls.map((call) => String(call.arguments[0]));
+  assert.equal(warnings.filter((text) => text.includes("sde_import_reprepared")).length, 1);
+  assert.deepEqual(
+    mapFilesMissingWarnings(warnings).map((warning) => warning.files),
+    [["mapMoons.jsonl"]]
+  );
+  // Build B's import, run during the first prepare, then build C's.
+  assert.deepEqual(
+    lines.map((line) => [line.build, line.named_planets, line.named_moons]),
+    [
+      [3772125, 1, 1],
+      [3772126, 1, null]
+    ]
+  );
+  assert.equal(readSdeImportRecord(db)?.buildNumber, 3772126);
+  db.close();
+});
+
 test("the scheduler's SDE jobs prepare on a worker thread: the 12:03 check (also run by the catch-up) and the warmup import", async () => {
   const archivePath = writeArchive("eve-sde-scheduler-", realSdeEntries());
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-scheduler-cache-"));
@@ -1863,4 +2167,56 @@ test("startScheduler prepares its SDE imports on a worker thread: the warmup imp
     fs.rmSync(cacheDir, { recursive: true, force: true });
   }
   assert.deepEqual(stopped.sort(), [...slots.keys()].sort(), "stop() stops every task the scheduler registered");
+});
+
+// Before 2026-12-05 an archive that lacked a map file failed the whole import: the 12:03 check
+// recorded sde_refresh_failed, and a startup re-import made the app exit.
+test("the 12:03 SDE check and the startup re-import import an archive without mapPlanets.jsonl and mapMoons.jsonl", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: unknown) => {
+    warnings.push(String(line));
+  });
+  // Without the Lost Agent: the 12:03 check prepares on a worker (see withoutUnplaceableAgent).
+  const withoutMapFiles = withoutUnplaceableAgent(realSdeEntries()).filter(
+    (entry) => entry.name !== "mapPlanets.jsonl" && entry.name !== "mapMoons.jsonl"
+  );
+  const archivePath = writeArchive("eve-sde-no-map-files-", withoutMapFiles, "eve-online-static-data-3772124-jsonl.zip");
+
+  // The HEAD fails, so the check cannot tell the remote build and imports the archive given.
+  const scheduled = fileDb("eve-sde-no-map-files-");
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "eve-sde-no-map-files-cache-"));
+  const jobs = schedulerSdeJobs(scheduled.db, scheduled.dbPath, {}, { archivePath, archiveUrl: "file://fixture.zip", fetchImpl: failingFetch, cacheDir });
+  let imported: boolean | undefined;
+  const lines = await importLogLines(async () => {
+    imported = (await jobs.refreshJob()).imported;
+  });
+  assert.equal(imported, true);
+  assert.deepEqual(
+    lines.map((line) => [line.prepared_on, line.named_planets, line.named_moons]),
+    [["worker", null, null]]
+  );
+  assert.equal(readSdeRefreshStatus(scheduled.db)?.outcome, "imported", "so /api/health lists no sde_refresh_failed");
+  assert.deepEqual(
+    mapFilesMissingWarnings(warnings).map((warning) => warning.files),
+    [["mapPlanets.jsonl", "mapMoons.jsonl"]]
+  );
+  scheduled.db.close();
+
+  // The startup re-import after an importer change, which index.ts awaits and exits on if it throws.
+  warnings.length = 0;
+  const db = new Database(":memory:");
+  migrate(db);
+  recordV1Import(db);
+  const reimportLines = await importLogLines(() => reimportSdeIfImporterChanged(db, { cacheDir: path.dirname(archivePath), fetchImpl: failingFetch }));
+  assert.deepEqual(
+    reimportLines.map((line) => [line.named_planets, line.named_moons]),
+    [[null, null]]
+  );
+  assert.deepEqual(readSdeImportRecord(db), { buildNumber: 3772124, importerVersion: sdeImporterVersion });
+  assert.deepEqual(stationNames(db, [60001825]), { 60001825: "Josameto VIII - Nugoeihuvi Corporation Publisher" });
+  assert.deepEqual(
+    mapFilesMissingWarnings(warnings).map((warning) => warning.files),
+    [["mapPlanets.jsonl", "mapMoons.jsonl"]]
+  );
+  db.close();
 });

@@ -18,6 +18,7 @@ import {
   latestRemoteBuildNumber,
   openSdeArchive,
   pruneCachedArchives,
+  SdeArchiveMemberNotFoundError,
   SdeArchiveTransferError,
   type OpenSdeArchiveOptions,
   type SdeArchiveReader
@@ -75,6 +76,24 @@ async function readRowsWithField(reader: SdeArchiveReader, memberName: string, f
     if (isPlainObject(row) && Object.hasOwn(row, field)) rows.push(row);
   });
   return rows;
+}
+
+/**
+ * readRowsWithField for a member the import can do without: null when the archive has no member
+ * of that name. A member that is there but cannot be read (a corrupt ZIP entry, a read error)
+ * throws as in readRowsWithField, and so does every other error.
+ */
+async function readRowsWithFieldIfPresent(
+  reader: SdeArchiveReader,
+  memberName: string,
+  field: string
+): Promise<Array<Record<string, unknown>> | null> {
+  try {
+    return await readRowsWithField(reader, memberName, field);
+  } catch (error) {
+    if (error instanceof SdeArchiveMemberNotFoundError && error.memberName === memberName) return null;
+    throw error;
+  }
 }
 
 function lpSourceTier(corpId: number, name: string): LpSourceTier {
@@ -262,9 +281,12 @@ interface SdeRowSets {
   npcCharacterRows: Array<Record<string, unknown>>;
   agentsInSpaceRows: Array<Record<string, unknown>>;
   stationOperationRows: Array<Record<string, unknown>>;
-  /** Only the mapPlanets.jsonl and mapMoons.jsonl rows that have a uniqueName. */
-  namedPlanetRows: Array<Record<string, unknown>>;
-  namedMoonRows: Array<Record<string, unknown>>;
+  /**
+   * Only the mapPlanets.jsonl and mapMoons.jsonl rows that have a uniqueName; null when the archive
+   * has no such file.
+   */
+  namedPlanetRows: Array<Record<string, unknown>> | null;
+  namedMoonRows: Array<Record<string, unknown>> | null;
 }
 
 async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
@@ -276,7 +298,8 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
   const systemRows = await readRows(reader, "mapSolarSystems.jsonl");
   const stationRows = await readRows(reader, "npcStations.jsonl");
   const corporationRows = await readRows(reader, "npcCorporations.jsonl");
-  // Required like every member here: a missing file throws "SDE archive member not found".
+  // Required like every member here but the two map files below: a missing file throws
+  // "SDE archive member not found".
   const factionRows = await readRows(reader, "factions.jsonl");
   const blueprintRows = await readRows(reader, "blueprints.jsonl");
   const regionRows = await readRows(reader, "mapRegions.jsonl");
@@ -286,9 +309,11 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
   const npcCharacterRows = await readRows(reader, "npcCharacters.jsonl");
   const agentsInSpaceRows = await readRows(reader, "agentsInSpace.jsonl");
   const stationOperationRows = await readRows(reader, "stationOperations.jsonl");
-  // Required too. Only the lines that name the field are parsed: 182 of 412,864 in build 3772124.
-  const namedPlanetRows = await readRowsWithField(reader, "mapPlanets.jsonl", "uniqueName");
-  const namedMoonRows = await readRowsWithField(reader, "mapMoons.jsonl", "uniqueName");
+  // The only members the import goes on without: a missing one gives null, and its planets' or
+  // moons' stations get the built names (see the station names below). Only the lines that name the
+  // field are parsed: 182 of 412,864 in build 3772124.
+  const namedPlanetRows = await readRowsWithFieldIfPresent(reader, "mapPlanets.jsonl", "uniqueName");
+  const namedMoonRows = await readRowsWithFieldIfPresent(reader, "mapMoons.jsonl", "uniqueName");
   return {
     categoryRows,
     groupRows,
@@ -336,6 +361,11 @@ async function readAllRows(reader: SdeArchiveReader): Promise<SdeRowSets> {
 // rows with a uniqueName (named_planets, named_moons). A map file with none at all most likely
 // lost or renamed the field in a new build (CCP dropped the names from npcStations.jsonl before):
 // the import goes on with the built places and logs celestial_unique_names_missing, naming the file.
+// A map file missing from the archive does not stop the import either: the stations on that
+// file's named bodies get the built places, the other file's names are still used, the
+// sde_imported line shows null for that file's count, and the import logs
+// celestial_map_files_missing, naming the file. Since a moon's uniqueName names its planet too, a
+// missing mapPlanets.jsonl changes no station on a named moon.
 
 interface CelestialUniqueNames {
   /** English uniqueName by planet or moon id. */
@@ -864,7 +894,7 @@ function buildSdeImportPlan(rowSets: SdeRowSets, recipes: BlueprintRecipeRow[], 
   const systems = buildSystems(rowSets.systemRows);
   const corpNames = buildNameMap(rowSets.corporationRows, ["corporationID", "corporation_id", "_key"], ["name", "corporationName", "corporation_name"]);
   const operationNames = buildNameMap(rowSets.stationOperationRows, ["operationID", "operation_id", "_key"], ["operationName", "operation_name", "name"]);
-  const celestialNames = celestialUniqueNames([...rowSets.namedPlanetRows, ...rowSets.namedMoonRows]);
+  const celestialNames = celestialUniqueNames([...(rowSets.namedPlanetRows ?? []), ...(rowSets.namedMoonRows ?? [])]);
   const stations = buildStations(rowSets.stationRows, systems.systems, corpNames, operationNames, celestialNames);
   const corporations = buildCorporations(rowSets.corporationRows, systems.systems, stations.stations);
   const blueprintTables = buildBlueprintTables(recipes);
@@ -985,8 +1015,11 @@ export interface PreparedSdeImport {
   parseMs: number;
   /** Reading the stored rows and comparing them. */
   compareMs: number;
-  /** Rows of mapPlanets.jsonl and mapMoons.jsonl with a uniqueName: 44 and 138 in build 3772124. */
-  uniqueNameRows: { planets: number; moons: number };
+  /**
+   * Rows of mapPlanets.jsonl and mapMoons.jsonl with a uniqueName: 44 and 138 in build 3772124.
+   * null when the archive has no such file.
+   */
+  uniqueNameRows: { planets: number | null; moons: number | null };
   /** Set when a worker thread prepared it (sde-import-worker.ts). */
   worker?: { startMs: number; heapPeakMb: number };
 }
@@ -1024,15 +1057,26 @@ export async function prepareSdeImport(reader: SdeArchiveReader, db: Db): Promis
     rowsCompared: compared.diffs.reduce((sum, diff) => sum + diff.storedRows, 0),
     parseMs: Math.round(parsed - started),
     compareMs: Math.round(performance.now() - parsed),
-    uniqueNameRows: { planets: rowSets.namedPlanetRows.length, moons: rowSets.namedMoonRows.length }
+    uniqueNameRows: {
+      planets: rowSets.namedPlanetRows === null ? null : rowSets.namedPlanetRows.length,
+      moons: rowSets.namedMoonRows === null ? null : rowSets.namedMoonRows.length
+    }
   };
 }
 
-/** The map files of `prepared` that had no row with a uniqueName. */
+/** The map files of `prepared` that are there and had no row with a uniqueName. */
 function mapFilesWithoutUniqueNames(prepared: PreparedSdeImport): string[] {
   return [
     ...(prepared.uniqueNameRows.planets === 0 ? ["mapPlanets.jsonl"] : []),
     ...(prepared.uniqueNameRows.moons === 0 ? ["mapMoons.jsonl"] : [])
+  ];
+}
+
+/** The map files the archive of `prepared` does not have. */
+function mapFilesMissing(prepared: PreparedSdeImport): string[] {
+  return [
+    ...(prepared.uniqueNameRows.planets === null ? ["mapPlanets.jsonl"] : []),
+    ...(prepared.uniqueNameRows.moons === null ? ["mapMoons.jsonl"] : [])
   ];
 }
 
@@ -1206,8 +1250,28 @@ export async function importSde(appDb: Db, options: ImportSdeOptions = {}): Prom
     })
   );
 
-  // Logged once per import, after the commit, like the warning below. The stations on those
-  // planets and moons got the names built from the system and the planet and moon numbers.
+  // Logged once per import, after the commit, like the warnings below, from the counts the prepare
+  // step returned (on a worker, too). Not a /api/health issue, like the other station name
+  // warnings: the import succeeded and the names are the ones the SDE allows. The stations on the
+  // planets and moons a missing file would have named got the built names.
+  const filesMissing = mapFilesMissing(prepared);
+  if (filesMissing.length > 0) {
+    console.warn(
+      JSON.stringify({
+        component: "sde-import",
+        event: "celestial_map_files_missing",
+        files: filesMissing,
+        message:
+          `${filesMissing.join(" and ")} ${filesMissing.length === 1 ? "is" : "are"} not in the SDE archive ` +
+          "(build 3772124 has both, with 44 named planets and 138 named moons); the import went on without " +
+          `${filesMissing.length === 1 ? "it" : "them"}, and stations on the planets and moons named there ` +
+          "got the names built from the system and the planet and moon numbers"
+      })
+    );
+  }
+
+  // The stations on those planets and moons got the names built from the system and the planet and
+  // moon numbers.
   const filesWithoutUniqueNames = mapFilesWithoutUniqueNames(prepared);
   if (filesWithoutUniqueNames.length > 0) {
     console.warn(

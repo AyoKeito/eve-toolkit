@@ -77,19 +77,27 @@ const SDE_MEMBERS = [
   "categories.jsonl", "groups.jsonl", "mapSolarSystems.jsonl", "npcStations.jsonl",
   "npcCorporations.jsonl", "blueprints.jsonl", "mapRegions.jsonl", "mapConstellations.jsonl",
   "agentTypes.jsonl", "npcCorporationDivisions.jsonl", "npcCharacters.jsonl",
-  "agentsInSpace.jsonl", "stationOperations.jsonl", "mapPlanets.jsonl", "mapMoons.jsonl"
+  "agentsInSpace.jsonl", "stationOperations.jsonl"
 ];
 
 // factions.jsonl must have a row (importSde refuses an SDE without faction names): a real one
 // from build 3772124, without its descriptions and logos.
 const caldariStateRow = {"_key": 500001, "corporationID": 1000035, "iconID": 1439, "memberRaces": [1], "militiaCorporationID": 1000180, "name": {"de": "Caldari State", "en": "Caldari State"}, "sizeFactor": 5.0, "solarSystemID": 30000145, "uniqueName": true};
 
+// A planet and a moon with a uniqueName, real rows of build 3772124 without coordinates,
+// statistics, attributes and id lists, and with the localized names cut to "de"/"en". Every real
+// build has such rows, so with them the import logs no celestial_unique_names_missing warning.
+const uplingurPlanetRow = {"_key": 40002444, "celestialIndex": 4, "orbitID": 40002417, "solarSystemID": 30000037, "typeID": 12, "uniqueName": {"de": "Uplingur IV (Ndoria)", "en": "Uplingur IV (Ndoria)"}};
+const uplingurMoonRow = {"_key": 40002445, "celestialIndex": 4, "orbitID": 40002444, "orbitIndex": 1, "solarSystemID": 30000037, "typeID": 14, "uniqueName": {"de": "Uplingur IV (Ndoria) - Moon 1", "en": "Uplingur IV (Ndoria) - Moon 1"}};
+
 function archiveEntries(build: number, typeId: number, factions = `${JSON.stringify(caldariStateRow)}\n`): ZipEntry[] {
   return [
     { name: "_sde.jsonl", content: `${JSON.stringify({ buildNumber: build, releaseDate: "2026-07-07T11:24:17Z" })}\n` },
     { name: "types.jsonl", content: `${JSON.stringify({ typeID: typeId, groupID: 25, name: { en: `Type ${typeId}` }, volume: 1, packagedVolume: 1 })}\n` },
     { name: "factions.jsonl", content: factions },
-    ...SDE_MEMBERS.map((name) => ({ name, content: "\n" }))
+    ...SDE_MEMBERS.map((name) => ({ name, content: "\n" })),
+    { name: "mapPlanets.jsonl", content: `${JSON.stringify(uplingurPlanetRow)}\n` },
+    { name: "mapMoons.jsonl", content: `${JSON.stringify(uplingurMoonRow)}\n` }
   ];
 }
 

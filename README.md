@@ -221,14 +221,35 @@ planet, `Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Ishukone Corporation 
 names on 2026-12-04, and kept the built name for `Kor-Azor Prime II - Kor-Azor Family Bureau`, on
 an unnamed planet of the same system, and for `Zarzakh - Deathless Custodians - The Fulcrum`,
 which orbits a star. The two files are 275 MB unpacked, so the import parses only their lines that
-contain `"uniqueName"`, 182 of 412,864. A missing `mapPlanets.jsonl` or `mapMoons.jsonl` stops the
-import with an error that names the file, as for every other member it reads. The `sde_imported`
-line counts the rows with a `uniqueName` as `named_planets` and `named_moons`: 44 and 138 in build
-3772124. A file with no such row, as in a build that dropped or renamed the field, does not stop
-the import. The stations on its planets or moons get the built names, and the import logs a
-`celestial_unique_names_missing` warning that names the file. A `uniqueName` without an English
-name leaves the built name, and the import logs those stations once per run as a
-`stations_without_english_unique_name` warning with their count and up to 20 station ids.
+contain `"uniqueName"`, 182 of 412,864. The `sde_imported` line counts the rows with a
+`uniqueName` as `named_planets` and `named_moons`: 44 and 138 in build 3772124. A file with no such
+row, as in a build that dropped or renamed the field, does not stop the import. The stations on
+its planets or moons get the built names, and the import logs a `celestial_unique_names_missing`
+warning that names the file. A `uniqueName` without an English name leaves the built name, and the
+import logs those stations once per run as a `stations_without_english_unique_name` warning with
+their count and up to 20 station ids.
+
+The import reads 18 of the 102 members of build 3772124's archive. It goes on without either map
+file. If the archive lacks one of them, the stations on the planets or moons that file names get
+the built names, the other file's names are still used, the missing file's count is `null` in the
+`sde_imported` line, and the import logs one `celestial_map_files_missing` warning that names the
+file. A moon's `uniqueName` names its planet too, so without `mapPlanets.jsonl` only the 11
+stations on named planets change, and without `mapMoons.jsonl` only the 17 on named moons. Build
+3772124 with the file deleted from a copy of its archive, imported over that build's names on
+2026-12-05, wrote 15 rows without `mapPlanets.jsonl` (11 station names, 4 HQ station names), 24
+without `mapMoons.jsonl` (17 and 7) and 39 without both (28 and 11). A map file that is in the
+archive but cannot be read, such as a corrupt ZIP entry, stops the import with the ZIP reader's
+error. An archive without any one of the 15 other JSONL files the import reads rows from stops the
+import with an error that names the file. `celestial_map_files_missing`,
+`celestial_unique_names_missing` and `stations_without_english_unique_name` are in the log only;
+`/api/health` does not report them.
+
+The 18th member, `_sde.jsonl`, holds the build number. A download without a build number in it is
+refused before the import, and so is an archive without one when the database already records a
+build, as at the 12:03 check and the startup re-import. The startup warmup, which imports only when
+the database has no SDE import, no corporations or no types, and `npm run import-sde` take the
+newest archive in `data/sde` as it is: if someone put one there by hand without `_sde.jsonl`, they
+import it and record no build number.
 
 The re-import that brings the planet and moon names (importer version 5) runs at startup. From a
 database at importer version 4 it took 2.2 s on a production copy (2026-12-04), against 1.4 to

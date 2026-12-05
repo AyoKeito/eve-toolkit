@@ -34,6 +34,18 @@ interface ResolvedArchive {
   archiveUrl: string;
 }
 
+/**
+ * The archive has no member of that name: the reader went through every entry of the ZIP's
+ * central directory without a match. An entry that is there but cannot be read (a corrupt entry,
+ * a read error) throws the reader's own error instead, never this one.
+ */
+export class SdeArchiveMemberNotFoundError extends Error {
+  constructor(readonly memberName: string) {
+    super(`SDE archive member not found: ${memberName}`);
+    this.name = "SdeArchiveMemberNotFoundError";
+  }
+}
+
 export class SdeArchiveReader {
   constructor(
     public readonly archivePath: string,
@@ -176,7 +188,7 @@ async function withEntryStream<T>(
         .catch((error: unknown) => settle(error));
     });
 
-    zipFile.on("end", () => settle(new Error(`SDE archive member not found: ${memberName}`)));
+    zipFile.on("end", () => settle(new SdeArchiveMemberNotFoundError(memberName)));
     zipFile.on("error", (error) => settle(error));
     zipFile.readEntry();
   });
