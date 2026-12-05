@@ -13,7 +13,14 @@ import {
   relistDiscount,
   type FillEstimate
 } from "./fill.js";
-import { insufficientDepthFlag, noSellOrdersFlag, qualityFlags, unpricedInputFlag, type QualityFlag } from "./flags.js";
+import {
+  contractPricedInputFlag,
+  insufficientDepthFlag,
+  noSellOrdersFlag,
+  qualityFlags,
+  unpricedInputFlag,
+  type QualityFlag
+} from "./flags.js";
 import { jobInstallationCost, resolveFacility, type Facility } from "./job-cost.js";
 import { getBlueprintRecipe, type BlueprintRecipe, type MaterialLine } from "./manufacture.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "./risk.js";
@@ -427,22 +434,17 @@ function legsCost(lines: BreakdownLine[]): number | null {
   return total;
 }
 
-/** The output leg's sell-order listing, for its market-quality flags. */
-interface OutputListing {
-  /** Sell-book units already listed at the listing price. */
-  queueAheadQty: number;
-  /** False when the output has no sell order and no contract ask, so the listing has no price. */
-  priced: boolean;
+/** A leg's sell book, for its market-quality flags (FlagInputs). */
+interface LegSellBook {
+  /** Output leg only: sell-book units already listed at the listing price. Null for a cost leg. */
+  queueAheadQty: number | null;
+  /** False when the leg has no market sell order (FlagInputs.hasSellOrders): an output with no sell
+   * order and no contract ask, or a cost leg priced from contract asks. */
+  hasSellOrders: boolean;
 }
 
-/** Market-quality flags of one leg. `listing` is set for the output leg only (FlagInputs). */
-function lineQualityFlags(
-  db: Db,
-  line: BreakdownLine,
-  label: string,
-  memo: OfferCalcMemo,
-  listing: OutputListing | null = null
-): QualityFlag[] {
+/** Market-quality flags of one leg. */
+function lineQualityFlags(db: Db, line: BreakdownLine, label: string, memo: OfferCalcMemo, sellBook: LegSellBook): QualityFlag[] {
   const price = getPrice(db, line.type_id, memo);
   const history = getHistory(db, line.type_id, memo);
   return qualityFlags({
@@ -455,13 +457,25 @@ function lineQualityFlags(
     sellOrderCount: price?.sell_order_count ?? 0,
     sellTopQtyShare: price?.sell_top_qty_share ?? null,
     sellMinAtJita44: price?.sell_min_at_jita_44 === 1,
-    queueAheadQty: listing?.queueAheadQty ?? null,
-    listingPriced: listing?.priced
+    queueAheadQty: sellBook.queueAheadQty,
+    hasSellOrders: sellBook.hasSellOrders
   }).map((flag) => ({ ...flag, message: `${label} ${line.name}: ${flag.message}` }));
 }
 
+/** The contract asks a leg is priced from, or null when it has market orders or no price at all.
+ * memo.contractPricedBooks is the one record of a sell book that came from contract asks (computeBook),
+ * for outputs and cost legs alike. */
+function contractPricedLegAsks(typeId: number, memo: OfferCalcMemo): ContractPriceHit | null {
+  if (!memo.contractPricedBooks.has(typeId)) return null;
+  const contract = memo.contractPrice.get(typeId);
+  // computeBook records the price before it marks the book, so this cannot happen without a bug.
+  if (!contract) throw new Error(`type ${typeId} has a contract-priced sell book but no contract price in the memo`);
+  return contract;
+}
+
 /** Market-quality flags for the cost legs that make up a meaningful share of the priced
- * capital. Unpriced legs are skipped here: UNPRICED_INPUT covers them. */
+ * capital. Unpriced legs are skipped here: UNPRICED_INPUT covers them. A leg priced from contract
+ * asks gets CONTRACT_PRICED_INPUT and none of the sell-order rules (FlagInputs.hasSellOrders). */
 function materialCostLineFlags(
   db: Db,
   lines: BreakdownLine[],
@@ -476,7 +490,9 @@ function materialCostLineFlags(
   for (const line of lines) {
     if (unpricedCostLeg(line)) continue;
     if (line.walk.total_value / pricedCapital < costLegFlagShareThreshold) continue;
-    for (const flag of lineQualityFlags(db, line, label, memo)) {
+    const contractAsks = contractPricedLegAsks(line.type_id, memo);
+    if (contractAsks) flags.push(contractPricedInputFlag(`${label} ${line.name}`, contractAsks));
+    for (const flag of lineQualityFlags(db, line, label, memo, { queueAheadQty: null, hasSellOrders: contractAsks === null })) {
       if (flag.code === "OFF_HUB") {
         offHubNames.push(line.name);
       } else if (flag.code === "BUY_SPIKE") {
@@ -1027,7 +1043,8 @@ export function calculateOffer(
   // is not "insufficient depth" and zero orders are not a "thin book". Their one
   // honest signal is the CONTRACT_PRICED flag below; market-microstructure flags
   // would make every such row suspicious-by-construction and hide it. Their cost
-  // legs are ordinary market purchases and are checked like any other row's.
+  // legs are checked like any other row's, and a cost leg priced from contract asks
+  // gets CONTRACT_PRICED_INPUT in place of the sell-order rules (materialCostLineFlags).
   // Plain loops, one pass per leg list: this runs for every row of every live listing,
   // and on the common row nothing is short or unpriced, so nothing is built. A sell-order
   // listing takes no order from the book, so it is never a short leg.
@@ -1049,8 +1066,8 @@ export function calculateOffer(
   // Every output whose listing has no price is named; only the primary output gets the per-leg
   // market flags, and it drops the sell-book ones when its own listing is among them.
   const noSellFlag = noSellOrdersFlag(unlistedTargets.map((target) => `output ${target.name}`));
-  const primaryListing: OutputListing | null = primaryPatient
-    ? { queueAheadQty: fill.queueAhead, priced: !unlistedTargets.includes(primaryPatient) }
+  const primarySellBook: LegSellBook | null = primaryPatient
+    ? { queueAheadQty: fill.queueAhead, hasSellOrders: !unlistedTargets.includes(primaryPatient) }
     : null;
   // Which cost legs are large enough to flag is judged against the capital that is priced:
   // with an unpriced leg that is the other legs' cost (never shown as the row's cost).
@@ -1058,8 +1075,8 @@ export function calculateOffer(
 
   const flags = [
     ...(noSellFlag ? [noSellFlag] : []),
-    ...(primaryTarget && !contractPriced(primaryTarget)
-      ? lineQualityFlags(db, primaryTarget, "Output", memo, primaryListing)
+    ...(primaryTarget && primarySellBook && !contractPriced(primaryTarget)
+      ? lineQualityFlags(db, primaryTarget, "Output", memo, primarySellBook)
       : []),
     ...(depthFlag ? [depthFlag] : []),
     ...(unpricedFlag ? [unpricedFlag] : []),

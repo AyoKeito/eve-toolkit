@@ -511,7 +511,8 @@ test("filter console exposes reset and space risk ribbon controls", () => {
   assert.match(appJs, /function setFilterPanelCollapsed/);
   assert.match(appJs, /filters-collapsed/);
   assert.match(appJs, /setAttribute\("aria-label",\s*collapsed \? "Show filters" : "Collapse filters"\)/);
-  assert.match(appJs, /localStorage\.setItem\("filtersCollapsed"/);
+  assert.match(appJs, /const filtersCollapsedKey = "filtersCollapsed";/);
+  assert.match(appJs, /localStorage\.setItem\(filtersCollapsedKey, String\(collapsed\)\)/);
   assert.match(html, /id="resetFilters"/);
   assert.match(html, /class="[^"]*\bfilters-head\b/);
   assert.match(html, /<span class="field-label"[^>]*>Space<\/span>/);
@@ -927,5 +928,6 @@ test("health status starts unknown and the page keeps the health chips refreshin
   assert.match(html, /<p id="statusLine" class="unknown">/);
   assert.match(styleCss, /#statusLine\.unknown::before\s*\{\s*background: var\(--subtle\);\s*box-shadow: none;\s*\}/);
   assert.match(appJs, /import \{ startHealthRefresh \} from "\.\/health-chips\.js";/);
-  assert.match(appJs, /Promise\.allSettled\(\[loadCorpOptions\(\), startHealthRefresh\(\)\]\)/);
+  // The owner view (owner-view.js) only changes which /api/health fields the chips read.
+  assert.match(appJs, /Promise\.allSettled\(\[loadCorpOptions\(\), startHealthRefresh\(\{ ownerView \}\)\]\)/);
 });

@@ -33,6 +33,8 @@ import {
   summarizeDetailDrawer
 } from "../../web/lp/ui-model.js";
 import { createRowCache, loadCachedThenNetwork, type RowCacheStorage } from "../../web/lp/row-cache.js";
+import { applyOwnerViewSwitch, initializeOwnerView, ownerViewStorageKey } from "../../web/lp/owner-view.js";
+import { qualityFlagCodes } from "../src/calc/flags.js";
 import { offerOrderBySql, sortExpr, sortValue } from "../src/calc/offer-sort.js";
 import { DEFAULT_LP_PER_HOUR as SERVER_DEFAULT_LP_PER_HOUR, type Basis, type OfferCalc } from "../src/calc/offer-types.js";
 import { canonicalOfferQuery, parseOfferQuery } from "../src/api/query.js";
@@ -203,6 +205,233 @@ test("classifyHealth reads visitor_status, so a backup or SDE check issue alone 
   assert.equal(healthStatusLineClass(classifyHealth({ visitor_status: "ok" })), "ok");
   assert.equal(healthStatusLineClass(classifyHealth({ visitor_status: "degraded" })), "bad");
   assert.equal(healthStatusLineClass(classifyHealth({ status: "ok" })), "unknown");
+});
+
+// /api/health bodies of the shapes health-api.test.ts pins: a failed backup alone, an SDE check
+// beside stale prices, a clean answer, and an older server's answer without the visitor fields.
+const backupOnlyHealth = { status: "degraded", issues: ["backup_failed"], visitor_status: "ok", visitor_issues: [] };
+const sdeAndPricesHealth = {
+  status: "degraded",
+  issues: ["stale_fetcher:esi-prices-hot", "sde_refresh_failed"],
+  visitor_status: "degraded",
+  visitor_issues: ["stale_fetcher:esi-prices-hot"]
+};
+const cleanHealth = { status: "ok", issues: [], visitor_status: "ok", visitor_issues: [] };
+const olderServerHealth = { status: "degraded", issues: ["backup_failed"] };
+
+test("classifyHealth with the owner view on reads status, so an operator-only issue alone turns the chip and a body without status is unavailable", () => {
+  const owner = { ownerView: true };
+  // Before: Healthy, since only visitor_status was read.
+  assert.deepEqual(classifyHealth(backupOnlyHealth, owner), { label: "Needs attention", tone: "bad" });
+  assert.equal(healthStatusLineClass(classifyHealth(backupOnlyHealth, owner)), "bad");
+  for (const issue of ["stale_backup", "backup_rotation_failed", "sde_refresh_failed"]) {
+    const body = { status: "degraded", issues: [issue], visitor_status: "ok", visitor_issues: [] };
+    assert.deepEqual(classifyHealth(body, owner), { label: "Needs attention", tone: "bad" }, issue);
+  }
+  assert.deepEqual(classifyHealth(sdeAndPricesHealth, owner), { label: "Needs attention", tone: "bad" });
+  assert.deepEqual(classifyHealth(cleanHealth, owner), { label: "Healthy", tone: "good" });
+  assert.equal(healthStatusLineClass(classifyHealth(cleanHealth, owner)), "ok");
+  // No status, or one the page does not know: unavailable, never healthy, also when visitor_status says ok.
+  for (const body of [{ visitor_status: "ok", visitor_issues: [] }, { status: "unknown-value", visitor_status: "ok" }, null]) {
+    assert.deepEqual(classifyHealth(body, owner), { label: "Unavailable", tone: "muted" }, JSON.stringify(body));
+    assert.equal(healthStatusLineClass(classifyHealth(body, owner)), "unknown");
+  }
+  assert.deepEqual(classifyHealth(olderServerHealth, owner), { label: "Needs attention", tone: "bad" });
+});
+
+test("classifyHealth with the owner view off or never set is exactly the visitor classification", () => {
+  const bodies = [backupOnlyHealth, sdeAndPricesHealth, cleanHealth, olderServerHealth, { visitor_status: "unknown-value" }, null];
+  const expected = [
+    { label: "Healthy", tone: "good" },
+    { label: "Needs attention", tone: "bad" },
+    { label: "Healthy", tone: "good" },
+    { label: "Unavailable", tone: "muted" },
+    { label: "Unavailable", tone: "muted" },
+    { label: "Unavailable", tone: "muted" }
+  ];
+  assert.deepEqual(bodies.map((body) => classifyHealth(body)), expected);
+  assert.deepEqual(bodies.map((body) => classifyHealth(body, {})), expected);
+  assert.deepEqual(bodies.map((body) => classifyHealth(body, { ownerView: false })), expected);
+  assert.deepEqual(
+    bodies.map((body) => healthStatusLineClass(classifyHealth(body, { ownerView: false }))),
+    ["ok", "bad", "ok", "unknown", "unknown", "unknown"]
+  );
+});
+
+/** Web Storage stand-in for the owner view; `fail` makes the named method throw as blocked storage does. */
+function ownerViewStorage(initial: Record<string, string> = {}, fail: Array<"getItem" | "setItem" | "removeItem"> = []) {
+  const items = new Map(Object.entries(initial));
+  const blocked = (method: string) => {
+    if (fail.includes(method as "getItem")) throw new DOMException("The operation is insecure.", "SecurityError");
+  };
+  return {
+    items,
+    getItem(key: string): string | null {
+      blocked("getItem");
+      return items.get(key) ?? null;
+    },
+    setItem(key: string, value: string): void {
+      blocked("setItem");
+      items.set(key, value);
+    },
+    removeItem(key: string): void {
+      blocked("removeItem");
+      items.delete(key);
+    }
+  };
+}
+
+test("?ownerView=on and ?ownerView=off set the switch in this browser and leave the address without the parameter, every other parameter kept", () => {
+  const warnings: unknown[][] = [];
+  const warn = (...args: unknown[]) => warnings.push(args);
+  const storage = ownerViewStorage();
+  const apply = (search: string) => applyOwnerViewSwitch({ search, getStorage: () => storage, warn });
+
+  // Never set: visitor mode, the address stays as it is.
+  assert.deepEqual(apply("?corp=1000035&sortBy=roi"), { ownerView: false, search: null });
+  // On: stored, and the parameter leaves the address; the others keep their order and spelling.
+  assert.deepEqual(apply("?corp=1000035&ownerView=on&search=mid+grade%20crystal"), {
+    ownerView: true,
+    search: "?corp=1000035&search=mid+grade%20crystal"
+  });
+  assert.equal(storage.items.get(ownerViewStorageKey), "on");
+  // Stored: a later visit without the parameter is in owner view.
+  assert.deepEqual(apply(""), { ownerView: true, search: null });
+  assert.deepEqual(apply("?ownerView=on"), { ownerView: true, search: "" });
+  // Off: removed, and the parameter leaves the address.
+  assert.deepEqual(apply("?ownerView=off&n=100"), { ownerView: false, search: "?n=100" });
+  assert.equal(storage.items.has(ownerViewStorageKey), false);
+  assert.deepEqual(apply("?basis=best"), { ownerView: false, search: null });
+  assert.deepEqual(warnings, []);
+
+  // Any other value changes nothing and names the two accepted values.
+  storage.items.set(ownerViewStorageKey, "on");
+  for (const search of ["?ownerView=yes", "?ownerView=", "?ownerView=ON", "?ownerView=on&ownerView=off"]) {
+    warnings.length = 0;
+    assert.deepEqual(apply(search), { ownerView: true, search: null }, search);
+    assert.equal(storage.items.get(ownerViewStorageKey), "on", search);
+    assert.equal(warnings.length, 1, search);
+    assert.match(String(warnings[0]?.[0]), /use ownerView=on or ownerView=off\. The owner view switch did not change\./, search);
+  }
+  storage.items.delete(ownerViewStorageKey);
+  warnings.length = 0;
+  assert.deepEqual(apply("?ownerView=1"), { ownerView: false, search: null });
+  assert.equal(storage.items.has(ownerViewStorageKey), false);
+  assert.equal(warnings.length, 1);
+
+  // A stored value the switch never writes is visitor mode, and says so.
+  warnings.length = 0;
+  storage.items.set(ownerViewStorageKey, "true");
+  assert.deepEqual(apply(""), { ownerView: false, search: null });
+  assert.match(String(warnings[0]?.[0]), /holds "true", not "on"/);
+});
+
+test("the owner view switch survives blocked storage: the chip stays in visitor mode and the console says why", () => {
+  const cases: Array<{ search: string; storage: () => unknown; message: RegExp; after: string | null }> = [
+    { search: "?ownerView=on&corp=1", storage: () => ownerViewStorage({}, ["setItem"]), message: /could not be stored/, after: "?corp=1" },
+    { search: "?ownerView=off", storage: () => ownerViewStorage({ [ownerViewStorageKey]: "on" }, ["removeItem"]), message: /could not be removed/, after: "" },
+    { search: "", storage: () => ownerViewStorage({ [ownerViewStorageKey]: "on" }, ["getItem"]), message: /could not be read/, after: null },
+    // Reading window.localStorage itself throws in some browsers with storage blocked.
+    {
+      search: "?ownerView=on",
+      storage: () => {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+      message: /could not be stored/,
+      after: ""
+    },
+    { search: "", storage: () => null, message: /could not be read/, after: null }
+  ];
+  for (const { search, storage, message, after } of cases) {
+    const warnings: unknown[][] = [];
+    const result = applyOwnerViewSwitch({ search, getStorage: storage as () => null, warn: (...args: unknown[]) => warnings.push(args) });
+    assert.deepEqual(result, { ownerView: false, search: after }, search);
+    assert.equal(warnings.length, 1, search);
+    assert.match(String(warnings[0]?.[0]), message, search);
+    assert.match(String(warnings[0]?.[0]), /the health chip stays in visitor mode/, search);
+  }
+});
+
+test("initializeOwnerView rewrites the address bar only to drop ownerView, keeping the path, the other parameters and the hash", (t) => {
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const fakeWindow = (search: string, storage: ReturnType<typeof ownerViewStorage>) => {
+    const replaced: Array<[unknown, string, string]> = [];
+    const win = {
+      location: { search, pathname: "/lp/", hash: "#rows" },
+      history: {
+        state: { kept: true },
+        replaceState: (state: unknown, unused: string, url: string) => {
+          replaced.push([state, unused, url]);
+        }
+      },
+      localStorage: storage
+    };
+    return { win, replaced };
+  };
+  const storage = ownerViewStorage();
+  const on = fakeWindow("?sortBy=roi&ownerView=on&corp=1000035", storage);
+  assert.equal(initializeOwnerView(on.win), true);
+  assert.deepEqual(on.replaced, [[{ kept: true }, "", "/lp/?sortBy=roi&corp=1000035#rows"]]);
+  const plain = fakeWindow("?sortBy=roi", storage);
+  assert.equal(initializeOwnerView(plain.win), true);
+  assert.deepEqual(plain.replaced, []);
+  const off = fakeWindow("?ownerView=off", storage);
+  assert.equal(initializeOwnerView(off.win), false);
+  assert.deepEqual(off.replaced, [[{ kept: true }, "", "/lp/#rows"]]);
+  const other = fakeWindow("?ownerView=maybe", storage);
+  assert.equal(initializeOwnerView(other.win), false);
+  assert.deepEqual(other.replaced, []);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(String(warn.mock.calls[0]?.arguments[0]), /ownerView=maybe is not a value the owner view knows/);
+});
+
+// A browser that blocks site storage throws on any localStorage or sessionStorage access. app.js
+// runs setInitialFilterPanel while the module loads, so one unguarded access stops the page before
+// it requests any data.
+test("app.js touches localStorage and sessionStorage only inside a try block", () => {
+  const lines = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8").split("\n");
+  const accesses = lines
+    .map((line, index) => ({ line, index }))
+    // `localStorage.getItem(...)`, `window.sessionStorage;`: the object used, not the word in a message.
+    .filter(({ line }) => !line.trim().startsWith("//") && /(^|[^\w"'`])(window\.)?(localStorage|sessionStorage)(\.\w|;\s*$)/.test(line));
+  // filtersCollapsed read and write, the manufacturing ribbon read and write, the row cache.
+  assert.equal(accesses.length, 5, `storage accesses found on lines: ${accesses.map(({ index }) => index + 1).join(", ")}`);
+  for (const { line, index } of accesses) {
+    assert.match(lines[index - 1] ?? "", /\btry \{\s*$/, `app.js line ${index + 1} reads or writes storage outside a try block: ${line.trim()}`);
+  }
+  // The filter panel helpers say so in the console instead of failing silently.
+  const appJs = lines.join("\n");
+  assert.match(appJs, /function readFiltersCollapsed\(\) \{\s*try \{[\s\S]*?\} catch \(error\) \{\s*console\.warn\(/);
+  assert.match(appJs, /function writeFiltersCollapsed\(collapsed\) \{\s*try \{[\s\S]*?\} catch \(error\) \{\s*console\.warn\(/);
+  assert.match(appJs, /function setInitialFilterPanel\(\) \{\s*const stored = readFiltersCollapsed\(\);/);
+  assert.match(appJs, /if \(persist\) writeFiltersCollapsed\(collapsed\);/);
+});
+
+test("app.js applies the owner view before it reads or writes its query parameters, and no URL it builds can carry ownerView", () => {
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  const ownerViewJs = fs.readFileSync(path.resolve("web/lp/owner-view.js"), "utf8");
+  // buildParams (the address bar, the CSV link, the offers request and its row-cache key) and
+  // readParams read only the controls, and ownerView is not one of them.
+  const controls = appJs.match(/const controls\s*=\s*\[([\s\S]*?)\]/);
+  assert.ok(controls, "controls array not found");
+  assert.doesNotMatch(controls[1]!, /ownerView/);
+  assert.match(appJs, /function buildParams\(\) \{[\s\S]*?const params = new URLSearchParams\(\);\s*for \(const id of controls\)/);
+  assert.match(appJs, /function readParams\(\) \{\s*const params = new URLSearchParams\(window\.location\.search\);\s*for \(const id of controls\)/);
+  // The switch is applied, and the parameter dropped from the address, before any of that runs.
+  const applied = appJs.indexOf("\nconst ownerView = initializeOwnerView();\n");
+  assert.ok(applied > 0, "initializeOwnerView() is not called at the top level");
+  for (const call of ["\nconst rowCache = openRowCache();\n", "\nreadParams();\n", "\nloadInitialData();\n"]) {
+    assert.ok(appJs.indexOf(call) > applied, `${call.trim()} runs before initializeOwnerView()`);
+  }
+  // Outside comments, app.js names ownerView twice: the answer, and handing it to the health chips.
+  const code = appJs
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n");
+  assert.deepEqual(code.match(/\bownerView\b/g), ["ownerView", "ownerView"]);
+  assert.match(code, /startHealthRefresh\(\{ ownerView \}\)/);
+  // The switch module sends nothing anywhere.
+  assert.doesNotMatch(ownerViewJs, /\bfetch\(|apiFetch|XMLHttpRequest|sendBeacon|document\.cookie/);
 });
 
 test("classifyCloudflarePurge maps purge records to edge chip tones", () => {
@@ -423,27 +652,98 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
   assert.equal(fillEstimateText(fullRow(null)), "Est. patient fill: n/a (no sell orders, no market history)");
 });
 
-test("the no-ask chip on a product is the NO_SELL_ORDERS row flag and opens the flag table, like a cost leg's UNPRICED_INPUT chip", async () => {
+test("the no-ask chip on a product is the NO_SELL_ORDERS row flag and opens its own row of the flag table, like a cost leg's UNPRICED_INPUT chip", async () => {
   const drawer = await importWebModule("web/lp/detail-drawer.js");
   const flags = await importWebModule("web/lp/flags.js");
   const flagDocHref = flags.flagDocHref as (flag: unknown) => string;
   // Before: an UNPRICED_INPUT chip whose "?" opened Depth Walking, since no row flag existed.
   assert.deepEqual(drawer.unpricedListingChip, { code: "NO_SELL_ORDERS", severity: "strong", message: "No sell orders: listing value unknown" });
-  assert.equal(flagDocHref(drawer.unpricedListingChip), "/lp/about.html#quality-flags");
-  assert.equal(flagDocHref(drawer.unpricedCostChip), "/lp/about.html#quality-flags");
-  assert.equal(flagDocHref({ code: "INSUFFICIENT_DEPTH", severity: "strong" }), "/lp/about.html#quality-flags");
+  // Before: all three opened the top of the flag table (#quality-flags).
+  assert.equal(flagDocHref(drawer.unpricedListingChip), "/lp/about.html#flag-no-sell-orders");
+  assert.equal(flagDocHref(drawer.unpricedCostChip), "/lp/about.html#flag-unpriced-input");
+  assert.equal(flagDocHref({ code: "INSUFFICIENT_DEPTH", severity: "strong" }), "/lp/about.html#flag-insufficient-depth");
   assert.equal(flagDocHref({ code: "RISK_LOWSEC", severity: "warn" }), "/lp/about.html#risk-and-access");
-  // The chip opens the top of the flag table; its NO_SELL_ORDERS row describes the no-ask case and
-  // links to Depth Walking.
+  // The chip opens the NO_SELL_ORDERS row, which describes the no-ask case and links to Depth Walking.
   const about = loadHtml(fs.readFileSync(path.resolve("web/lp/about.html"), "utf8"));
-  const row = about("#quality-flags ~ table tr").filter((_index, element) => about(element).find("td code").first().text() === "NO_SELL_ORDERS");
+  const row = about("#flag-no-sell-orders");
   assert.equal(row.length, 1);
+  assert.equal(row.find("td code").first().text(), "NO_SELL_ORDERS");
   assert.match(row.find('td[data-label="Rule"]').text(), /^An output has no sell order and no contract ask, so a sell-order listing has no price/);
   assert.equal(row.find('td[data-label="Rule"] a').attr("href"), "#depth-walking");
   assert.equal(row.find('td[data-label="Severity"]').text(), "Strong");
   const depthWalking = about("#depth-walking").nextUntil("h2").text();
   assert.match(depthWalking, /A product with no sell order and no contract ask at all has no listing value/);
   assert.match(depthWalking, /Such a row carries the strong NO_SELL_ORDERS flag and is hidden while Hide suspicious is on\./);
+});
+
+test("every flag code has a row with its own id in the about page's flag table, and its chip's ? opens that row", async () => {
+  const flags = await importWebModule("web/lp/flags.js");
+  const flagNames = flags.flagNames as Record<string, string>;
+  const flagIcons = flags.flagIcons as Record<string, string>;
+  const flagRowId = flags.flagRowId as (code: string) => string;
+  const flagDocHref = flags.flagDocHref as (flag: unknown) => string;
+  const about = loadHtml(fs.readFileSync(path.resolve("web/lp/about.html"), "utf8"));
+  const table = about("#quality-flags").nextAll("table.methodology-table").first();
+  assert.equal(table.length, 1, "the flag table follows #quality-flags");
+  const tableRows = table.find("tbody > tr");
+  // The codes with no row of their own in the flag table, by id.
+  const codesWithoutRow = (codes: readonly string[]) =>
+    codes.filter((code) => {
+      const row = tableRows.filter((_index, element) => about(element).attr("id") === flagRowId(code));
+      return row.length !== 1 || row.find("td code").first().text() !== code || about(`[id="${flagRowId(code)}"]`).length !== 1;
+    });
+
+  // The codes come from code, not from a list kept here: the server's qualityFlagCodes
+  // (QualityFlag["code"] is derived from it) and every code web/lp/flags.js has a label for. A code
+  // added to either later without a row fails this test, as the made-up code below does.
+  const codes = [...new Set<string>([...qualityFlagCodes, ...Object.keys(flagNames)])].sort();
+  assert.equal(qualityFlagCodes.length, 14);
+  assert.equal(codes.length, 20);
+  assert.deepEqual(codesWithoutRow(codes), []);
+  assert.deepEqual(codesWithoutRow(["LOW_VOLUME", "A_CODE_ADDED_LATER"]), ["A_CODE_ADDED_LATER"]);
+  // Every row of the table carries the id of its own code, so no row is left without one.
+  assert.equal(tableRows.length, codes.length);
+  tableRows.each((_index, element) => {
+    assert.equal(about(element).attr("id"), flagRowId(about(element).find("td code").first().text()));
+  });
+  assert.equal(flagRowId("CONTRACT_PRICED_INPUT"), "flag-contract-priced-input");
+
+  // Every code the server can send has a label and an icon on the page.
+  for (const code of qualityFlagCodes) {
+    assert.ok(Object.hasOwn(flagNames, code), `web/lp/flags.js has no label for ${code}`);
+    assert.ok(Object.hasOwn(flagIcons, code), `web/lp/flags.js has no icon for ${code}`);
+  }
+  assert.deepEqual(Object.keys(flagIcons).sort(), Object.keys(flagNames).sort());
+
+  // The "?" opens the code's own row; the risk chips keep Risk And Access, which explains the
+  // tiers together; a code this page does not know opens the top of the table, which keeps its id.
+  for (const code of codes) {
+    const expected = code.startsWith("RISK_") ? "/lp/about.html#risk-and-access" : `/lp/about.html#${flagRowId(code)}`;
+    assert.equal(flagDocHref({ code }), expected, code);
+  }
+  assert.equal(flagDocHref({ code: "A_CODE_ADDED_LATER" }), "/lp/about.html#quality-flags");
+  assert.equal(about("h2#quality-flags").length, 1);
+  assert.equal(about('a[href="#quality-flags"]').length, 1);
+});
+
+test("a flag chip's ? link is built in a browser without Object.hasOwn (Safari before 15.4)", async () => {
+  const flags = await importWebModule("web/lp/flags.js");
+  const flagDocHref = flags.flagDocHref as (flag: unknown) => string;
+  const hasOwn = Object.getOwnPropertyDescriptor(Object, "hasOwn");
+  assert.ok(hasOwn, "this Node has Object.hasOwn to remove");
+  // Removed for the synchronous calls below only, the way an older Safari lacks it. Before the fix
+  // flagDocHref threw a TypeError here, which stopped renderFlags from drawing the row.
+  assert.ok(Reflect.deleteProperty(Object, "hasOwn"));
+  try {
+    assert.equal(flagDocHref({ code: "LOW_VOLUME" }), "/lp/about.html#flag-low-volume");
+    assert.equal(flagDocHref({ code: "CONTRACT_PRICED_INPUT" }), "/lp/about.html#flag-contract-priced-input");
+    assert.equal(flagDocHref({ code: "A_CODE_ADDED_LATER" }), "/lp/about.html#quality-flags");
+    // A name every object inherits is not a code the page has a label for.
+    assert.equal(flagDocHref({ code: "toString" }), "/lp/about.html#quality-flags");
+  } finally {
+    Object.defineProperty(Object, "hasOwn", hasOwn);
+  }
+  assert.equal(typeof Object.hasOwn, "function");
 });
 
 test("resolveCorpOption resolves exact visible corporation names", () => {
@@ -1520,6 +1820,122 @@ test("health chips refresh while the page stays open and show unavailable after 
     assert.equal(chip("statusLine").className, "bad");
     assert.equal(warn.mock.callCount(), 5 + index);
     assert.match(String(warn.mock.calls[4 + index]?.arguments[0]), /names no visitor_issues/);
+  }
+  // Visitor mode never mentions the owner view.
+  assert.doesNotMatch(chip("staleHealth").title, /Owner view/);
+});
+
+test("health chips with the owner view on read status and issues, say so in the title, and request the same URL", async (t) => {
+  // The real /api/health payload of the test above, with every issue cleared.
+  const baseBody = {
+    status: "ok",
+    visitor_status: "ok",
+    issues: [] as string[],
+    visitor_issues: [] as string[],
+    fetcher_status: [
+      { name: "esi-history", last_success: "2026-12-03T11:37:11.076Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-lp", last_success: "2026-12-03T11:10:25.559Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-prices-cold", last_success: "2026-12-03T12:07:14.105Z", last_error_at: null, last_error_msg: null, last_warning_msg: null },
+      { name: "esi-prices-hot", last_success: "2026-12-03T12:15:03.208Z", last_error_at: null, last_error_msg: null, last_warning_msg: null }
+    ],
+    db_size_mb: 1114.71,
+    last_full_compute: "2026-12-03T12:47:52.256Z",
+    cloudflare_purge: { status: "skipped", status_code: null, error: null, reason: "missing_zone_id", at: "2026-12-03T12:47:57.922Z" },
+    sde: null
+  };
+  const note = "Owner view is on in this browser, so this chip also counts backup and SDE check issues. Open /lp/?ownerView=off to turn it off.";
+  const elements = new Map<string, FakeElement>();
+  const fakeDocument = {
+    hidden: false,
+    getElementById(id: string): FakeElement {
+      if (!elements.has(id)) elements.set(id, { textContent: "", title: "", className: "", dataset: {} });
+      return elements.get(id) as FakeElement;
+    },
+    addEventListener() {}
+  };
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const saved = { document: globals.document, localStorage: globals.localStorage, fetch: globals.fetch };
+  globals.document = fakeDocument;
+  globals.localStorage = { getItem: () => null, setItem: () => undefined };
+  const answers: Array<() => Promise<Response>> = [];
+  const requests: Array<{ url: string; init: RequestInit | undefined }> = [];
+  globals.fetch = (input: unknown, init?: RequestInit) => {
+    requests.push({ url: String(input), init });
+    const answer = answers.shift();
+    assert.ok(answer, "unexpected /api/health request");
+    return answer();
+  };
+  const warn = t.mock.method(console, "warn", () => undefined);
+  t.after(() => {
+    globals.document = saved.document;
+    globals.localStorage = saved.localStorage;
+    globals.fetch = saved.fetch;
+  });
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
+  const flush = async () => {
+    for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const chip = (id: string) => fakeDocument.getElementById(id);
+  const answerWith = (body: unknown) => () => Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+  const next = async (answer: () => Promise<Response>) => {
+    answers.push(answer);
+    t.mock.timers.tick(5 * 60_000);
+    await flush();
+  };
+
+  // A module instance of its own: the test above already started the shared one in visitor mode.
+  const healthChips = (await import(`${pathToFileURL(path.resolve("web/lp/health-chips.js")).href}?owner-view`)) as Record<string, unknown>;
+  const startHealthRefresh = healthChips.startHealthRefresh as (options?: { ownerView?: unknown }) => Promise<void>;
+  assert.throws(() => startHealthRefresh({ ownerView: "on" }), /ownerView must be true or false, got "on"/);
+  assert.equal(requests.length, 0);
+
+  // A failed backup alone: Needs attention, and the title names it. Before: Updates OK.
+  answers.push(answerWith({ ...baseBody, status: "degraded", issues: ["backup_failed"] }));
+  await startHealthRefresh({ ownerView: true });
+  assert.equal(chip("staleHealth").textContent, "Needs attention");
+  assert.equal(chip("staleHealth").dataset.tone, "bad");
+  assert.equal(chip("statusLine").className, "bad");
+  assert.equal(chip("staleHealth").title, `Issues: backup_failed. ${note}`);
+  assert.equal(chip("stalePrices").textContent, "Prices hot 5m / cold 13m");
+
+  // Every issue is named, data and operator-only alike.
+  await next(answerWith({ ...baseBody, status: "degraded", visitor_status: "degraded", issues: ["stale_fetcher:esi-prices-hot", "sde_refresh_failed"], visitor_issues: ["stale_fetcher:esi-prices-hot"] }));
+  assert.equal(chip("staleHealth").title, `Issues: stale_fetcher:esi-prices-hot, sde_refresh_failed. ${note}`);
+
+  // No issue at all.
+  await next(answerWith(baseBody));
+  assert.equal(chip("staleHealth").textContent, "Updates OK");
+  assert.equal(chip("staleHealth").dataset.tone, "good");
+  assert.equal(chip("statusLine").className, "ok");
+  assert.equal(chip("staleHealth").title, `No issues, backup and SDE check included. ${note}`);
+
+  // A body without status is unavailable, never OK, even with visitor_status ok; the console says why.
+  const { status: _status, issues: _issues, ...withoutStatus } = baseBody;
+  await next(answerWith(withoutStatus));
+  assert.equal(chip("staleHealth").textContent, "Unavailable");
+  assert.equal(chip("staleHealth").dataset.tone, "muted");
+  assert.equal(chip("statusLine").className, "unknown");
+  assert.equal(chip("staleHealth").title, `/api/health did not say whether there are problems (no status). ${note}`);
+  assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /LP health response has no status;/);
+
+  // Degraded without naming an issue.
+  await next(answerWith({ ...withoutStatus, status: "degraded" }));
+  assert.equal(chip("staleHealth").textContent, "Needs attention");
+  assert.equal(chip("staleHealth").title, `/api/health reported problems without naming them (no issues). ${note}`);
+  assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /names no issues;/);
+
+  // A failed request: unavailable, and the title still says which mode the chip is in.
+  await next(() => Promise.resolve(new Response("busy", { status: 503 })));
+  assert.equal(chip("staleHealth").textContent, "Unavailable");
+  assert.equal(chip("statusLine").className, "unknown");
+  assert.equal(chip("staleHealth").title, `Overall fetcher health from /api/health could not be loaded. ${note}`);
+
+  // The owner view changes no request: the same URL, and no header or body that names it.
+  assert.equal(requests.length, 6);
+  for (const { url, init } of requests) {
+    assert.equal(url, "/lp/api/health");
+    assert.doesNotMatch(JSON.stringify([...new Headers(init?.headers).entries()]), /owner/i);
+    assert.equal(init?.body, undefined);
   }
 });
 

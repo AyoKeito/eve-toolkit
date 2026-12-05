@@ -460,12 +460,14 @@ export function initiallyExpandedKey(rows, userKey) {
 }
 
 // The header health state from /api/health visitor_status, which counts data problems only (a
-// failed backup or SDE check is left out on the server, api/health.ts operatorOnlyIssues). A body
-// without a known visitor_status (an older server, a malformed answer) is unavailable, like a
-// failed request, and never healthy.
-export function classifyHealth(health) {
-  if (health?.visitor_status === "ok") return { label: "Healthy", tone: "good" };
-  if (health?.visitor_status === "degraded") return { label: "Needs attention", tone: "bad" };
+// failed backup or SDE check is left out on the server, api/health.ts operatorOnlyIssues). With
+// the owner view on in this browser (owner-view.js) it reads `status`, which counts every issue.
+// A body without a known value in the field read (an older server, a malformed answer) is
+// unavailable, like a failed request, and never healthy.
+export function classifyHealth(health, { ownerView = false } = {}) {
+  const status = ownerView === true ? health?.status : health?.visitor_status;
+  if (status === "ok") return { label: "Healthy", tone: "good" };
+  if (status === "degraded") return { label: "Needs attention", tone: "bad" };
   return { label: "Unavailable", tone: "muted" };
 }
 

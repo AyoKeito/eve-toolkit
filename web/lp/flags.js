@@ -2,7 +2,10 @@
 // construction — no app state, no imports. iconChip builds the accessible,
 // tap-to-expand chips; riskFlag/vanityFlag derive synthetic flags from a row.
 
-const flagIcons = {
+// Every code below needs a row with id flagRowId(code) in the flag table of about.html, and every
+// code of the server's qualityFlagCodes (server/src/calc/flags.ts) needs an entry in both lists;
+// frontend-ui.test.ts checks both.
+export const flagIcons = {
   HEAVY: "package",
   VERY_HEAVY: "package",
   LOW_VOLUME: "bar-chart",
@@ -17,6 +20,7 @@ const flagIcons = {
   UNPRICED_INPUT: "tag-off",
   NO_SELL_ORDERS: "tag-off",
   CONTRACT_PRICED: "file-signature",
+  CONTRACT_PRICED_INPUT: "file-signature",
   NICHE_DEMAND: "gauge",
   VANITY: "sparkles",
   RISK_LOWSEC: "triangle-alert",
@@ -24,7 +28,7 @@ const flagIcons = {
   RISK_UNKNOWN: "help-circle"
 };
 
-const flagNames = {
+export const flagNames = {
   HEAVY: "Heavy cargo",
   VERY_HEAVY: "Very heavy cargo",
   LOW_VOLUME: "Low volume",
@@ -39,6 +43,7 @@ const flagNames = {
   UNPRICED_INPUT: "Input has no sell orders",
   NO_SELL_ORDERS: "No sell orders",
   CONTRACT_PRICED: "Contract priced",
+  CONTRACT_PRICED_INPUT: "Input priced from contracts",
   NICHE_DEMAND: "Niche demand",
   VANITY: "Vanity or cosmetic product",
   RISK_LOWSEC: "Low security LP store",
@@ -81,11 +86,21 @@ function iconNode(name, className = "chip-icon") {
   return svg;
 }
 
-// The methodology section a chip's "?" opens: risk chips open the risk section, every other code
-// the flag table.
+// The id of a flag's row in the flag table of about.html: LOW_VOLUME is #flag-low-volume.
+export function flagRowId(code) {
+  return `flag-${String(code).toLowerCase().replaceAll("_", "-")}`;
+}
+
+// The methodology entry a chip's "?" opens. A risk chip opens the Risk And Access section, which
+// explains the three tiers together. Every other code this page has a label for opens its own row
+// of the flag table, which about.html highlights. A code this page does not know (one a newer
+// server added) opens the top of the flag table, since no row for it is known to exist.
+// hasOwnProperty.call, not Object.hasOwn: Safari before 15.4 has no Object.hasOwn, and a throw here
+// would stop renderFlags from drawing every row with a flag chip.
 export function flagDocHref(flag) {
   const code = flag?.code || "RISK_UNKNOWN";
-  return code.startsWith("RISK_") ? "/lp/about.html#risk-and-access" : "/lp/about.html#quality-flags";
+  if (code.startsWith("RISK_")) return "/lp/about.html#risk-and-access";
+  return Object.prototype.hasOwnProperty.call(flagNames, code) ? `/lp/about.html#${flagRowId(code)}` : "/lp/about.html#quality-flags";
 }
 
 export function iconChip(flag) {

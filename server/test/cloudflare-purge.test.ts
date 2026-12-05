@@ -56,6 +56,7 @@ const STATIC_PURGE_PATHS = [
   "/lp/detail-drawer.js",
   "/lp/floating-table.js",
   "/lp/health-chips.js",
+  "/lp/owner-view.js",
   "/lp/row-cache.js",
   "/shared/diagnostics.js",
   "/shared/utils.js",

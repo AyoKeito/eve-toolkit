@@ -1004,9 +1004,20 @@ td:nth-child(13) {
   overflow: visible;
 }
 
-/* anchor targets must clear the sticky topbar (~88px tall on the about page) */
-.summary-strip h2[id] {
+/* anchor targets must clear the sticky topbar (~88px tall on the about page); a flag chip's "?"
+   opens its own row of the flag table (flags.js flagDocHref) */
+.summary-strip h2[id],
+.methodology-table tr[id] {
   scroll-margin-top: 104px;
+}
+
+/* the flag row a chip's "?" opened: tinted cells and an accent bar on the left */
+.methodology-table tr:target > td {
+  background: color-mix(in srgb, var(--accent) 14%, var(--panel-2));
+}
+
+.methodology-table tr:target > td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
 }
 
 .methodology-toc {

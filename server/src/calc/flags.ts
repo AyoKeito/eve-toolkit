@@ -2,21 +2,32 @@ import { queueFillDays } from "./fill.js";
 
 export type FlagSeverity = "warn" | "strong";
 
+/**
+ * Every code a row's persisted flags can carry. QualityFlag["code"] is derived from this list, so a
+ * new code is added here; frontend-ui.test.ts reads it to require a label and icon in
+ * web/lp/flags.js and a row with the code's id in the flag table of web/lp/about.html.
+ */
+export const qualityFlagCodes = [
+  "LOW_VOLUME",
+  "SLOW_FILL",
+  "THIN_BOOK",
+  "WIDE_SPREAD",
+  "PRICE_SPIKE",
+  "BUY_SPIKE",
+  "OFF_HUB",
+  "NO_HISTORY",
+  "INSUFFICIENT_DEPTH",
+  "UNPRICED_INPUT",
+  "NO_SELL_ORDERS",
+  "CONTRACT_PRICED",
+  "CONTRACT_PRICED_INPUT",
+  "NICHE_DEMAND"
+] as const;
+
+export type QualityFlagCode = (typeof qualityFlagCodes)[number];
+
 export interface QualityFlag {
-  code:
-    | "LOW_VOLUME"
-    | "SLOW_FILL"
-    | "THIN_BOOK"
-    | "WIDE_SPREAD"
-    | "PRICE_SPIKE"
-    | "BUY_SPIKE"
-    | "OFF_HUB"
-    | "NO_HISTORY"
-    | "INSUFFICIENT_DEPTH"
-    | "UNPRICED_INPUT"
-    | "NO_SELL_ORDERS"
-    | "CONTRACT_PRICED"
-    | "NICHE_DEMAND";
+  code: QualityFlagCode;
   severity: FlagSeverity;
   message: string;
 }
@@ -39,14 +50,20 @@ export interface FlagInputs {
    */
   queueAheadQty?: number | null;
   /**
-   * Output leg only: false when the output's sell-order listing has no price, because the output
-   * has no sell order and no contract ask (offer-calc passes the result that makes the listing
-   * value null). The rules about the sell book and the listing (SLOW_FILL, THIN_BOOK, WIDE_SPREAD,
-   * PRICE_SPIKE, OFF_HUB) then stay off, since there is no sell order for them to describe; the
-   * row's NO_SELL_ORDERS flag (noSellOrdersFlag) says why. LOW_VOLUME, NO_HISTORY and BUY_SPIKE
-   * read the history and the buy side and still apply. Cost legs leave it unset.
+   * False when the leg has no market sell order for the sell-order rules to describe. offer-calc
+   * sets it for two legs:
+   * - the output, when its sell-order listing has no price because the output has no sell order
+   *   and no contract ask (the result that makes the listing value null); the row's NO_SELL_ORDERS
+   *   flag (noSellOrdersFlag) says why;
+   * - a required input or build material priced from public-contract asks because it has no sell
+   *   order (offer-calc memo.contractPricedBooks, the set that marks a contract-priced output);
+   *   its CONTRACT_PRICED_INPUT flag (contractPricedInputFlag) says so.
+   * THIN_BOOK, WIDE_SPREAD, PRICE_SPIKE and OFF_HUB then stay off, and so does the queue-aware
+   * SLOW_FILL, whose queue is the sell book. LOW_VOLUME, NO_HISTORY and the plain SLOW_FILL
+   * (quantity against history volume) read the market history, BUY_SPIKE reads the buy side, and
+   * they still apply. Unset means the leg has sell orders.
    */
-  listingPriced?: boolean;
+  hasSellOrders?: boolean;
 }
 
 // liquidity floor: a unit threshold alone misflags expensive items (20 implants/day
@@ -61,8 +78,8 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
   const flags: QualityFlag[] = [];
   const avgVolume = inputs.avgDailyVolume28d ?? 0;
   const medianPrice = inputs.medianPrice28d ?? 0;
-  // An output listing with no price has no sell order for the sell-book rules to describe.
-  const sellBookRules = inputs.listingPriced !== false;
+  // A leg with no market sell order has none for the sell-book rules to describe.
+  const sellBookRules = inputs.hasSellOrders !== false;
 
   if (avgVolume < lowVolumeUnitThreshold && avgVolume * medianPrice < lowVolumeIskThreshold) {
     flags.push({
@@ -78,7 +95,8 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
     : avgVolume > 0
       ? inputs.productQty / avgVolume
       : null;
-  if (sellBookRules && fillDays !== null && fillDays > slowFillWarnDays) {
+  // The queue-aware form counts the sell book; the plain form reads quantity and history only.
+  if ((sellBookRules || !queueAware) && fillDays !== null && fillDays > slowFillWarnDays) {
     const strong = fillDays > slowFillStrongDays;
     flags.push({
       code: "SLOW_FILL",
@@ -184,7 +202,7 @@ export function unpricedInputFlag(unpricedLegs: string[]): QualityFlag | null {
  * and everything built on it are unknown. `unlistedOutputs` names those outputs; offer-calc builds
  * it from the same listing values that make product_value_patient null, so the flag is raised
  * exactly when that value is unknown. Strong, so such rows are hidden with the other suspicious
- * rows. It takes the place of THIN_BOOK and OFF_HUB on that output (FlagInputs.listingPriced).
+ * rows. It takes the place of THIN_BOOK and OFF_HUB on that output (FlagInputs.hasSellOrders).
  */
 export function noSellOrdersFlag(unlistedOutputs: string[]): QualityFlag | null {
   if (unlistedOutputs.length === 0) return null;
@@ -192,6 +210,30 @@ export function noSellOrdersFlag(unlistedOutputs: string[]): QualityFlag | null 
     code: "NO_SELL_ORDERS",
     severity: "strong",
     message: `No sell orders and no contract ask for ${unlistedOutputs.join(", ")}: a sell-order listing has no price.`
+  };
+}
+
+/** The public-contract asks a contract-priced leg is valued from (contract_prices). */
+export interface ContractAsks {
+  ask_count: number;
+  /** ISO time of the contract-price rollup the asks come from. */
+  updated_at: string;
+}
+
+/**
+ * A required input or build material with no market sell order, priced from fresh public-contract
+ * asks (offer-calc's contract-ask fallback: the cheapest credible ask, with no depth limit). `leg`
+ * is the leg's label and name ("Required input Taisu Magdesh's Insignia"). Raised under the same 5%
+ * share rule as the leg's market flags, in place of the sell-order rules (FlagInputs.hasSellOrders).
+ * One warn flag per such leg, like the output's CONTRACT_PRICED: two contract-priced legs make
+ * two warnings, which is suspicious on its own (suspicious()), so the severity stays warn.
+ * A separate code from CONTRACT_PRICED, which marks an output sold through contracts.
+ */
+export function contractPricedInputFlag(leg: string, asks: ContractAsks): QualityFlag {
+  return {
+    code: "CONTRACT_PRICED_INPUT",
+    severity: "warn",
+    message: `${leg}: No sell orders; priced from ${asks.ask_count} public-contract asks (as of ${asks.updated_at.slice(0, 10)}), so it is bought through contracts.`
   };
 }
 

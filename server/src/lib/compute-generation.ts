@@ -44,7 +44,12 @@ import { prepareCached } from "./prepare-cache.js";
 // stations on a planet or moon with a uniqueName by that name ("Amarr VIII (Oris) - Emperor Family
 // Academy" instead of "Amarr VIII - Emperor Family Academy"), among them the HQ stations of 9
 // LP-store corporations that rows carry as corp_station and the drawer shows as the HQ station.
-const responsePayloadVersion = 14;
+// Bumped 14 -> 15: a required input or build material priced from public-contract asks (it has no
+// sell order) and worth 5% or more of the priced capital carries one CONTRACT_PRICED_INPUT warning
+// instead of THIN_BOOK and OFF_HUB about sell orders it does not have. No row of the production copy
+// changes (2026-12-05: the one such leg, Taisu Magdesh's Insignia, is at most 2.3% of a row's
+// capital), but the set of flags a body can carry changed, so v14 bodies are not served.
+const responsePayloadVersion = 15;
 
 export interface ComputeDirtyMarker {
   seq: number;

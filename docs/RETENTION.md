@@ -43,7 +43,7 @@ The `snapshot` job (daily at 11:51 UTC, and `npm run snapshot`) writes one backu
 
 On a copy of the production database on 2026-12-03 the first backup, taken before the first killmail retention run, took about 4.3 s for 855 MB, and the HTTP thread was blocked for at most a few tens of milliseconds at a time during it. The old file copy blocked the HTTP thread for the whole job, 8 to 20 s on production.
 
-Every attempt is recorded in the `kv` row `backup_status`. `/api/health` shows it under `backup` and reports `backup_failed` while the newest attempt failed, `stale_backup` when the newest good backup is more than 26 hours old, and `backup_rotation_failed` while old backups could not be deleted. The three do not show on the LP page's health chip; read them from `/api/health` `issues` and the logs. The hourly catch-up (minute 25) reruns a backup that failed, was missed because the app was down at 11:51, or has never run.
+Every attempt is recorded in the `kv` row `backup_status`. `/api/health` shows it under `backup` and reports `backup_failed` while the newest attempt failed, `stale_backup` when the newest good backup is more than 26 hours old, and `backup_rotation_failed` while old backups could not be deleted. The three do not show on the LP page's health chip; read them from `/api/health` `issues` and the logs, or in a browser where `<APP_URL>/lp/?ownerView=on` turned on the owner view (`README.md` describes it), whose chip reads `issues`. The hourly catch-up (minute 25) reruns a backup that failed, was missed because the app was down at 11:51, or has never run.
 
 A backup is a plain SQLite file in rollback-journal mode. To restore one, stop the stack and copy it over `data/lp.db` after deleting `data/lp.db-wal` and `data/lp.db-shm`.
 

@@ -63,6 +63,7 @@ const staticPurgePaths = [
   "/lp/detail-drawer.js",
   "/lp/floating-table.js",
   "/lp/health-chips.js",
+  "/lp/owner-view.js",
   "/lp/row-cache.js",
   // Shared ES modules + base stylesheet imported by both apps.
   "/shared/diagnostics.js",

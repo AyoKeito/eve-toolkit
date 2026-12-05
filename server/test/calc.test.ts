@@ -467,8 +467,8 @@ test("an output listing with no price raises none of the sell-book flags; histor
   // THIN_BOOK and OFF_HUB about a sell order that does not exist.
   const priced = ["LOW_VOLUME:warn", "SLOW_FILL:strong", "THIN_BOOK:warn", "BUY_SPIKE:strong", "OFF_HUB:warn", "NO_HISTORY:warn"];
   assert.deepEqual(codes(qualityFlags(noAsk)), priced);
-  assert.deepEqual(codes(qualityFlags({ ...noAsk, listingPriced: true })), priced);
-  assert.deepEqual(codes(qualityFlags({ ...noAsk, listingPriced: false })), ["LOW_VOLUME:warn", "BUY_SPIKE:strong", "NO_HISTORY:warn"]);
+  assert.deepEqual(codes(qualityFlags({ ...noAsk, hasSellOrders: true })), priced);
+  assert.deepEqual(codes(qualityFlags({ ...noAsk, hasSellOrders: false })), ["LOW_VOLUME:warn", "BUY_SPIKE:strong", "NO_HISTORY:warn"]);
 
   // The guard reads the listing, not sellMin: a saved sell book whose every level is invalid
   // (price or quantity 0) has a sell_min and no listing price (no such type on the production copy,
@@ -486,7 +486,7 @@ test("an output listing with no price raises none of the sell-book flags; histor
     queueAheadQty: 5000
   };
   assert.deepEqual(codes(qualityFlags(nuclear)), ["THIN_BOOK:warn", "WIDE_SPREAD:warn", "PRICE_SPIKE:strong", "OFF_HUB:warn"]);
-  assert.deepEqual(codes(qualityFlags({ ...nuclear, listingPriced: false })), []);
+  assert.deepEqual(codes(qualityFlags({ ...nuclear, hasSellOrders: false })), []);
 });
 
 test("NO_SELL_ORDERS is one strong flag that makes a row suspicious on its own", () => {

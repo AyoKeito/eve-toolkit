@@ -36,6 +36,18 @@ export const healthTimeoutMs = 15 * 1000;
 let lastHealth = null;
 let lastAttemptMs = Number.NEGATIVE_INFINITY;
 let inFlight = null;
+// True when the owner view is on in this browser (owner-view.js): the overall chip and the status
+// dot then read `status` and `issues`, which include the backup and SDE check issues, instead of
+// `visitor_status` and `visitor_issues`. Set once by startHealthRefresh; it changes no request.
+let ownerView = false;
+
+// The /api/health fields the overall chip reads.
+function healthFields() {
+  return ownerView ? { status: "status", issues: "issues" } : { status: "visitor_status", issues: "visitor_issues" };
+}
+
+const ownerViewNote =
+  "Owner view is on in this browser, so this chip also counts backup and SDE check issues. Open /lp/?ownerView=off to turn it off.";
 
 /** Fetch /api/health and render the chips. A failed request, or one with no answer within
  * healthTimeoutMs, shows every chip as unavailable (never the last good state) and logs
@@ -47,11 +59,12 @@ export function loadHealth() {
     .then(
       (health) => {
         lastHealth = health;
-        const tone = classifyHealth(health).tone;
+        const tone = classifyHealth(health, { ownerView }).tone;
+        const fields = healthFields();
         if (tone === "muted") {
-          console.warn("LP health response has no visitor_status; the health chip shows unavailable", health?.visitor_status);
-        } else if (tone === "bad" && namedVisitorIssues(health) === null) {
-          console.warn("LP health response is degraded but names no visitor_issues; the chip title says so", health?.visitor_issues);
+          console.warn(`LP health response has no ${fields.status}; the health chip shows unavailable`, health?.[fields.status]);
+        } else if (tone === "bad" && namedIssues(health) === null) {
+          console.warn(`LP health response is degraded but names no ${fields.issues}; the chip title says so`, health?.[fields.issues]);
         }
       },
       (error) => {
@@ -96,8 +109,11 @@ function refreshHealthIfDue() {
 }
 
 /** Load the chips now, then keep them current while the page stays open: a timer while the
- * tab is visible, and a check as soon as a hidden tab becomes visible again. */
-export function startHealthRefresh() {
+ * tab is visible, and a check as soon as a hidden tab becomes visible again. `ownerView` is
+ * initializeOwnerView()'s answer for this browser (owner-view.js). */
+export function startHealthRefresh({ ownerView: on = false } = {}) {
+  if (typeof on !== "boolean") throw new TypeError(`startHealthRefresh: ownerView must be true or false, got ${JSON.stringify(on)}`);
+  ownerView = on;
   setInterval(() => {
     void refreshHealthIfDue();
   }, healthTickMs);
@@ -119,7 +135,7 @@ function renderHealth(health) {
   const cold = fetchers.find((item) => item.name === "esi-prices-cold") ?? null;
   const price = selectLatestFetcherStatus(fetchers, ["esi-prices-hot", "esi-prices-cold"]);
   const lp = fetchers.find((item) => item.name === "esi-lp") ?? null;
-  if (statusLine) statusLine.className = healthStatusLineClass(classifyHealth(health));
+  if (statusLine) statusLine.className = healthStatusLineClass(classifyHealth(health, { ownerView }));
   renderStalenessChips(health, { hot, cold, price, lp });
 }
 
@@ -144,25 +160,34 @@ function fetcherTitle(label, fetcher, cadence) {
   return `${label}: ${refreshedLabel(fetcher?.last_success)}; cadence ${cadence}.${error}`;
 }
 
-// The data issues /api/health names (visitor_issues), or null when it names none or the field is
-// not a list of strings.
-function namedVisitorIssues(health) {
-  const issues = health?.visitor_issues;
+// The issues /api/health names in the field the chip reads (visitor_issues, or issues with the
+// owner view on), or null when it names none or the field is not a list of strings.
+function namedIssues(health) {
+  const issues = health?.[healthFields().issues];
   return Array.isArray(issues) && issues.length > 0 && issues.every((issue) => typeof issue === "string")
     ? issues
     : null;
 }
 
-// The overall chip's title, which follows the chip's state. It names data issues only
+// The overall chip's title, which follows the chip's state. By default it names data issues only
 // (visitor_issues): a failed backup or SDE check is for the owner, who reads it from /api/health
-// issues and the logs.
+// issues and the logs, or turns on the owner view, where the title names every issue and says that
+// the owner view is on and how to turn it off.
 function healthTitle(health, classified) {
+  if (ownerView) return `${ownerHealthTitle(health, classified)} ${ownerViewNote}`;
   if (classified.tone === "muted") return "/api/health did not say whether there are data problems (no visitor_status).";
   if (classified.tone === "good") return "All required fetchers are inside their freshness windows.";
-  const issues = namedVisitorIssues(health);
+  const issues = namedIssues(health);
   return issues
     ? `Data issues: ${issues.join(", ")}`
     : "/api/health reported data problems without naming them (no visitor_issues).";
+}
+
+function ownerHealthTitle(health, classified) {
+  if (classified.tone === "muted") return "/api/health did not say whether there are problems (no status).";
+  if (classified.tone === "good") return "No issues, backup and SDE check included.";
+  const issues = namedIssues(health);
+  return issues ? `Issues: ${issues.join(", ")}.` : "/api/health reported problems without naming them (no issues).";
 }
 
 function renderPurgeChip(purge) {
@@ -172,11 +197,12 @@ function renderPurgeChip(purge) {
 }
 
 function renderStalenessChips(health, statuses = {}) {
-  const classified = classifyHealth(health);
+  const classified = classifyHealth(health, { ownerView });
   if (!health) {
+    const unavailable = "Overall fetcher health from /api/health could not be loaded.";
     setStalenessChip("stalePrices", "Prices unavailable", "muted", "Market price freshness could not be loaded.");
     setStalenessChip("staleLp", "LP unavailable", "muted", "LP offer freshness could not be loaded.");
-    setStalenessChip("staleHealth", classified.label, classified.tone, "Overall fetcher health from /api/health could not be loaded.");
+    setStalenessChip("staleHealth", classified.label, classified.tone, ownerView ? `${unavailable} ${ownerViewNote}` : unavailable);
     setStalenessChip("stalePurge", "Edge purge -", "muted", "Cloudflare edge purge status could not be loaded.");
     return;
   }

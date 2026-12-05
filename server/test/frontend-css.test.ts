@@ -171,8 +171,18 @@ test("flag chips expand to show labels and the methodology grows a TOC", () => {
   assert.match(style, /\.chip\.flag\.open \.flag-label\s*\{[\s\S]*?display:\s*inline[\s\S]*?white-space:\s*normal/);
   assert.match(style, /\.flag-doc-link\s*\{/);
   assert.match(style, /\.methodology-toc\s*\{[\s\S]*?flex-wrap:\s*wrap/);
-  // anchor jumps must not bury the heading under the sticky desktop topbar
-  assert.match(style, /\.summary-strip h2\[id\]\s*\{[\s\S]*?scroll-margin-top/);
+  // Anchor jumps must not bury the heading under the sticky desktop topbar. A flag chip's "?" opens
+  // the flag's own row (flags.js flagDocHref): the row clears the topbar like the headings and is
+  // marked while it is the page's target. Before: no row had an id.
+  assert.match(style, /\.summary-strip h2\[id\],\s*\.methodology-table tr\[id\]\s*\{\s*scroll-margin-top:\s*104px;\s*\}/);
+  const target = style.match(/\.methodology-table tr:target > td\s*\{([^}]*)\}/);
+  assert.ok(target, "no style marks the targeted flag row");
+  assert.match(target[1]!, /background:\s*color-mix\(in srgb, var\(--accent\) 14%, var\(--panel-2\)\)/);
+  assert.match(style, /\.methodology-table tr:target > td:first-child\s*\{\s*box-shadow:\s*inset 3px 0 0 var\(--accent\);\s*\}/);
+  // No later sheet of the lp.css bundle sets a flag-table cell background over it.
+  for (const [name, sheet] of [["mobile.css", mobile], ["polish.css", polish], ["base.css", base]] as const) {
+    assert.doesNotMatch(sheet, /methodology-table[^{]*\{[^}]*background/, name);
+  }
 });
 
 test("detail drawer styles the estimated patient fill line", () => {

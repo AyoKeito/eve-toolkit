@@ -324,10 +324,26 @@ under `backup`, with the issues `backup_failed`, `stale_backup` and `backup_rota
 backup was written but old ones could not be deleted).
 
 `backup_failed`, `stale_backup`, `backup_rotation_failed` and `sde_refresh_failed` do not show on
-the LP page: none of them changes a number a visitor sees, so none of them turns the header chip
-to `Needs attention`.
+the LP page for visitors: none of them changes a number a visitor sees, so none of them turns the
+header chip to `Needs attention`.
 They set `/api/health` `status` to `degraded` and are listed in its `issues`, and the failures are
 in the logs; read them there.
+
+The owner can see them on the page too. Opening `<APP_URL>/lp/?ownerView=on` turns on the owner
+view in that browser, and `<APP_URL>/lp/?ownerView=off` turns it off. The page stores the switch in
+that browser's `localStorage` (key `lp:ownerView`) and removes the parameter from the address bar,
+keeping every other parameter. The browser keeps `localStorage` per browser and per site address,
+so open the link at the address you view the page at: `http://<docker-host>:3004` and an `APP_URL`
+such as `https://example.com` are two addresses, and turning the switch on at one leaves it off at
+the other. With the owner view on, the header chip and the status dot read
+`status` and `issues`, so any of the four turns the chip to `Needs attention`, and the chip's
+tooltip lists every issue, says that the owner view is on in this browser and how to turn it off.
+A body without `status` shows `Unavailable`. Every other browser, and this one with the owner view
+off, shows the visitor chip. The stored switch is never sent to the server; only the one page load
+with the parameter carries it. The API requests, their cache keys and ETags, the page's own URL,
+copied links and the CSV link are the same with it on or off.
+Any other value, such as `?ownerView=yes`, changes nothing and logs a console warning naming the
+two accepted values; a browser that blocks storage stays in visitor mode and logs a warning too.
 
 Hot prices cover the market types behind the first 100 rows of each of the eight materialized
 default sorts, the rows the leaderboard page loads (426 types on a production copy in December
@@ -426,7 +442,9 @@ lock when another connection holds it.
   `status` is `degraded` while `issues` lists anything. `visitor_status` and `visitor_issues` are
   the same without `backup_failed`, `stale_backup`, `backup_rotation_failed` and
   `sde_refresh_failed`; the LP page's header chip reads them, so those four do not show on the page
-  and are read from `issues` and the logs. Any other issue counts as a data problem and shows.
+  and are read from `issues` and the logs, or on the page in a browser with the owner view on
+  (`/lp/?ownerView=on`, see above), where the chip reads `status` and `issues`. Any other issue
+  counts as a data problem and shows.
   It reads a few indexed rows per request and scans no table.
 - `POST /api/refresh` — recomputes the leaderboard now and answers `{ "status": "ok", "rows": n }`
   once the result is published (about 5 to 8 s; other requests are served meanwhile). It answers
@@ -438,13 +456,26 @@ show all risk tiers, standard LP only, `minVolume=0`, suspicious/vanity/blueprin
 hidden, faction warfare hidden, and Jita-4-4-only disabled unless requested. Selecting a specific
 corporation or faction relaxes the discovery guardrails and returns that owner's full catalog.
 Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
-warning flag. A row whose required input or build material has no Jita sell orders gets the strong
-`UNPRICED_INPUT` flag, shows its cost and profit as unknown instead of pricing that leg at 0, and
-is hidden with the other suspicious rows. An output with no sell order and no contract ask has no
+warning flag. A row whose required input or build material has no Jita sell orders and no fresh
+public-contract ask (read within the last 30 days) gets the strong `UNPRICED_INPUT` flag, shows
+its cost and profit as unknown instead of pricing that leg at 0, and is hidden with the other
+suspicious rows. An output with no sell order and no contract ask has no
 listing price: its sell-order value, net profit, ISK/LP and ROI are unknown, and the row gets the
 strong `NO_SELL_ORDERS` flag in place of `THIN_BOOK` and `OFF_HUB` and is hidden the same way. The
 output's `SLOW_FILL`, `WIDE_SPREAD` and `PRICE_SPIKE` rules stay off on such a row too, because
 there is no sell order for them to describe.
+A required input or build material with no sell order but fresh public-contract asks is priced at
+the cheapest ask. When that leg is 5% or more of the row's priced capital it gets the warn flag
+`CONTRACT_PRICED_INPUT`, which names the leg, the number of asks and the day they were read, in
+place of `THIN_BOOK`, `OFF_HUB`, `WIDE_SPREAD` and `PRICE_SPIKE`. Each such leg gets its own flag,
+so two of them make a row suspicious. `LOW_VOLUME`, `NO_HISTORY` and the plain `SLOW_FILL`
+(quantity against market volume) read the leg's market history and still apply. A leg with no
+market history at 5% or more therefore gets `CONTRACT_PRICED_INPUT`, `LOW_VOLUME` and `NO_HISTORY`,
+three warnings, and the row is suspicious on that leg alone, as it was with the four warnings
+(`LOW_VOLUME`, `THIN_BOOK`, `OFF_HUB`, `NO_HISTORY`) such a leg got before this flag existed. On a
+production copy of 2026-12-05 the one such leg is Taisu Magdesh's Insignia, a required input of
+the 10 Raven Navy Issue Blueprint offers (20 rows) with no market history. It is at most 2.3% of a
+row's capital, so no row carries the flag.
 Buy-order sales, required inputs and build materials walk
 the saved top 50 orders per type and side; a leg those orders do not cover gets the strong
 `INSUFFICIENT_DEPTH` flag. A sell-order listing walks nothing: every unit is valued at the cheapest

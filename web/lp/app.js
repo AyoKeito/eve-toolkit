@@ -24,6 +24,7 @@ import { renderFlags, riskFlag, vanityFlag } from "./flags.js";
 import { detailBlock } from "./detail-drawer.js";
 import { initializeFloatingScrollbar, initializeFloatingTableHeader, scheduleTableChrome } from "./floating-table.js";
 import { startHealthRefresh } from "./health-chips.js";
+import { initializeOwnerView } from "./owner-view.js";
 import { createRowCache, loadCachedThenNetwork } from "./row-cache.js";
 
 const controls = [
@@ -98,6 +99,11 @@ let userExpandedRowKey;
 
 initializeDiagnostics();
 
+// Applies ?ownerView=on|off to this browser and removes the parameter from the address bar
+// before readParams and the first updateUrl, so it never reaches the page's URL state, an API
+// request, the row cache, a permalink or the CSV link. Only the health chips read the answer.
+const ownerView = initializeOwnerView();
+
 const rowCache = openRowCache();
 
 function openRowCache() {
@@ -139,12 +145,32 @@ function setFilterPanelCollapsed(collapsed, { persist = false } = {}) {
     button.setAttribute("aria-label", collapsed ? "Show filters" : "Collapse filters");
     button.title = collapsed ? "Show filters" : "Collapse filters";
   }
-  if (persist) localStorage.setItem("filtersCollapsed", String(collapsed));
+  if (persist) writeFiltersCollapsed(collapsed);
   scheduleTableChrome();
 }
 
+// A browser that blocks site storage throws on any localStorage access. setInitialFilterPanel runs
+// while the module loads, so an uncaught throw there stopped the page before it requested any
+// data. The panel then starts from the screen-width default and its state is not remembered.
+function readFiltersCollapsed() {
+  try {
+    return localStorage.getItem(filtersCollapsedKey);
+  } catch (error) {
+    console.warn("LP filter panel: the saved state could not be read from localStorage; using the default", error);
+    return null;
+  }
+}
+
+function writeFiltersCollapsed(collapsed) {
+  try {
+    localStorage.setItem(filtersCollapsedKey, String(collapsed));
+  } catch (error) {
+    console.warn("LP filter panel: the state could not be saved to localStorage", error);
+  }
+}
+
 function setInitialFilterPanel() {
-  const stored = localStorage.getItem(filtersCollapsedKey);
+  const stored = readFiltersCollapsed();
   // Phones default to collapsed: the open panel pushes the leaderboard a full screen down.
   const collapsed = stored === null ? window.matchMedia("(max-width: 700px)").matches : stored === "true";
   setFilterPanelCollapsed(collapsed);
@@ -877,7 +903,7 @@ for (const button of document.querySelectorAll("[data-quality-toggle]")) {
 
 function scheduleNonCriticalStartup() {
   runWhenIdle(() => {
-    void Promise.allSettled([loadCorpOptions(), startHealthRefresh()]).then((results) => {
+    void Promise.allSettled([loadCorpOptions(), startHealthRefresh({ ownerView })]).then((results) => {
       // Both tasks handle their own network failures; a rejection here is a bug in this page.
       for (const result of results) {
         if (result.status === "rejected") console.error("LP startup task failed", result.reason);

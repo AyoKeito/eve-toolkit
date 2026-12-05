@@ -100,9 +100,10 @@ export interface OfferMetrics {
 }
 
 export interface HealthPayload {
+  /** Every issue counted; the header chip reads this with the owner view on (owner-view.js). */
   status?: string;
   issues?: string[];
-  /** Data problems only (server api/health.ts operatorOnlyIssues are left out); the header chip reads this. */
+  /** Data problems only (server api/health.ts operatorOnlyIssues are left out); the header chip reads this by default. */
   visitor_status?: string;
   /** The issues visitor_status counts, in the order of `issues`. */
   visitor_issues?: string[];
@@ -301,7 +302,8 @@ export function offerRoi(row: OfferRow | null | undefined, basisValue?: Valuatio
 export function cargoFlag(row: OfferRow | null | undefined): OfferFlag | null;
 export function summarizeDetailDrawer(row: OfferRow | null | undefined): DetailDrawerSummary | null;
 export function resolveCorpOption(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpOption | null;
-export function classifyHealth(health: HealthPayload | null | undefined): HealthClassification;
+/** ownerView: read `status` (every issue) instead of `visitor_status`; owner-view.js. */
+export function classifyHealth(health: HealthPayload | null | undefined, options?: { ownerView?: boolean }): HealthClassification;
 export function healthStatusLineClass(classified: HealthClassification): "ok" | "bad" | "unknown";
 export function classifyCloudflarePurge(
   purge: CloudflarePurgeRecord | null | undefined,

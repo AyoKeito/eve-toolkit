@@ -1030,6 +1030,106 @@ test("v13 bodies that name an HQ station on a named planet without its name are 
   db.close();
 });
 
+test("v14 bodies that flag a contract-priced required input THIN_BOOK and OFF_HUB are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  // The Caldari Navy Raven Navy Issue Blueprint offer (1000035004318) with two of its five legs, from
+  // the production copy of 2026-12-05: Taisu Magdesh's Insignia has no order and 3 contract asks
+  // from 1M, so it is 1,000,000 of the 1,399,500 ISK capital.
+  db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_lp_store) VALUES (1000035, 'Caldari Navy', 'HIGHSEC', 'STANDARD', 1)").run();
+  db.prepare(`
+    INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES
+      (17637, 'Raven Navy Issue Blueprint', 9, 'Blueprint', 0.01),
+      (17636, 'Raven Navy Issue', 6, 'Ship', 50000),
+      (17244, 'Dread Guristas Crystal Tag', 17, 'Commodity', 0.1),
+      (17639, 'Taisu Magdesh''s Insignia', 17, 'Commodity', 0.1)
+  `).run();
+  insertBlueprintRecipe(db, 17637, 17636, [{ type_id: 34, quantity: 8_000_000 }]);
+  db.prepare(
+    "INSERT INTO offers(offer_id, esi_offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1000035004318, 4318, 1000035, 500000, 0, 'now', '{}')"
+  ).run();
+  db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1000035004318, 17637, 1)").run();
+  db.prepare("INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (1000035004318, 17244, 1), (1000035004318, 17639, 1)").run();
+  db.prepare(`
+    INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_top_qty_share, sell_min_at_jita_44) VALUES
+      (17637, NULL, NULL, 0, 0, NULL, 0),
+      (17244, 399500, 291100, 84, 6, 0.010852469329978, 1),
+      (17639, NULL, NULL, 0, 0, NULL, 0)
+  `).run();
+  db.prepare(`
+    INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
+    VALUES (17244, 'sell', 0, 7485447639, 399500, 69, 60003760, 30000142, 1)
+  `).run();
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (17244, 352.5, 294100, 435700, 28, 'now')
+  `).run();
+  // Contract prices count for 30 days from their rollup, so the rollup is stamped now.
+  const contractPrice = db.prepare(
+    "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  );
+  contractPrice.run(17637, 21, 118_000_000, 120_000_000, 1, 1, new Date().toISOString());
+  contractPrice.run(17639, 3, 1_000_000, 2_500_000, 0, null, new Date().toISOString());
+  recomputeAndPersist(db);
+  const generation = bumpComputeGeneration(db);
+  const query = { hideSuspicious: false, hideNoSecurity: false, bpc: "sell" } as const;
+  const key = responseCacheKey("/api/offers/top", canonicalOfferQuery({ ...query }));
+  // What a v14 server sent for this list: the insignia carried THIN_BOOK and OFF_HUB, about sell
+  // orders it does not have.
+  const v14Etag = `W/"gen-${generation}-v14"`;
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    key,
+    generation,
+    Buffer.from(
+      JSON.stringify({
+        rows: [
+          {
+            rank: 1,
+            offer_id: 1000035004318 + 500_000_000_000_000,
+            offer_name: "Raven Navy Issue Blueprint (sell)",
+            is_suspicious: true,
+            flags: [
+              { code: "LOW_VOLUME", severity: "warn", message: "Required input Taisu Magdesh's Insignia: 28d average daily volume is below 100 units and 250m ISK." },
+              { code: "THIN_BOOK", severity: "warn", message: "Required input Taisu Magdesh's Insignia: Sell book is concentrated in very few orders." },
+              { code: "NO_HISTORY", severity: "warn", message: "Required input Taisu Magdesh's Insignia: Market history has fewer than seven days." },
+              { code: "OFF_HUB", severity: "warn", message: "Required input Taisu Magdesh's Insignia: Cheapest sell order is not at Jita 4-4." },
+              { code: "CONTRACT_PRICED", severity: "warn", message: "Output Raven Navy Issue Blueprint: Valued from 21 public-contract asks (as of 2026-12-04); sells via contracts only, no instant-sell channel." }
+            ]
+          }
+        ]
+      })
+    ),
+    v14Etag
+  );
+
+  assert.equal(readMaterializedResponse(db, key), null);
+  assert.notEqual(computeGenerationEtag(generation), v14Etag);
+
+  // A browser revalidating the v14 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const url = "/api/offers/top?hideSuspicious=false&hideNoSecurity=false&bpc=sell";
+  const listEtag = (await app.inject(url)).headers.etag;
+  assert.equal(typeof listEtag, "string");
+  const v14ListEtag = String(listEtag).replace(/-v\d+-/, "-v14-");
+  assert.notEqual(v14ListEtag, listEtag);
+  const response = await app.inject({ url, headers: { "if-none-match": v14ListEtag } });
+  assert.equal(response.statusCode, 200, "a browser holding the v14 body gets the new one");
+  assert.equal(response.headers.etag, listEtag);
+  const rows = (response.json() as { rows: Array<{ offer_name: string; flags: Array<{ code: string; severity: string }> }> }).rows;
+  assert.deepEqual(
+    rows.map((row) => [row.offer_name, row.flags.map((flag) => `${flag.code}:${flag.severity}`)]),
+    [["Raven Navy Issue Blueprint (sell)", ["CONTRACT_PRICED_INPUT:warn", "LOW_VOLUME:warn", "NO_HISTORY:warn", "CONTRACT_PRICED:warn"]]]
+  );
+
+  await app.close();
+  db.close();
+});
+
 test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");
