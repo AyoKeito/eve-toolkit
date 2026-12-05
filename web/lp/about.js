@@ -6,10 +6,10 @@
 /** Below this width the page is one column and the contents list is a fold-away block (style.css). */
 export const narrowScreenQuery = "(max-width: 900px)";
 
-/** How far below the top of the viewport a heading counts as reached. A link target stops 104px
+/** How far below the top of the viewport a heading counts as reached. A link target stops 81px
  * from the top on a wide screen, under the sticky topbar, and 16px on a narrow one, where the topbar
  * scrolls away (scroll-margin-top in style.css); the line sits 24px below that. */
-const readingLine = { wide: 128, narrow: 40 };
+const readingLine = { wide: 105, narrow: 40 };
 
 /** The button's label says what a click does next. */
 export function toggleAllLabel(allOpen) {

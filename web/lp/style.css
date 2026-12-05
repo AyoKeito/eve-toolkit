@@ -1004,11 +1004,11 @@ td:nth-child(13) {
   overflow: visible;
 }
 
-/* anchor targets must clear the sticky topbar (~88px tall on the about page); a flag chip's "?"
-   opens its own row of the flag table (flags.js flagDocHref) */
+/* anchor targets must clear the sticky topbar (65px tall on the about page, as on the
+   leaderboard); a flag chip's "?" opens its own row of the flag table (flags.js flagDocHref) */
 .about-content h2[id],
 .methodology-table tr[id] {
-  scroll-margin-top: 104px;
+  scroll-margin-top: 81px;
 }
 
 /* the flag row a chip's "?" opened: tinted cells and an accent bar on the left */
@@ -1040,11 +1040,20 @@ td:nth-child(13) {
   padding: 36px 24px 96px;
 }
 
+/* The methodology page's header is the leaderboard's: the home link, the title and one line under
+   it. That line is a plain note; the leaderboard's #statusLine adds a health dot, which a static
+   page has no status for. */
+.topbar-note {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
 /* the contents rail: stays in view below the sticky topbar; about.js marks the section being read */
 .methodology-toc {
   position: sticky;
-  top: 104px;
-  max-height: calc(100vh - 128px);
+  top: 89px;
+  max-height: calc(100vh - 113px);
   overflow-y: auto;
   font-size: 13px;
   line-height: 1.35;

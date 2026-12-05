@@ -179,13 +179,13 @@ test("flag chips expand to show labels and the methodology grows a TOC", () => {
   assert.match(style, /\.flag-doc-link\s*\{/);
   // The contents list is a rail that stays in view beside the text, and a plain block on a
   // narrow screen. Before: a wrapped row of chips above one long card.
-  assert.match(style, /\.methodology-toc\s*\{[^}]*position:\s*sticky;[^}]*top:\s*104px/);
+  assert.match(style, /\.methodology-toc\s*\{[^}]*position:\s*sticky;[^}]*top:\s*89px/);
   assert.match(style, /@media \(max-width: 900px\) \{[\s\S]*?\.methodology-toc\s*\{[^}]*position:\s*static/);
   assert.match(style, /\.methodology-toc a\[aria-current\]\s*\{[^}]*border-left-color:\s*var\(--accent\)/);
   // Anchor jumps must not bury the heading under the sticky desktop topbar. A flag chip's "?" opens
   // the flag's own row (flags.js flagDocHref): the row clears the topbar like the headings and is
   // marked while it is the page's target. Before: no row had an id.
-  assert.match(style, /\.about-content h2\[id\],\s*\.methodology-table tr\[id\]\s*\{\s*scroll-margin-top:\s*104px;\s*\}/);
+  assert.match(style, /\.about-content h2\[id\],\s*\.methodology-table tr\[id\]\s*\{\s*scroll-margin-top:\s*81px;\s*\}/);
   const target = style.match(/\.methodology-table tr:target > td\s*\{([^}]*)\}/);
   assert.ok(target, "no style marks the targeted flag row");
   assert.match(target[1]!, /background:\s*color-mix\(in srgb, var\(--accent\) 14%, var\(--panel-2\)\)/);

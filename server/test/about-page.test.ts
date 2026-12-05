@@ -63,6 +63,32 @@ test("about page: player sections come first, the sections on running the site l
   assert.equal(about(".methodology-toc .toc-part").next("ul").attr("aria-label"), "Running the site");
 });
 
+test("about page: the header is the leaderboard's header, with the home link and one line under the title", () => {
+  const leaderboard = loadHtml(fs.readFileSync(path.resolve("web/lp/index.html"), "utf8"));
+  const header = about("body > header.topbar");
+  assert.equal(header.length, 1);
+  // The same brand cluster: the home link with the site mark, then the title and a line under it.
+  // Before: the page had no home link and a full-size paragraph that made its header taller.
+  assert.equal(header.children().first().attr("class"), "brand-cluster");
+  assert.equal(about.html(header.find(".brand-cluster > a.home-link")), leaderboard.html(leaderboard("header.topbar .brand-cluster > a.home-link")));
+  assert.equal(header.find(".brand-cluster > a.home-link").attr("href"), "/");
+  assert.equal(header.find(".brand-cluster h1").text(), "Methodology");
+  assert.equal(header.find(".brand-cluster h1 + p.topbar-note").length, 1);
+  assert.equal(header.find("p").length, 1);
+  // The leaderboard's line carries a health dot (#statusLine); this page has no status to show.
+  assert.equal(about("#statusLine").length, 0);
+  assert.match(style, /\.topbar-note \{\s*margin: 4px 0 0;\s*color: var\(--muted\);\s*font-size: 12px;\s*\}/);
+  assert.match(style, /#statusLine \{[^}]*margin: 4px 0 0;[^}]*color: var\(--muted\);[^}]*font-size: 12px;/);
+  // The actions are icon buttons like the leaderboard's, with the GitHub link last.
+  const actions = header.find(".top-actions").children();
+  assert.deepEqual(
+    actions.map((_index, element) => `${about(element).attr("href")} ${about(element).attr("class")}`).get(),
+    ["/lp/ button icon-button", "/missions/ button ghost icon-button", "https://github.com/AyoKeito/eve-toolkit github-link"]
+  );
+  assert.deepEqual(actions.slice(0, 2).map((_index, element) => about(element).children("svg[aria-hidden=true]").length + about(element).children("span").text()).get(), ["1Leaderboard", "1Missions"]);
+  assert.equal(header.find(".top-actions").attr("aria-label"), leaderboard("header.topbar .top-actions").attr("aria-label"));
+});
+
 test("about page: every section but the list of limitations opens with a summary paragraph", () => {
   for (const id of [...playerSections, ...siteSections]) {
     const next = about(`h2#${id}`).next();
@@ -178,10 +204,11 @@ test("about page: the markup has what about.js looks for, and works without the 
   // The same breakpoint in the script and the stylesheet.
   assert.equal(narrowScreenQuery, "(max-width: 900px)");
   assert.match(style, /@media \(max-width: 900px\) \{\s*\.about-layout \{\s*display: block;/);
-  // A link target stops 104px from the top beside the sticky topbar and 16px on a narrow screen;
-  // about.js's reading line sits 24px below each (128 and 40).
+  // A link target stops 81px from the top, under the 65px sticky topbar, and 16px on a narrow
+  // screen; about.js's reading line sits 24px below each (105 and 40).
+  assert.match(style, /\.about-content h2\[id\],\s*\.methodology-table tr\[id\] \{\s*scroll-margin-top: 81px;\s*\}/);
   assert.match(style, /@media \(max-width: 900px\) \{[\s\S]*?\.about-content h2\[id\],\s*\.methodology-table tr\[id\] \{\s*scroll-margin-top: 16px;\s*\}/);
-  assert.match(fs.readFileSync(path.resolve("web/lp/about.js"), "utf8"), /const readingLine = \{ wide: 128, narrow: 40 \};/);
+  assert.match(fs.readFileSync(path.resolve("web/lp/about.js"), "utf8"), /const readingLine = \{ wide: 105, narrow: 40 \};/);
 });
 
 test("about.js: the button label says what a click does next", () => {
@@ -343,17 +370,21 @@ test("about.js: the contents list stays open on a wide screen and folds away on 
 });
 
 test("about.js: the contents link of the section being read is marked, and only that one", () => {
-  const page = fakeAboutPage({ narrow: false, tops: { first: -400, second: 110, third: 800 } });
+  const page = fakeAboutPage({ narrow: false, tops: { first: -400, second: 100, third: 800 } });
   initializeAboutPage(page.doc, page.win);
   assert.deepEqual(page.currentLinks(), ["second:location"]);
 
-  // Scrolling on: the third heading reaches the line (128px on a wide screen).
+  // Scrolling on: the third heading reaches the line (105px on a wide screen); a pixel short of
+  // it, the second section is still the one being read.
   page.tops.second = -500;
-  page.tops.third = 128;
+  page.tops.third = 106;
+  page.windowEvents.fire("scroll");
+  assert.deepEqual(page.currentLinks(), ["second:location"]);
+  page.tops.third = 105;
   page.windowEvents.fire("scroll");
   assert.deepEqual(page.currentLinks(), ["third:location"]);
   // Back to the top.
-  Object.assign(page.tops, { first: 104, second: 700, third: 1500 });
+  Object.assign(page.tops, { first: 81, second: 700, third: 1500 });
   page.windowEvents.fire("scroll");
   assert.deepEqual(page.currentLinks(), ["first:location"]);
 
