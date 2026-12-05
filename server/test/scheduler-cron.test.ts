@@ -3,6 +3,7 @@ import test from "node:test";
 import type { ScheduledTask as CronTask, TaskOptions } from "node-cron";
 import { scheduleCron, type CronScheduleFn } from "../src/jobs/scheduler.js";
 import { cronMissedExecutionToleranceMs } from "../src/jobs/schedule.js";
+import { enableMockTimers } from "./test-output.js";
 
 function recordingLogger(events: Array<Record<string, unknown>>) {
   return {
@@ -45,7 +46,7 @@ test("scheduleCron runs a slot whose timer fires seconds late and logs it; a slo
   // Real node-cron 4.6 on a mocked clock. The process blocks its event loop for seconds at a time
   // (recompute, snapshot, VACUUM); setTime moves the clock without firing timers, which is what
   // a blocked loop looks like to node-cron, and tick(0) then fires the overdue timer.
-  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-03T12:08:00.000Z") });
+  enableMockTimers(t, { apis: ["setTimeout", "Date"], now: Date.parse("2026-12-03T12:08:00.000Z") });
   const events: Array<Record<string, unknown>> = [];
   const runs: number[] = [];
   const task = scheduleCron(recordingLogger(events), "esi-lp", "9 12 * * *", async () => {

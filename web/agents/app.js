@@ -303,14 +303,14 @@ function render() {
   if (state.loading) return;
   if (state.emptyReason === "no_agent_data") {
     renderEmpty("Agent data has not been imported on this deployment yet. Try again later.");
-    setStatus(`${scopeLabel()} — agent data unavailable`);
+    setStatus(`${scopeLabel()}: agent data unavailable`);
     return;
   }
   if (state.agents.length === 0) {
     renderEmpty(
       state.scope === "all" ? "No mission agents are available." : "This corporation has no regular mission agents."
     );
-    setStatus(`${scopeLabel()} — no mission agents`);
+    setStatus(`${scopeLabel()}: no mission agents`);
     return;
   }
 
@@ -360,12 +360,12 @@ function render() {
   if (groups.length > shown.length) {
     const more = document.createElement("div");
     more.className = "rankmore";
-    more.textContent = `+${groups.length - shown.length} more — refine the filters or search to narrow`;
+    more.textContent = `+${groups.length - shown.length} more; refine the filters or search to narrow`;
     rankRows.append(more);
   }
 
   renderDetail(groups.find((group) => group.key === state.selectedKey) ?? null);
-  let status = `${scopeLabel()} — ${agents.length} ${typeLabels[state.type]}agents in ${allGroups.length} ${groupNouns[state.group]}`;
+  let status = `${scopeLabel()}: ${agents.length} ${typeLabels[state.type]}agents in ${allGroups.length} ${groupNouns[state.group]}`;
   if (minN > 1) status += ` · ${minGroups.length} with ≥${minN}`;
   setStatus(status);
 }

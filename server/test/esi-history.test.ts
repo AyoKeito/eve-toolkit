@@ -11,6 +11,7 @@ import {
   summarizeHistory,
   type HistoryDay
 } from "../src/fetchers/esi-history.js";
+import { captureConsole } from "./test-output.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -232,7 +233,8 @@ test("fetchHistory summarizes the most recent 28 market-history days", async () 
   }
 });
 
-test("fetchHistory keeps a type's history row on an empty ESI body, fetches the rest, and records the skip", async () => {
+test("fetchHistory keeps a type's history row on an empty ESI body, fetches the rest, and records the skip", async (t) => {
+  const warn = captureConsole(t, "warn");
   const db = new Database(":memory:");
   migrate(db);
   db.pragma("foreign_keys = OFF");
@@ -272,6 +274,17 @@ test("fetchHistory keeps a type's history row on an empty ESI body, fetches the 
       status.last_warning_msg ?? "",
       /^1 of 20 market history types got an empty ESI body and kept their previous rows \(ids 1005\)$/
     );
+    // The only stored row (1005, 20 days) is no probe type, so the window ends at the clock's day
+    // and the run says so; then it logs the skip once, with the message it records.
+    assert.deepEqual(warn.events(), [
+      { component: "fetcher", fetcher: "esi-history", event: "history_no_probe_types", clock_day: "2026-05-04", window_end: "2026-05-04" },
+      {
+        component: "fetcher",
+        fetcher: "esi-history",
+        event: "partial_run",
+        message: "1 of 20 market history types got an empty ESI body and kept their previous rows (ids 1005)"
+      }
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalContactEmail === undefined) {
@@ -341,7 +354,8 @@ test("before ESI's 11:05 UTC publish the window ends the day before yesterday, s
   assert.equal(morning.avgDailyVolume28d, 2_800);
 });
 
-test("fetchHistory recomputes a dead item's row from a cached, unchanged ESI body as the window moves", async () => {
+test("fetchHistory recomputes a dead item's row from a cached, unchanged ESI body as the window moves", async (t) => {
+  const warn = captureConsole(t, "warn");
   const db = createHistoryDb();
   const originalFetch = globalThis.fetch;
   const originalContactEmail = process.env.CONTACT_EMAIL;
@@ -369,11 +383,18 @@ test("fetchHistory recomputes a dead item's row from a cached, unchanged ESI bod
       db.prepare("SELECT avg_daily_volume_28d, median_price_28d, max_price_28d, days FROM history WHERE type_id=10").get();
     assert.equal(await fetchHistory(db, 1, clockAt("2026-10-13T11:20:00Z")), 1);
     assert.deepEqual(read(), { avg_daily_volume_28d: 132_577 / 28, median_price_28d: 1808, max_price_28d: 1816, days: 2 });
+    // A first run, with no stored history, has nothing to probe and logs nothing.
+    assert.deepEqual(warn.events(), []);
 
     // Weeks later ESI (here: the cached body, no new request) still returns the same two records.
     assert.equal(await fetchHistory(db, 1, clockAt("2026-12-03T11:20:00Z")), 1);
     assert.equal(requests, 1);
     assert.deepEqual(read(), { avg_daily_volume_28d: 0, median_price_28d: null, max_price_28d: null, days: 0 });
+    // The run's one type has a stored row of 2 trading days, so it is no probe: the window ends
+    // at the clock's day, and the run logs that once.
+    assert.deepEqual(warn.events(), [
+      { component: "fetcher", fetcher: "esi-history", event: "history_no_probe_types", clock_day: "2026-12-02", window_end: "2026-12-02" }
+    ]);
   } finally {
     globalThis.fetch = originalFetch;
     if (originalContactEmail === undefined) {

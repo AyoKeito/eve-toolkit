@@ -5,6 +5,7 @@ import { migrate } from "../src/db.js";
 import { contractPricedInputFlag, qualityFlags, suspicious, type FlagInputs, type QualityFlag } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
+import { enableMockTimers } from "./test-output.js";
 
 // A required input or build material with no sell order is priced from public-contract asks
 // (offer-calc computeBook). It gets CONTRACT_PRICED_INPUT instead of the sell-order flags
@@ -26,7 +27,7 @@ const allRows = { hideVanity: false, hideNoSecurity: false, includeSpecial: true
 
 // Contract prices are fresh for 30 days from now, so the clock is the copy's.
 function atFixtureTime(t: TestContext): void {
-  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(fixtureNow) });
+  enableMockTimers(t, { apis: ["Date"], now: Date.parse(fixtureNow) });
 }
 
 function seedCorps(db: Db): void {

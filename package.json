@@ -12,7 +12,7 @@
     "cf:ruleset:diff": "node scripts/cf-ruleset.mjs diff",
     "cf:ruleset:apply": "node scripts/cf-ruleset.mjs apply",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "exec env DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test node scripts/run-tests.mjs sh -c 'exec tsx --test \"$@\" server/test/*.test.ts' npm-test",
+    "test": "exec env DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test node scripts/run-tests.mjs sh -c 'exec tsx --test --test-reporter=./scripts/test-reporter.mjs \"$@\" server/test/*.test.ts' npm-test",
     "dev": "tsx server/src/index.ts",
     "dev:timed": "node scripts/run-timed-dev.mjs",
     "start": "node dist/server/src/index.js",

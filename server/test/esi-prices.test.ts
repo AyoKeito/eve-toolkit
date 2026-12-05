@@ -13,6 +13,7 @@ import {
 } from "../src/fetchers/esi-prices.js";
 import { runScheduledFetcher } from "../src/jobs/scheduler.js";
 import { readComputeDirty, snapshotDataVersion } from "../src/lib/compute-generation.js";
+import { captureConsole } from "./test-output.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -571,9 +572,10 @@ async function withEsiFetch<T>(fetchImpl: typeof fetch, run: () => Promise<T>): 
   }
 }
 
-test("fetchPrices per-type keeps a type's prices when one of its pages has an empty body, and records the skip", async () => {
+test("fetchPrices per-type keeps a type's prices when one of its pages has an empty body, and records the skip", async (t) => {
   const typeIds = Array.from({ length: 20 }, (_, index) => 101 + index);
   const db = stalePricesDb(typeIds);
+  const warn = captureConsole(t, "warn");
   // Type 107 has a full first page, then ESI answers page 2 with 204: the pages already read
   // must not be persisted as if they were the whole book.
   const fullPage = Array.from({ length: 1000 }, (_, index) => jitaOrder(107, 10_000 + index, 5, false));
@@ -604,6 +606,15 @@ test("fetchPrices per-type keeps a type's prices when one of its pages has an em
     assert.ok(status.last_success);
     assert.equal(status.last_error_at, null);
     assert.match(status.last_warning_msg ?? "", /^1 of 20 market order types got an empty ESI body and kept their previous rows \(ids 107\)$/);
+    // The run logs the skip once, with the message it records.
+    assert.deepEqual(warn.events(), [
+      {
+        component: "fetcher",
+        fetcher: "esi-prices-cold",
+        event: "partial_run",
+        message: "1 of 20 market order types got an empty ESI body and kept their previous rows (ids 107)"
+      }
+    ]);
   } finally {
     db.close();
   }

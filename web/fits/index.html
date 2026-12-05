@@ -15,7 +15,7 @@
   <body>
     <header class="fits-topbar">
       <div class="topbar-brand">
-        <a class="home-link" href="/" title="EVE Tools — home" aria-label="EVE Tools home">
+        <a class="home-link" href="/" title="EVE Tools home" aria-label="EVE Tools home">
           <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
             <path class="bm-hex" d="M32 8 52 20v24L32 56 12 44V20Z" fill="none" stroke-width="3" />
             <path class="bm-net" d="M32 17v30M20 24l12-7 12 7M20 40l12 7 12-7" fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round" />
@@ -89,15 +89,15 @@
           <tr>
             <th class="rank">#</th>
             <th class="left shipcol" data-sort="name">Ship<span class="arrow">▾</span></th>
-            <th data-sort="losses" title="Losses in window — the small number is the per-day rate (sales-velocity proxy)">Lost<span class="arrow">▾</span></th>
-            <th data-sort="trend" title="Losses in the recent half of the window vs the prior half — is demand growing or fading?">Trend<span class="arrow">▾</span></th>
+            <th data-sort="losses" title="Losses in window. The small number is the per-day rate (sales-velocity proxy)">Lost<span class="arrow">▾</span></th>
+            <th data-sort="trend" title="Losses in the recent half of the window vs the prior half: is demand growing or fading?">Trend<span class="arrow">▾</span></th>
             <th data-sort="pilots" title="Distinct pilots who lost this exact fit">Pilots<span class="arrow">▾</span></th>
             <th data-sort="open_demand" class="sorted" title="Distinct corporations that lost this fit + the dominant corp's share. Sorts by open-market demand = losses with the single-corp doctrine share removed, so self-supplied fleet doctrines sink.">Breadth<span class="arrow">▾</span></th>
-            <th data-sort="underserved" title="Active warzone contracts already selling this hull (exact-fit count below). Sorts by demand-per-seller — fewest sellers vs the loss rate first.">On market<span class="arrow">▾</span></th>
+            <th data-sort="underserved" title="Active warzone contracts already selling this hull (exact-fit count below). Sorts by demand-per-seller: fewest sellers vs the loss rate first.">On market<span class="arrow">▾</span></th>
             <th data-sort="build_cost">Build cost<span class="arrow">▾</span></th>
             <th data-sort="profit" title="Sell minus build at the chosen markup">Profit<span class="arrow">▾</span></th>
-            <th data-sort="opportunity" title="Losses × profit — total ISK on the table over the window">Opportunity<span class="arrow">▾</span></th>
-            <th data-sort="profit_density" title="Profit per m³ of packaged cargo — hauler yield per unit of hold">Profit / m³<span class="arrow">▾</span></th>
+            <th data-sort="opportunity" title="Losses × profit: total ISK on the table over the window">Opportunity<span class="arrow">▾</span></th>
+            <th data-sort="profit_density" title="Profit per m³ of packaged cargo: hauler yield per unit of hold">Profit / m³<span class="arrow">▾</span></th>
           </tr>
         </thead>
         <tbody id="rows"></tbody>

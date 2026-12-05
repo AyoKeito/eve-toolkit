@@ -5,8 +5,10 @@ import type { Db } from "../src/db.js";
 import { migrate, recordFetcherFailureBestEffort } from "../src/db.js";
 import { readComputeDirty, readKvString, snapshotDataVersion } from "../src/lib/compute-generation.js";
 import { runFetcher, settleEmptyBodySkips } from "../src/lib/fetcher.js";
+import { captureConsole } from "./test-output.js";
 
-test("best-effort fetcher failure recording does not mask the original fetch failure", () => {
+test("best-effort fetcher failure recording does not mask the original fetch failure", (t) => {
+  const warn = captureConsole(t, "warn");
   const db = {
     prepare() {
       throw new Error("database is locked");
@@ -16,6 +18,16 @@ test("best-effort fetcher failure recording does not mask the original fetch fai
   assert.doesNotThrow(() => {
     recordFetcherFailureBestEffort(db, "esi-prices-cold", new Error("ESI 504 Gateway Timeout"));
   });
+  // The failure that could not be recorded is logged once, with both errors.
+  assert.deepEqual(warn.events(), [
+    {
+      component: "fetcher_status",
+      event: "failure_record_skipped",
+      fetcher: "esi-prices-cold",
+      original_error: "ESI 504 Gateway Timeout",
+      record_error: "database is locked"
+    }
+  ]);
 });
 
 function statusRow(db: Database.Database, name: string) {

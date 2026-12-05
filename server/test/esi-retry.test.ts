@@ -4,6 +4,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { createEsiClient, errorLimitFloor } from "../src/lib/esi.js";
+import { enableMockTimers } from "./test-output.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -57,7 +58,7 @@ test("ESI client retries a 5xx three times, waiting 1x, 2x and 4x the base, then
       calls += 1;
       return new Response("gateway timeout", { status: 504, statusText: "Gateway Timeout" });
     };
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    enableMockTimers(t, { apis: ["setTimeout"] });
     const flush = async () => {
       for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
     };
@@ -111,7 +112,7 @@ test("ESI client pauses for the error-limit reset while a full wave of in-flight
         headers: { "x-esi-error-limit-remain": "99", "x-esi-error-limit-reset": "41" }
       });
     };
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    enableMockTimers(t, { apis: ["setTimeout"] });
     const flush = async () => {
       for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
     };
@@ -166,7 +167,7 @@ test("ESI client waits for the error-limit reset before retrying a 5xx when the 
         headers: { "x-esi-error-limit-remain": "99", "x-esi-error-limit-reset": "37" }
       });
     };
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    enableMockTimers(t, { apis: ["setTimeout"] });
     const flush = async () => {
       for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
     };
@@ -204,7 +205,7 @@ test("ESI client keeps its 429 retries apart from its 5xx retries", async (t) =>
     ];
     let calls = 0;
     const fetchImpl: typeof fetch = async () => replies[calls++]!();
-    t.mock.timers.enable({ apis: ["setTimeout"] });
+    enableMockTimers(t, { apis: ["setTimeout"] });
     const flush = async () => {
       for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
     };

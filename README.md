@@ -30,7 +30,7 @@ source; self-host your own instance with the steps below.
 
 Prerequisites:
 
-- Node.js **22+** (`better-sqlite3` compiles a native addon — install/build on the OS that runs
+- Node.js **22+** (`better-sqlite3` compiles a native addon: install/build on the OS that runs
   the app; a Linux host is recommended).
 - Outbound network access to `https://esi.evetech.net` (ESI) and the SDE ZIP URL.
 
@@ -44,7 +44,7 @@ npm start                     # serves http://localhost:3004
 
 On first boot a non-blocking startup warmup imports the SDE, fills LP/market/history data, and
 computes the leaderboard, so an empty database self-populates without any manual pipeline run. The
-first SDE import can take a while on an empty volume — watch `logs/scheduler.log`. For a
+first SDE import can take a while on an empty volume; watch `logs/scheduler.log`. For a
 containerized run, see [Docker](#docker-and-portainer) below.
 
 ## Environment
@@ -90,8 +90,8 @@ repeat reports from the same browser can be correlated; the server also returns 
 The landing hub is served at `/` from `web/landing/` (legacy root permalinks with a query string
 301 to `/lp/`). The LP frontend is at `/lp/` from `web/lp/` (`/about` → `/lp/about.html`). The
 missions frontend is at `/missions/` from `web/missions/`, with detail pages under `/missions/:id`
-and arc timelines under `/missions/arc/:id`. The agent finder — NPC mission agents grouped by
-solar system and ranked by hub density — is at `/agents/` from `web/agents/`.
+and arc timelines under `/missions/arc/:id`. The agent finder (NPC mission agents grouped by
+solar system and ranked by hub density) is at `/agents/` from `web/agents/`.
 
 The Fastify app keeps the public API at `/api/*`. LP calculator routes also have `/lp/api/*`
 aliases; both `http://localhost:3004/api/health` and `/lp/api/health` are valid smoke checks.
@@ -114,15 +114,43 @@ not pile up in `/tmp`. The wrapper passes a Ctrl-C or SIGTERM to every process t
 waits for them all to exit before it deletes the directory, and sends SIGKILL to any still running
 10 s after the test runner ended. `KEEP_TEST_TMPDIR=1 npm test` keeps that directory and prints its path.
 Arguments after `--` go to the test runner before the file list, so
-`npm test -- --test-name-pattern="grouped row"` runs only the matching tests. A single file still
-runs without the wrapper, with the variables `npm test` sets so the checkout's `.env` is not read:
+`npm test -- --test-name-pattern="grouped row"` runs only the matching tests. `npm test` already
+passes one `--test-reporter` (`scripts/test-reporter.mjs`), so node refuses a second one unless
+every reporter gets its own `--test-reporter-destination`, given in the same order as the
+reporters. A single file still runs without the wrapper, with the variables `npm test` sets so the
+checkout's `.env` is not read:
 `DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test npx tsx --test server/test/sde-import.test.ts`.
-Its scratch directories then stay in `/tmp`.
+Its scratch directories then stay in `/tmp`, and the stderr check below does not run.
+
+A clean `npm test` run prints nothing to stderr, so a new warning stands out. Node's test runner
+prints what a test file writes to stderr among the results on stdout; `npm test` runs it with
+`scripts/test-reporter.mjs`, which writes each such line to stderr instead, prefixed with the
+test file's path. When every test passes but something reached stderr, the wrapper prints the
+number of lines and the first 10 and exits with 1. A failing run keeps its own exit code. A test
+that makes the code log a warning or an error on purpose captures that call and asserts on it
+(`captureConsole` in `server/test/test-output.ts`). A test that uses MockTimers turns them on with
+`enableMockTimers` from the same file, which drops the ExperimentalWarning Node 22 prints the first
+time a process enables them. `RUN_TESTS_ALLOW_STDERR=1 npm test` lets a run with stderr output
+pass, for a debugging run that prints on purpose. A process started in a session of its own
+(spawn's `detached` option) is not waited for unless it holds the test command's stderr. Then the
+wrapper waits up to 5 s after the rest of the run has exited; if that stderr is still open, the
+wrapper stops reading it, says so and exits with 1, also with `RUN_TESTS_ALLOW_STDERR=1`, because
+anything written there later would go unchecked. When whatever reads the wrapper's stderr closes
+early, as `head` does in `npm test 2>&1 | head`, the wrapper stops copying but still counts the
+lines and deletes the directory. In a terminal the results print without colours: Node's reporter
+colours its output only when stderr is a terminal, and the wrapper reads the runner's stderr
+through a pipe.
+
+`server/test/prose-dashes.test.ts` fails when an emdash, or an en dash with white space on both
+sides, appears in this README, `docs/*.md`, a page under `web/` or the text a page script shows to
+visitors. It finds those files with `git ls-files`, so `npm test` needs a git checkout that git
+accepts for the user running it. In an export without `.git`, such as one made with `git archive`,
+or in a checkout git refuses for "dubious ownership", that test fails and its message says why.
 
 If you develop from a network-mounted checkout, run dependency installs and final verification in
 the same OS that will run the app (the native `better-sqlite3` build is platform-specific).
 
-Avoid leaving host-side `npm start` / `npm run dev` processes running against a shared checkout —
+Avoid leaving host-side `npm start` / `npm run dev` processes running against a shared checkout;
 the app refuses to start a second live HTTP/scheduler runtime for the same data directory. For
 short host-side checks use `npm run dev:timed` (a 20-minute-by-default wrapper that terminates the
 dev process group when it expires). Inspect or clean up stray runtimes with `npm run ops:ps` and
@@ -390,7 +418,7 @@ connection or timeout is retried once.
 `CONTRACT_PRICE_REGIONS`) and rolls scam-filtered ask aggregates into `contract_prices`, which
 value contract-only LP products (faction blueprint copies) on the patient basis with a
 `CONTRACT_PRICED` flag. The first run sweeps items for every active `item_exchange` contract
-(~34k requests, roughly 40 minutes) and is **not** part of startup warmup — run it manually once
+(~34k requests, roughly 40 minutes) and is **not** part of startup warmup. Run it manually once
 after deploying; the daily run afterwards only touches new contracts.
 
 Each run writes a region's listing 5,000 contracts per transaction and lets waiting requests run
@@ -406,7 +434,7 @@ lock when another connection holds it.
 
 ## API
 
-- `GET /api/offers/top` — ranked offer rows. Equivalent query strings share one cached response
+- `GET /api/offers/top`: ranked offer rows. Equivalent query strings share one cached response
   (`canonicalOfferQuery` in `server/src/api/query.ts` lists the rules). Uncached computations
   are charged to the client by the time they take: 10 s a minute per client (an IPv6 client per
   /64). Past that the answer is `429 live_compute_rate_limited` with `Retry-After`.
@@ -431,23 +459,23 @@ lock when another connection holds it.
   parameter such as `acc=5`; they group 1,806 store rows from all 49 Caldari State corporations,
   up to 49 in one row. With `showDuplicateStores=true` they took 9 ms and 82 ms and held 13
   distinct offers.
-- `GET /api/offers/top.csv` — the same result as CSV.
-- `GET /api/offers/:id` — a full calculation breakdown.
-- `GET /api/corps` — corporation picker options: `rows`, one per listed corporation, and
+- `GET /api/offers/top.csv`: the same result as CSV.
+- `GET /api/offers/:id`: a full calculation breakdown.
+- `GET /api/corps`: corporation picker options: `rows`, one per listed corporation, and
   `factions`, one per faction with at least one listed corporation (`faction_id`, `name`,
   `corp_count` and `corp_ids`, sorted by name).
-- `GET /api/corp/:id` — one corporation plus its filtered rows; computed per request, so each
+- `GET /api/corp/:id`: one corporation plus its filtered rows; computed per request, so each
   request spends from the same budget (2-7 ms on a production copy). It ignores `faction`.
-- `GET /api/agents` — one corporation's NPC mission agents (requires `corp`) joined to systems,
+- `GET /api/agents`: one corporation's NPC mission agents (requires `corp`) joined to systems,
   stations, constellations, regions, and divisions.
-- `GET /api/contract-prices` — scam-filtered public-contract ask aggregates for contract-only
+- `GET /api/contract-prices`: scam-filtered public-contract ask aggregates for contract-only
   types (optional `type`).
-- `GET /api/missions` — mission list rows, filterable by level, faction, type, arc, and search.
-- `GET /api/missions/:id` — mission details with pockets, NPCs, objectives, and neighbors.
-- `GET /api/missions/health` — mission import status and row counts.
-- `GET /api/arcs` — arc summaries.
-- `GET /api/arcs/:id` — an ordered mission timeline for one arc.
-- `GET /api/health` — fetcher freshness, fetcher runs that skipped items or, for market history,
+- `GET /api/missions`: mission list rows, filterable by level, faction, type, arc, and search.
+- `GET /api/missions/:id`: mission details with pockets, NPCs, objectives, and neighbors.
+- `GET /api/missions/health`: mission import status and row counts.
+- `GET /api/arcs`: arc summaries.
+- `GET /api/arcs/:id`: an ordered mission timeline for one arc.
+- `GET /api/health`: fetcher freshness, fetcher runs that skipped items or, for market history,
   found ESI's newest day 2 or more days behind (`fetcher_partial:<name>`),
   database size, empty-table issues (`empty_table:factions` until an SDE import by importer
   version 3 or later), the last database backup (`backup_failed`, `stale_backup`,
@@ -467,7 +495,7 @@ lock when another connection holds it.
   (`/lp/?ownerView=on`, see above), where the chip reads `status` and `issues`. Any other issue
   counts as a data problem and shows.
   It reads a few indexed rows per request and scans no table.
-- `POST /api/refresh` — recomputes the leaderboard now and answers `{ "status": "ok", "rows": n }`
+- `POST /api/refresh`: recomputes the leaderboard now and answers `{ "status": "ok", "rows": n }`
   once the result is published (about 5 to 8 s; other requests are served meanwhile). It answers
   `409 refresh_busy` at once while a CLI data command or another recompute (scheduled, startup or
   `npm run compute`) holds its lock. Requires `X-Admin-Token`.
@@ -523,14 +551,14 @@ in [`docs/RETENTION.md`](docs/RETENTION.md).
 ## Deployment Notes (reference setup)
 
 The reference deployment puts Cloudflare in front of an nginx reverse proxy that forwards to the
-Node process on `127.0.0.1:3004`. These pieces are optional — the app runs fine directly on
-`:3004` — but the repo ships the real config as a worked example:
+Node process on `127.0.0.1:3004`. These pieces are optional (the app runs fine directly on
+`:3004`), but the repo ships the real config as a worked example:
 
-- `deploy/nginx/eve.conf` — the nginx server block (TLS, real-IP restore behind Cloudflare,
+- `deploy/nginx/eve.conf`: the nginx server block (TLS, real-IP restore behind Cloudflare,
   path allowlist). Replace `eve.ayokei.to` with your own hostname.
-- `infra/cf-cache-ruleset.json` + `scripts/cf-ruleset.mjs` — versioned Cloudflare cache rules with
+- `infra/cf-cache-ruleset.json` + `scripts/cf-ruleset.mjs`: versioned Cloudflare cache rules with
   `pull` / `diff` / `apply`. See [`docs/CLOUDFLARE.md`](docs/CLOUDFLARE.md).
-- `scripts/deploy.sh` (`npm run deploy`) — rebuilds the image, waits for the container to report
+- `scripts/deploy.sh` (`npm run deploy`): rebuilds the image, waits for the container to report
   healthy, then purges the Cloudflare edge from inside the fresh container. The zone-wide purge is
   load-bearing because the HTML app shells are edge-cached.
 
@@ -542,13 +570,13 @@ no-ops cleanly.
 - Live game, market, and loyalty-point data comes from the public **EVE Swagger Interface (ESI)**.
 - Static type/universe data comes from the official **EVE Online JSON Lines SDE** published by
   Fenris Creations (formerly CCP Games) at `developers.eveonline.com`.
-- Mission and epic-arc reference data was assembled from community sources — chruker's EVE
-  database and the [EVE University wiki](https://wiki.eveuniversity.org/) — and normalized into the
+- Mission and epic-arc reference data was assembled from community sources (chruker's EVE
+  database and the [EVE University wiki](https://wiki.eveuniversity.org/)) and normalized into the
   seed files under `data/missions/`.
 - The Anomic-burners guide content is credited to the **BEARS** community.
 
 EVE Online and the EVE logo are trademarks of Fenris Creations (formerly CCP Games). All related
-intellectual property — artwork, screenshots, characters, storylines, and world facts — belongs to
+intellectual property (artwork, screenshots, characters, storylines, and world facts) belongs to
 Fenris Creations. This is an unofficial fan project and is **not affiliated with or endorsed by
 Fenris Creations**, which is in no way responsible for its content or functioning.
 

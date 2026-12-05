@@ -29,6 +29,7 @@ import { tryAcquireRefreshLock, type RefreshLockHandle } from "../src/lib/refres
 import { readComputeDirty, readKvString } from "../src/lib/compute-generation.js";
 import { readSdeImportRecord, sdeImporterVersion } from "../src/lib/sde-import-record.js";
 import { readSdeRefreshStatus } from "../src/lib/sde-refresh-status.js";
+import { captureConsole } from "./test-output.js";
 
 interface ZipEntry {
   name: string;
@@ -166,12 +167,24 @@ const realFactionRows = [
   {"_key": 500016, "corporationID": 1000130, "iconID": 1004, "memberRaces": [1, 2, 4, 8], "name": {"de": "Servant Sisters of EVE", "en": "Servant Sisters of EVE"}, "sizeFactor": 3.0, "solarSystemID": 30001978, "uniqueName": true}
 ];
 
+// The Amarr Empire row of build 3772124's factions.jsonl, cut the same way. The station-name
+// fixtures add Amarr corporations (HZO Refinery, Royal Amarr Institute, Emperor Family, Kor-Azor
+// Family), so they add their faction too, as every real build has it. Without it each import of
+// those fixtures logged corporations_without_faction_name.
+const amarrEmpireFactionRow = {"_key": 500003, "corporationID": 1000084, "iconID": 1442, "memberRaces": [4], "militiaCorporationID": 1000179, "name": {"de": "Amarr Empire", "en": "Amarr Empire"}, "sizeFactor": 5.0, "solarSystemID": 30002187, "uniqueName": true};
+
 // A planet and a moon with a uniqueName, without coordinates, statistics, attributes and id lists,
 // and with the localized names cut to "de"/"en". Every real build has such rows (44 planets and 138
 // moons in build 3772124), so the fixture has one of each, and importing it logs no
 // celestial_unique_names_missing warning. No fixture station orbits Uplingur IV or its Moon 1.
 const uplingurPlanetRow = {"_key": 40002444, "celestialIndex": 4, "orbitID": 40002417, "solarSystemID": 30000037, "typeID": 12, "uniqueName": {"de": "Uplingur IV (Ndoria)", "en": "Uplingur IV (Ndoria)"}};
 const uplingurMoonRow = {"_key": 40002445, "celestialIndex": 4, "orbitID": 40002444, "orbitIndex": 1, "solarSystemID": 30000037, "typeID": 14, "uniqueName": {"de": "Uplingur IV (Ndoria) - Moon 1", "en": "Uplingur IV (Ndoria) - Moon 1"}};
+
+// A variant of Natakko Saijimo located at a planet orbit id: neither a station nor a solar system,
+// so the import cannot place it, skips it and logs agents_skipped. No real build has such an
+// agent: all 10,966 agents of build 3772124 are at a station. So the shared fixture leaves it out,
+// and the one test that checks the skip adds it.
+const unplaceableAgentRow = {"_key": 3990002, "agent": {"agentTypeID": 2, "divisionID": 22, "isLocator": false, "level": 1}, "ancestryID": 12, "bloodlineID": 1, "careerID": 17, "ceo": false, "corporationID": 1000035, "gender": true, "locationID": 40177539, "name": {"de": "Lost Agent", "en": "Lost Agent"}, "raceID": 1, "schoolID": 19, "specialityID": 18, "startDate": "2003-05-04 00:33:00", "uniqueName": true};
 
 function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRows: unknown[] = realFactionRows): ZipEntry[] {
   return [
@@ -300,9 +313,7 @@ function realSdeEntries(blueprintRows: unknown[] = realBlueprintRows, factionRow
         // Listed in agentsInSpace.jsonl.
         {"_key": 3018343, "agent": {"agentTypeID": 8, "divisionID": 22, "isLocator": false, "level": 1}, "ancestryID": 11, "bloodlineID": 1, "careerID": 17, "ceo": false, "corporationID": 1000017, "gender": false, "locationID": 60001825, "name": {"de": "Hansu Turu", "en": "Hansu Turu"}, "raceID": 1, "schoolID": 19, "specialityID": 17, "startDate": "2005-05-11 11:12:00", "uniqueName": true},
         // Variant of Natakko Saijimo located directly in a solar system (Venilen).
-        {"_key": 3990001, "agent": {"agentTypeID": 2, "divisionID": 22, "isLocator": false, "level": 1}, "ancestryID": 12, "bloodlineID": 1, "careerID": 17, "ceo": false, "corporationID": 1000035, "gender": true, "locationID": 30002798, "name": {"de": "Space Agent", "en": "Space Agent"}, "raceID": 1, "schoolID": 19, "specialityID": 18, "startDate": "2003-05-04 00:33:00", "uniqueName": true},
-        // Variant located at a planet orbit id: neither a station nor a solar system, so unplaceable.
-        {"_key": 3990002, "agent": {"agentTypeID": 2, "divisionID": 22, "isLocator": false, "level": 1}, "ancestryID": 12, "bloodlineID": 1, "careerID": 17, "ceo": false, "corporationID": 1000035, "gender": true, "locationID": 40177539, "name": {"de": "Lost Agent", "en": "Lost Agent"}, "raceID": 1, "schoolID": 19, "specialityID": 18, "startDate": "2003-05-04 00:33:00", "uniqueName": true}
+        {"_key": 3990001, "agent": {"agentTypeID": 2, "divisionID": 22, "isLocator": false, "level": 1}, "ancestryID": 12, "bloodlineID": 1, "careerID": 17, "ceo": false, "corporationID": 1000035, "gender": true, "locationID": 30002798, "name": {"de": "Space Agent", "en": "Space Agent"}, "raceID": 1, "schoolID": 19, "specialityID": 18, "startDate": "2003-05-04 00:33:00", "uniqueName": true}
       ]
     },
     {
@@ -375,8 +386,12 @@ const needlejackRecipe = {
   ]
 };
 
-test("importSde imports real CCP JSONL SDE rows into normalized app tables", async () => {
-  const archivePath = writeArchive("eve-sde-import-", realSdeEntries());
+test("importSde imports real CCP JSONL SDE rows into normalized app tables", async (t) => {
+  const warn = captureConsole(t, "warn");
+  const archivePath = writeArchive(
+    "eve-sde-import-",
+    replaceEntryRows(realSdeEntries(), "npcCharacters.jsonl", (rows) => [...rows, unplaceableAgentRow])
+  );
   const db = new Database(":memory:");
   migrate(db);
   createLegacyBpManufacture(db);
@@ -476,6 +491,8 @@ test("importSde imports real CCP JSONL SDE rows into normalized app tables", asy
     0,
     "non-agent NPCs and agents with unplaceable locations must not be imported"
   );
+  // The unplaceable agent is counted once; the non-agent NPC is not counted.
+  assert.deepEqual(warn.events(), [{ component: "sde-import", event: "agents_skipped", count: 1 }]);
   assert.deepEqual(
     db
       .prepare(
@@ -655,6 +672,7 @@ function useOperationNameEntries(stations: unknown[] = useOperationNameStations)
     {"_key": 1000070, "allowedMemberRaces": [4], "ceoID": 3003917, "deleted": false, "enemyID": 1000081, "extent": "R", "factionID": 500003, "friendID": 1000123, "hasPlayerPersonnelManager": false, "iconID": 1486, "initialPrice": 25, "lpOfferTables": [3, 59, 61, 62], "mainActivityID": 3, "memberLimit": -1, "minSecurity": 0.0, "minimumJoinStanding": 1, "name": {"de": "HZO Refinery", "en": "HZO Refinery"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 2701869530, "size": "M", "sizeFactor": 1.25, "solarSystemID": 30003525, "stationID": 60006907, "taxRate": 0.0, "tickerName": "HZOR", "uniqueName": true},
     {"_key": 1000077, "allowedMemberRaces": [4], "ceoID": 3003977, "deleted": false, "extent": "N", "factionID": 500003, "friendID": 1000064, "hasPlayerPersonnelManager": false, "iconID": 1449, "initialPrice": 200, "lpOfferTables": [3, 59, 61, 62], "mainActivityID": 18, "memberLimit": -1, "minSecurity": 1.0, "minimumJoinStanding": 1, "name": {"de": "Royal Amarr Institute", "en": "Royal Amarr Institute"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 100000000, "size": "T", "sizeFactor": 1.75, "solarSystemID": 30001672, "stationID": 60007702, "taxRate": 0.11, "tickerName": "RIN", "uniqueName": true}
   ]);
+  entries = replaceEntryRows(entries, "factions.jsonl", (rows) => [...rows, amarrEmpireFactionRow]);
   return replaceEntryRows(entries, "stationOperations.jsonl", (rows) => [
     ...rows,
     {"_key": 8, "activityID": 3, "border": 0.45, "corridor": 0.1, "fringe": 0.0, "hub": 0.45, "manufacturingFactor": 0.98, "operationName": {"de": "Raffinerie", "en": "Refinery"}, "ratio": 0.15, "researchFactor": 0.98},
@@ -772,6 +790,7 @@ function uniqueNameEntries(planets: unknown[] = uniqueNamePlanets, moons: unknow
     {"_key": 1000089, "ceoID": 3019598, "deleted": false, "enemyID": 1000281, "extent": "R", "factionID": 500003, "friendID": 1000085, "hasPlayerPersonnelManager": false, "iconID": 1505, "initialPrice": 20, "lpOfferTables": [5, 58, 61, 62], "mainActivityID": 14, "memberLimit": -1, "minSecurity": 1.0, "minimumJoinStanding": 1, "name": {"de": "Kor-Azor Family", "en": "Kor-Azor Family"}, "raceID": 4, "sendCharTerminationMessage": false, "shares": 100000000, "size": "M", "sizeFactor": 1.25, "solarSystemID": 30005038, "stationID": 60008686, "taxRate": 0.0, "tickerName": "KAF", "uniqueName": true},
     {"_key": 1000438, "deleted": false, "enemyID": 1000297, "extent": "G", "factionID": 500029, "friendID": 1000441, "hasPlayerPersonnelManager": false, "iconID": 20996, "initialPrice": 0, "mainActivityID": 9, "memberLimit": -1, "minSecurity": -10.0, "minimumJoinStanding": 1, "name": {"de": "Deathless Custodians", "en": "Deathless Custodians"}, "secondaryActivityID": 2, "sendCharTerminationMessage": false, "shares": 0, "size": "S", "solarSystemID": 30100000, "stationID": 60015187, "taxRate": 0.0, "tickerName": "DTH-C", "uniqueName": true}
   ]);
+  entries = replaceEntryRows(entries, "factions.jsonl", (rows) => [...rows, amarrEmpireFactionRow]);
   return replaceEntryRows(entries, "stationOperations.jsonl", (rows) => [
     ...rows,
     {"_key": 20, "activityID": 7, "border": 0.4, "corridor": 0.1, "fringe": 0.0, "hub": 0.5, "manufacturingFactor": 0.95, "operationName": {"de": "Fabrik", "en": "Factory"}, "ratio": 0.8, "researchFactor": 0.98},
@@ -959,14 +978,6 @@ function changedRowKeys(before: SdeDump, after: SdeDump, table: string, key: str
   return after[table]!.filter((row) => stored.get(row[key] as number) !== JSON.stringify(row)).map((row) => row[key] as number);
 }
 
-// The fixture's Lost Agent (3990002) is located at a planet id, so every import of it logs one
-// agents_skipped line while it prepares. A worker thread has its own console, which a mock on this
-// thread does not replace, so on a worker that line goes to the test run's stderr. The tests of the
-// missing map files prepare on a worker and are not about agents, so their archives leave it out.
-function withoutUnplaceableAgent(entries: ZipEntry[]): ZipEntry[] {
-  return replaceEntryRows(entries, "npcCharacters.jsonl", (rows) => (rows as SdeRow[]).filter((row) => row._key !== 3990002));
-}
-
 // The shared fixture carries one named planet and one named moon, as real SDE data always does.
 // Without them every test that imports it printed celestial_unique_names_missing: 32 lines per
 // test run before they were added.
@@ -1033,7 +1044,7 @@ test("importSde goes on without mapPlanets.jsonl or mapMoons.jsonl, builds the n
   t.mock.method(console, "warn", (line: unknown) => {
     warnings.push(String(line));
   });
-  const complete = writeArchive("eve-sde-import-map-complete-", withoutUnplaceableAgent(uniqueNameEntries()));
+  const complete = writeArchive("eve-sde-import-map-complete-", uniqueNameEntries());
   // What an import of the complete archive writes over itself: the corporations whose agent flags
   // from the static lists differ from the stored ones (see the same-build test below). An import
   // without a map file writes those rows, the changed station rows, and the corporations whose HQ
@@ -1052,7 +1063,7 @@ test("importSde goes on without mapPlanets.jsonl or mapMoons.jsonl, builds the n
   for (const kase of missingMapFileCases) {
     const archivePath = writeArchive(
       "eve-sde-import-map-missing-",
-      withoutUnplaceableAgent(uniqueNameEntries()).filter((entry) => !kase.missing.includes(entry.name))
+      uniqueNameEntries().filter((entry) => !kase.missing.includes(entry.name))
     );
     for (const onWorker of [false, true]) {
       const what = `without ${kase.missing.join(" and ")}, prepared on the ${onWorker ? "worker" : "calling thread"}`;
@@ -2176,10 +2187,7 @@ test("the 12:03 SDE check and the startup re-import import an archive without ma
   t.mock.method(console, "warn", (line: unknown) => {
     warnings.push(String(line));
   });
-  // Without the Lost Agent: the 12:03 check prepares on a worker (see withoutUnplaceableAgent).
-  const withoutMapFiles = withoutUnplaceableAgent(realSdeEntries()).filter(
-    (entry) => entry.name !== "mapPlanets.jsonl" && entry.name !== "mapMoons.jsonl"
-  );
+  const withoutMapFiles = realSdeEntries().filter((entry) => entry.name !== "mapPlanets.jsonl" && entry.name !== "mapMoons.jsonl");
   const archivePath = writeArchive("eve-sde-no-map-files-", withoutMapFiles, "eve-online-static-data-3772124-jsonl.zip");
 
   // The HEAD fails, so the check cannot tell the remote build and imports the archive given.

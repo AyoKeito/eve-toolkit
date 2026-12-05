@@ -38,6 +38,7 @@ import { qualityFlagCodes } from "../src/calc/flags.js";
 import { offerOrderBySql, sortExpr, sortValue } from "../src/calc/offer-sort.js";
 import { DEFAULT_LP_PER_HOUR as SERVER_DEFAULT_LP_PER_HOUR, type Basis, type OfferCalc } from "../src/calc/offer-types.js";
 import { canonicalOfferQuery, parseOfferQuery } from "../src/api/query.js";
+import { enableMockTimers } from "./test-output.js";
 
 // The LP modules import the shared ones by their served path (/shared/...). Map that prefix
 // to web/shared so detail-drawer.js and health-chips.js load under node as they do in the page.
@@ -1684,7 +1685,7 @@ test("health chips refresh while the page stays open and show unavailable after 
   });
 
   // Five minutes after the hot price run.
-  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
+  enableMockTimers(t, { apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
   const flush = async () => {
     for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
   };
@@ -1871,7 +1872,7 @@ test("health chips with the owner view on read status and issues, say so in the 
     globals.localStorage = saved.localStorage;
     globals.fetch = saved.fetch;
   });
-  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
+  enableMockTimers(t, { apis: ["setInterval", "setTimeout", "Date"], now: Date.parse("2026-12-03T12:20:03.208Z") });
   const flush = async () => {
     for (let index = 0; index < 10; index += 1) await new Promise((resolve) => setImmediate(resolve));
   };

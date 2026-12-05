@@ -100,10 +100,10 @@ process.stdout.write(JSON.stringify({
 process.exit(Number(process.env.EXIT_CODE ?? 0));
 `;
 
-test("npm test runs tsx through the wrapper with the test environment, and puts its arguments before the test files", (t) => {
+test("npm test runs tsx through the wrapper with the test environment and reporter, and puts its arguments before the test files", (t) => {
   assert.equal(
     packageJson.scripts.test,
-    `exec env DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test node scripts/run-tests.mjs sh -c 'exec tsx --test "$@" server/test/*.test.ts' npm-test`
+    `exec env DOTENV_CONFIG_PATH=/dev/null APP_URL=https://eve-toolkit.test CONTACT_EMAIL=tests@eve-toolkit.test node scripts/run-tests.mjs sh -c 'exec tsx --test --test-reporter=./scripts/test-reporter.mjs "$@" server/test/*.test.ts' npm-test`
   );
   // Run the script the way npm does (sh -c "<script> <args>") with a stand-in tsx that prints
   // its arguments and environment. Before: `tsx --test server/test/*.test.ts --test-name-pattern=...`,
@@ -123,9 +123,15 @@ test("npm test runs tsx through the wrapper with the test environment, and puts 
   assert.equal(result.status, 0, result.stderr);
   const seen = JSON.parse(result.stdout) as { argv: string[]; env: string[]; tmp: string };
   const files = fs.readdirSync(path.resolve("server/test")).filter((name) => name.endsWith(".test.ts")).sort().map((name) => `server/test/${name}`);
-  assert.deepEqual(seen.argv.slice(0, 4), ["--test", "--test-name-pattern=grouped row names", "--test-concurrency", "2"]);
+  assert.deepEqual(seen.argv.slice(0, 5), [
+    "--test",
+    "--test-reporter=./scripts/test-reporter.mjs",
+    "--test-name-pattern=grouped row names",
+    "--test-concurrency",
+    "2"
+  ]);
   // The shell sorts the glob by its locale; the set of files is what matters.
-  assert.deepEqual([...seen.argv.slice(4)].sort(), files);
+  assert.deepEqual([...seen.argv.slice(5)].sort(), files);
   assert.deepEqual(seen.env, ["/dev/null", "https://eve-toolkit.test", "tests@eve-toolkit.test"]);
   assert.equal(path.dirname(seen.tmp), base);
   assert.deepEqual(runDirsIn(base), [], "the run directory is removed");
@@ -355,4 +361,326 @@ fs.symlinkSync(${JSON.stringify(outside)}, os.tmpdir());
   assert.equal(result.status, 1);
   assert.match(result.stderr, /refusing to remove .*eve-test-run-[A-Za-z0-9]{6}: it is no longer a directory/);
   assert.ok(fs.existsSync(path.join(outside, "keep.txt")), "the symlink's target is untouched");
+});
+
+// --- A clean run prints nothing to stderr ---
+
+function closeOf(child: ReturnType<typeof spawn>): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  return new Promise((resolve) => child.on("close", (code, signal) => resolve({ code, signal })));
+}
+
+/** A command that writes `stdout` and `stderr` as given and exits with `exitCode`. */
+function printingCommand(base: string, output: { stdout?: string; stderr: string }, exitCode: number): string {
+  return writeScript(
+    base,
+    `process.stdout.write(${JSON.stringify(output.stdout ?? "")});
+process.stderr.write(${JSON.stringify(output.stderr)});
+process.exitCode = ${exitCode};
+`
+  );
+}
+
+function runWrapper(base: string, script: string, allowStderr: string) {
+  return spawnSync(process.execPath, [wrapper, process.execPath, script], {
+    encoding: "utf8",
+    env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: allowStderr }
+  });
+}
+
+const gateAdvice =
+  "[run-tests] A test that makes the code log a warning or an error on purpose captures that call and asserts on it (captureConsole in server/test/test-output.ts).\n" +
+  "[run-tests] A test that uses MockTimers turns them on with enableMockTimers from the same file, which drops Node's ExperimentalWarning for them.\n" +
+  "[run-tests] RUN_TESTS_ALLOW_STDERR=1 lets a run with stderr output pass, for debugging.\n";
+
+test("a command that exits 0 but printed to stderr fails the run: the wrapper copies the output, counts its lines and shows the first 10", (t) => {
+  const base = makeBase(t);
+  const lines = Array.from({ length: 12 }, (_, index) => `{"component":"fetcher","event":"partial_run","n":${index + 1}}`);
+  const script = printingCommand(base, { stdout: "ok 1 - passes\n", stderr: `${lines.join("\n")}\n` }, 0);
+  for (const allowStderr of ["", "0"]) {
+    const result = runWrapper(base, script, allowStderr);
+    assert.equal(result.status, 1, `RUN_TESTS_ALLOW_STDERR=${JSON.stringify(allowStderr)}: ${result.stderr}`);
+    assert.equal(result.stdout, "ok 1 - passes\n");
+    assert.equal(
+      result.stderr,
+      `${lines.join("\n")}\n` +
+        "[run-tests] the tests passed, but the command printed 12 lines to stderr, and a clean run prints nothing there. The first 10:\n" +
+        lines
+          .slice(0, 10)
+          .map((line) => `  ${line}\n`)
+          .join("") +
+        gateAdvice
+    );
+    assert.deepEqual(runDirsIn(base), [], "the run directory is removed");
+  }
+
+  // A last line without a newline counts as a line.
+  const partial = runWrapper(base, printingCommand(base, { stderr: "(node:1) Warning: no newline" }, 0), "");
+  assert.equal(partial.status, 1, partial.stderr);
+  assert.equal(
+    partial.stderr,
+    "(node:1) Warning: no newline\n" +
+      "[run-tests] the tests passed, but the command printed 1 line to stderr, and a clean run prints nothing there. The first 1:\n" +
+      "  (node:1) Warning: no newline\n" +
+      gateAdvice
+  );
+});
+
+test("RUN_TESTS_ALLOW_STDERR=1 lets a passing run with stderr output pass and says how many lines there were; another value is refused", (t) => {
+  const base = makeBase(t);
+  const script = printingCommand(base, { stderr: "debug line 1\ndebug line 2\n" }, 0);
+  const allowed = runWrapper(base, script, "1");
+  assert.equal(allowed.status, 0, allowed.stderr);
+  assert.equal(allowed.stderr, "debug line 1\ndebug line 2\n[run-tests] the command printed 2 lines to stderr; RUN_TESTS_ALLOW_STDERR=1 lets the run pass\n");
+  assert.deepEqual(runDirsIn(base), []);
+
+  const refused = runWrapper(base, script, "yes");
+  assert.equal(refused.status, 2);
+  assert.equal(refused.stderr, `[run-tests] RUN_TESTS_ALLOW_STDERR must be 1 (allow stderr output) or 0 or empty (fail on it), got "yes"\n`);
+  assert.deepEqual(runDirsIn(base), [], "no run directory was made and the command did not run");
+
+  // A clean run says nothing.
+  const clean = runWrapper(base, printingCommand(base, { stdout: "ok\n", stderr: "" }, 0), "");
+  assert.equal(clean.status, 0, clean.stderr);
+  assert.equal(clean.stderr, "");
+});
+
+test("a command that fails keeps its exit code and its stderr output, without a message from the stderr check", (t) => {
+  const base = makeBase(t);
+  for (const allowStderr of ["", "1"]) {
+    const result = runWrapper(base, printingCommand(base, { stdout: "not ok 1 - fails\n", stderr: "AssertionError: expected 1, got 2\n" }, 3), allowStderr);
+    assert.equal(result.status, 3, result.stderr);
+    assert.equal(result.stdout, "not ok 1 - fails\n");
+    assert.equal(result.stderr, "AssertionError: expected 1, got 2\n");
+    assert.deepEqual(runDirsIn(base), []);
+  }
+});
+
+test("the wrapper passes stdout and stderr on while the command runs", async (t) => {
+  const base = makeBase(t);
+  const go = path.join(base, "go");
+  // The command prints one line to each stream, then waits until the test has read both.
+  const script = writeScript(
+    base,
+    `
+const fs = require("node:fs");
+process.stdout.write("out-ready\\n");
+process.stderr.write("err-ready\\n");
+const deadline = Date.now() + 10000;
+const timer = setInterval(() => {
+  if (fs.existsSync(${JSON.stringify(go)})) clearInterval(timer);
+  else if (Date.now() > deadline) process.exit(99);
+}, 10);
+`
+  );
+  const child = spawn(process.execPath, [wrapper, process.execPath, script], {
+    env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: "1" },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  const closed = closeOf(child);
+  let stdout = "";
+  let stderr = "";
+  await new Promise<void>((resolve, reject) => {
+    const check = () => {
+      if (stdout.includes("out-ready\n") && stderr.includes("err-ready\n")) resolve();
+    };
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += chunk.toString("utf8");
+      check();
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
+      check();
+    });
+    child.on("exit", () => reject(new Error(`the wrapper exited before both lines arrived: ${JSON.stringify({ stdout, stderr })}`)));
+  });
+  fs.writeFileSync(go, "");
+  assert.deepEqual(await closed, { code: 0, signal: null }, stderr);
+  assert.equal(stdout, "out-ready\n");
+  assert.equal(stderr, "err-ready\n[run-tests] the command printed 1 line to stderr; RUN_TESTS_ALLOW_STDERR=1 lets the run pass\n");
+});
+
+test("stderr output from a process the command started, written after the command exited, fails a passing run", (t) => {
+  const base = makeBase(t);
+  // The command starts a process in its group that writes to the inherited stderr 300 ms later,
+  // and exits 0 at once.
+  const lateWriter = `setTimeout(() => process.stderr.write("late warning\\n"), 300);`;
+  const script = writeScript(
+    base,
+    `
+const { spawn } = require("node:child_process");
+spawn(process.execPath, ["-e", ${JSON.stringify(lateWriter)}], { stdio: ["ignore", "ignore", "inherit"] }).unref();
+`
+  );
+  const result = runWrapper(base, script, "");
+  assert.equal(result.status, 1, result.stderr);
+  assert.equal(
+    result.stderr,
+    "late warning\n" +
+      "[run-tests] the tests passed, but the command printed 1 line to stderr, and a clean run prints nothing there. The first 1:\n" +
+      "  late warning\n" +
+      gateAdvice
+  );
+  assert.deepEqual(runDirsIn(base), []);
+});
+
+test("a process outside the command's group that holds its stderr is waited for 5 s, then the run fails, also with RUN_TESTS_ALLOW_STDERR=1", async (t) => {
+  // The command starts a process in a session of its own (spawn's detached) that inherits its
+  // stderr and lives 60 s, prints a result and exits 0. The group ends at once, but the pipe stays
+  // open. The wrapper waits 5000 ms for it to close, then stops reading, removes the run directory
+  // and exits 1, without waiting for that process or killing it. Before the stderr check the
+  // wrapper did not read the pipe and exited 0 at once.
+  const base = makeBase(t);
+  const script = writeScript(
+    base,
+    `
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { detached: true, stdio: ["ignore", "ignore", "inherit"] });
+holder.unref();
+fs.writeFileSync(process.argv[2], JSON.stringify({ pid: holder.pid }));
+process.stdout.write("ok 1 - passes\\n");
+`
+  );
+  const holderPids: number[] = [];
+  t.after(() => killSurvivors(holderPids));
+  // Both runs at once, so the test waits 5 s and not 10.
+  const runs = await Promise.all(
+    ["", "1"].map(async (allowStderr) => {
+      const holderFile = path.join(base, `holder-${allowStderr === "" ? "unset" : allowStderr}.json`);
+      const started = Date.now();
+      const child = spawn(process.execPath, [wrapper, process.execPath, script, holderFile], {
+        env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: allowStderr },
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
+      child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+      const exit = await closeOf(child);
+      const elapsedMs = Date.now() - started;
+      const { pid } = JSON.parse(fs.readFileSync(holderFile, "utf8")) as { pid: number };
+      holderPids.push(pid);
+      return { allowStderr, exit, stdout, stderr, elapsedMs, holderAlive: isAlive(pid) };
+    })
+  );
+  for (const run of runs) {
+    const label = `RUN_TESTS_ALLOW_STDERR=${JSON.stringify(run.allowStderr)}`;
+    assert.deepEqual(run.exit, { code: 1, signal: null }, `${label}: ${run.stderr}`);
+    assert.equal(run.stdout, "ok 1 - passes\n", label);
+    assert.equal(
+      run.stderr,
+      "[run-tests] the command's stderr was still open 5000 ms after its process group ended; a process outside the group holds it\n",
+      label
+    );
+    assert.ok(run.elapsedMs >= 5000, `${label}: the wrapper exited after ${run.elapsedMs} ms`);
+    assert.equal(run.holderAlive, true, `${label}: the wrapper neither waited for the process to end nor killed it`);
+  }
+  assert.deepEqual(runDirsIn(base), [], "the run directories are removed");
+});
+
+test("when the reader of the wrapper's stderr goes away, the wrapper keeps counting the command's stderr and still removes the run directory", async (t) => {
+  // As with `npm test 2>&1 | head -2`: the command prints a line, the test reads it and closes its
+  // end of the wrapper's stderr, then the command prints more. The wrapper's next copy gets EPIPE.
+  // Before: the unhandled 'error' event ended the wrapper and the run directory stayed.
+  const base = makeBase(t);
+  const go = path.join(base, "go");
+  const script = writeScript(
+    base,
+    `
+const fs = require("node:fs");
+process.stderr.write("line 1\\n");
+const deadline = Date.now() + 10000;
+const wait = setInterval(() => {
+  if (Date.now() > deadline) process.exit(99);
+  if (!fs.existsSync(${JSON.stringify(go)})) return;
+  clearInterval(wait);
+  let n = 1;
+  const more = setInterval(() => {
+    n += 1;
+    process.stderr.write("line " + n + "\\n");
+    if (n === 20) clearInterval(more);
+  }, 5);
+}, 10);
+`
+  );
+  // With RUN_TESTS_ALLOW_STDERR=1 the run passes; without it the 20 lines fail it as before.
+  for (const [allowStderr, expectedCode] of [
+    ["1", 0],
+    ["", 1]
+  ] as const) {
+    fs.rmSync(go, { force: true });
+    const child = spawn(process.execPath, [wrapper, process.execPath, script], {
+      env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: allowStderr },
+      stdio: ["ignore", "ignore", "pipe"]
+    });
+    const exited = exitOf(child);
+    await new Promise<void>((resolve, reject) => {
+      let stderr = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+        if (stderr.includes("line 1\n")) resolve();
+      });
+      child.on("exit", () => reject(new Error(`the wrapper exited before the first line arrived: ${stderr}`)));
+    });
+    child.stderr.destroy();
+    fs.writeFileSync(go, "");
+    assert.deepEqual(await exited, { code: expectedCode, signal: null }, `RUN_TESTS_ALLOW_STDERR=${JSON.stringify(allowStderr)}`);
+    assert.deepEqual(runDirsIn(base), [], `RUN_TESTS_ALLOW_STDERR=${JSON.stringify(allowStderr)}: the run directory is removed`);
+  }
+});
+
+test("a write error on the wrapper's stderr other than a closed reader fails a passing run, and the run directory is still removed", (t) => {
+  // /dev/full refuses every write with ENOSPC: the command's stderr output is lost, not dropped by
+  // a reader that chose to stop, so even RUN_TESTS_ALLOW_STDERR=1 does not let the run pass.
+  const base = makeBase(t);
+  const script = printingCommand(base, { stdout: "ok 1 - passes\n", stderr: "debug line\n" }, 0);
+  const full = fs.openSync("/dev/full", "w");
+  t.after(() => fs.closeSync(full));
+  const result = spawnSync(process.execPath, [wrapper, process.execPath, script], {
+    encoding: "utf8",
+    env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: "1" },
+    stdio: ["ignore", "pipe", full]
+  });
+  assert.equal(result.status, 1);
+  assert.equal(result.signal, null);
+  assert.equal(result.stdout, "ok 1 - passes\n");
+  assert.deepEqual(runDirsIn(base), [], "the run directory is removed");
+
+  // A clean run writes nothing to stderr, so it passes with the same stderr.
+  const clean = spawnSync(process.execPath, [wrapper, process.execPath, printingCommand(base, { stdout: "ok\n", stderr: "" }, 0)], {
+    encoding: "utf8",
+    env: { ...process.env, TMPDIR: base, KEEP_TEST_TMPDIR: "", RUN_TESTS_ALLOW_STDERR: "" },
+    stdio: ["ignore", "pipe", full]
+  });
+  assert.equal(clean.status, 0);
+  assert.deepEqual(runDirsIn(base), []);
+});
+
+test("scripts/test-reporter.mjs writes what a test file prints to stderr to the runner's stderr, naming the file, and the results to stdout", (t) => {
+  const base = makeBase(t);
+  fs.writeFileSync(
+    path.join(base, "prints.test.mjs"),
+    `import test from "node:test";
+test("prints", () => {
+  console.log("logged");
+  console.error("warned");
+  process.stderr.write("no newline");
+});
+`
+  );
+  // Without NODE_TEST_CONTEXT, which the runner of this file sets, the inner runner reports as a
+  // runner of its own instead of as one of its test processes.
+  const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
+  const result = spawnSync(process.execPath, ["--test", `--test-reporter=${path.resolve("scripts/test-reporter.mjs")}`, "prints.test.mjs"], {
+    cwd: base,
+    encoding: "utf8",
+    env
+  });
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.stderr, "[prints.test.mjs] warned\n[prints.test.mjs] no newline\n");
+  // stdout is not a terminal, so the results are TAP, as node's default reporter would print them.
+  assert.match(result.stdout, /^TAP version 13$/m);
+  assert.match(result.stdout, /^ok 1 - prints$/m);
+  assert.match(result.stdout, /^# logged$/m);
+  assert.doesNotMatch(result.stdout, /warned|no newline/);
 });

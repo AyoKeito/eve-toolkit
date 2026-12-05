@@ -80,7 +80,7 @@ function levelGroup(level, arcs) {
   return el("section", { class: "level-group", dataset: { level: String(level) } }, [
     el("header", { class: "level-heading" }, [
       el("span", { class: "level-label", text: `Level ${level}` }),
-      sublabel ? el("span", { class: "level-sublabel", text: `— ${sublabel}` }) : null,
+      sublabel ? el("span", { class: "level-sublabel", text: `- ${sublabel}` }) : null,
       el("span", { class: "level-sep" }),
       el("span", { class: "level-count", text: arcs.length === 1 ? "1 arc" : `${arcs.length} arcs` })
     ]),

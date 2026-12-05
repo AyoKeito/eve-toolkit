@@ -14,16 +14,36 @@
 // exits, the wrapper waits until no process of the group is left, because those processes can
 // outlive the command and write into the directory after it was removed. A process still running
 // RUN_TESTS_GRACE_MS (default 10000) after the command exited gets SIGKILL, and the wrapper says
-// so on stderr. Only then is the directory removed. A process a test starts in a group of its own
-// is not waited for, and a SIGKILL sent to the wrapper itself leaves the directory in place.
+// so on stderr. Only then is the directory removed. A process started in a group of its own is not
+// waited for or killed, with one exception: when it holds the command's stderr, the wrapper waits
+// up to 5000 ms (killWaitMs) after the group ended for that pipe to close. If it is still open then,
+// the wrapper stops reading it, says so, removes the directory and exits 1, even with
+// RUN_TESTS_ALLOW_STDERR=1, because what that process writes later goes unchecked. A failing run
+// keeps its own exit code. A SIGKILL sent to the wrapper itself leaves the directory in place.
 //
-// package.json runs `sh -c 'exec tsx --test "$@" server/test/*.test.ts'` through it, so the
-// arguments of `npm test -- --test-name-pattern=x` land before the file list. Node reads an
-// option after the first test file as one more file pattern, so with the arguments after the
-// list, as `tsx --test server/test/*.test.ts` had them, the pattern was ignored and every test ran.
+// package.json runs `sh -c 'exec tsx --test --test-reporter=./scripts/test-reporter.mjs "$@"
+// server/test/*.test.ts'` through it, so the arguments of `npm test -- --test-name-pattern=x`
+// land before the file list. Node reads an option after the first test file as one more file
+// pattern, so with the arguments after the list, as `tsx --test server/test/*.test.ts` had them,
+// the pattern was ignored and every test ran. A second --test-reporter (npm test --
+// --test-reporter=dot) makes node refuse to start: with two reporters it wants a
+// --test-reporter-destination for each.
 // The script starts with `exec env ...`, so the shell npm runs it with becomes this wrapper, and a
 // SIGTERM that npm passes on (as from `timeout 60 npm test`) reaches the wrapper. Without the
 // exec, dash dies of that SIGTERM and the wrapper runs the whole suite on as an orphan.
+//
+// A clean run prints nothing to stderr, so a new warning stands out. The wrapper reads the
+// command's stderr through a pipe and copies it to its own stderr as it arrives. When the command
+// exits 0 but wrote anything there, the wrapper says so on stderr, shows the first 10 lines, and
+// exits 1. RUN_TESTS_ALLOW_STDERR=1 lets such a run pass, for a debugging run that prints on
+// purpose; the wrapper then only notes how many lines there were. A run that fails keeps its own
+// exit code and output. The wrapper's own messages ([run-tests] ...) do not count. The test runner
+// hands what a test file prints to stderr to its reporter instead of its own stderr, so
+// package.json runs it with scripts/test-reporter.mjs, which writes those lines to stderr.
+// When writing to the wrapper's own stderr fails, as with EPIPE once whatever read it has gone
+// (`npm test 2>&1 | head`), the wrapper stops copying there but goes on reading and counting the
+// command's stderr, so the run still ends normally and removes its directory. EPIPE and EIO (a
+// closed terminal) leave the exit code to the rules above; any other write error fails the run.
 //
 // KEEP_TEST_TMPDIR=1 keeps the directory and prints its path, to look at what a test wrote.
 // Running a test file directly (npx tsx --test server/test/x.test.ts) skips the wrapper, and its
@@ -32,12 +52,16 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const prefix = "eve-test-run-";
 const forwardedSignals = ["SIGINT", "SIGTERM", "SIGHUP"];
 const pollMs = 20;
-// How long processes get to die after SIGKILL before the wrapper gives up waiting for them.
+// How long processes get to die after SIGKILL before the wrapper gives up waiting for them, and how
+// long the command's stderr may stay open after its process group has ended.
 const killWaitMs = 5000;
+// How many lines of unexpected stderr output the wrapper repeats when it fails a passing run.
+const shownStderrLines = 10;
 
 const [command, ...args] = process.argv.slice(2);
 if (!command) {
@@ -50,6 +74,12 @@ if (graceSetting !== "" && !/^\d+$/.test(graceSetting)) {
   process.exit(2);
 }
 const graceMs = graceSetting === "" ? 10_000 : Number(graceSetting);
+const allowStderrSetting = process.env.RUN_TESTS_ALLOW_STDERR ?? "";
+if (!["", "0", "1"].includes(allowStderrSetting)) {
+  console.error(`[run-tests] RUN_TESTS_ALLOW_STDERR must be 1 (allow stderr output) or 0 or empty (fail on it), got ${JSON.stringify(allowStderrSetting)}`);
+  process.exit(2);
+}
+const allowStderr = allowStderrSetting === "1";
 
 const base = fs.realpathSync(os.tmpdir());
 const runDir = fs.mkdtempSync(path.join(base, prefix));
@@ -130,8 +160,99 @@ async function waitForGroup(pgid) {
   return true;
 }
 
+// The first error writing to the wrapper's own stderr. Without a listener, the 'error' event of an
+// EPIPE would end the wrapper before it removed the run directory. After an error the wrapper
+// copies nothing more there; its own console.error calls drop their output, as console does.
+let ownStderrError = null;
+function recordOwnStderrError(error) {
+  ownStderrError ??= error;
+}
+process.stderr.on("error", recordOwnStderrError);
+// The reader went away (a closed pipe or terminal): not a reason to change the run's result.
+function ownStderrReaderGone() {
+  return ownStderrError !== null && (ownStderrError.code === "EPIPE" || ownStderrError.code === "EIO");
+}
+function writeOwnStderr(chunk) {
+  if (ownStderrError !== null) return;
+  try {
+    process.stderr.write(chunk);
+  } catch (error) {
+    recordOwnStderrError(error);
+  }
+}
+
 let receivedSignal = null;
-const child = spawn(command, args, { stdio: "inherit", detached: true, env: { ...process.env, TMPDIR: runDir } });
+const child = spawn(command, args, { stdio: ["inherit", "inherit", "pipe"], detached: true, env: { ...process.env, TMPDIR: runDir } });
+
+// What the command and the processes it started wrote to stderr: copied to the wrapper's stderr as
+// it arrives, counted in lines (a last line without a newline counts too), and the first lines kept.
+const stderrOutput = { bytes: 0, newlines: 0, endsWithNewline: true, head: "", readError: null };
+const headDecoder = new StringDecoder("utf8");
+let stderrClosed = false;
+const stderrClosedPromise = new Promise((resolve) => {
+  child.stderr.once("close", () => {
+    stderrClosed = true;
+    resolve();
+  });
+});
+child.stderr.on("data", (chunk) => {
+  writeOwnStderr(chunk);
+  // Enough for the lines the failure message shows; the rest is only counted.
+  if (stderrOutput.newlines < shownStderrLines && stderrOutput.head.length < 64 * 1024) {
+    stderrOutput.head += headDecoder.write(chunk);
+  }
+  stderrOutput.bytes += chunk.length;
+  for (const byte of chunk) if (byte === 0x0a) stderrOutput.newlines += 1;
+  stderrOutput.endsWithNewline = chunk[chunk.length - 1] === 0x0a;
+});
+child.stderr.on("error", (error) => {
+  stderrOutput.readError = error;
+});
+
+function stderrLineCount() {
+  return stderrOutput.newlines + (stderrOutput.endsWithNewline ? 0 : 1);
+}
+
+// Waits for the command's stderr to close. Every process that held it is gone once the group has
+// ended, unless one outside the group (started in a session of its own) inherited it. Returns false
+// when it was still open killWaitMs later.
+async function waitForStderr() {
+  if (stderrClosed) return true;
+  let timer;
+  const closed = await Promise.race([
+    stderrClosedPromise.then(() => true),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), killWaitMs);
+    })
+  ]);
+  clearTimeout(timer);
+  if (!closed) child.stderr.destroy();
+  return closed;
+}
+
+// Says what a passing run printed to stderr; returns whether the run still passes.
+function checkStderrOutput() {
+  if (stderrOutput.bytes === 0) return true;
+  // The message starts on a line of its own.
+  if (!stderrOutput.endsWithNewline) writeOwnStderr("\n");
+  const lines = stderrLineCount();
+  const counted = `${lines} line${lines === 1 ? "" : "s"}`;
+  if (allowStderr) {
+    console.error(`[run-tests] the command printed ${counted} to stderr; RUN_TESTS_ALLOW_STDERR=1 lets the run pass`);
+    return true;
+  }
+  const shown = stderrOutput.head.split("\n").slice(0, Math.min(lines, shownStderrLines));
+  console.error(
+    [
+      `[run-tests] the tests passed, but the command printed ${counted} to stderr, and a clean run prints nothing there. The first ${shown.length}:`,
+      ...shown.map((line) => `  ${line}`),
+      "[run-tests] A test that makes the code log a warning or an error on purpose captures that call and asserts on it (captureConsole in server/test/test-output.ts).",
+      "[run-tests] A test that uses MockTimers turns them on with enableMockTimers from the same file, which drops Node's ExperimentalWarning for them.",
+      "[run-tests] RUN_TESTS_ALLOW_STDERR=1 lets a run with stderr output pass, for debugging."
+    ].join("\n")
+  );
+  return false;
+}
 
 // The command is in a session of its own, so Ctrl-C in a terminal reaches only this wrapper (and
 // npm), and every signal is passed on to the command's whole group, also while the wrapper waits
@@ -158,7 +279,17 @@ async function finish(code, signal) {
     groupEnded = false;
     console.error(`[run-tests] could not check the command's process group: ${errorMessage(error)}`);
   }
+  const stderrRead = await waitForStderr();
+  if (!stderrRead) {
+    console.error(`[run-tests] the command's stderr was still open ${killWaitMs} ms after its process group ended; a process outside the group holds it`);
+  }
+  if (stderrOutput.readError !== null) {
+    console.error(`[run-tests] could not read the command's stderr: ${errorMessage(stderrOutput.readError)}`);
+  }
   const removed = finishRunDir();
+  // This message goes to the stderr that failed and is likely lost; the exit code carries it.
+  const ownStderrFailed = ownStderrError !== null && !ownStderrReaderGone();
+  if (ownStderrFailed) console.error(`[run-tests] could not write to stderr: ${errorMessage(ownStderrError)}`);
   const exitSignal = signal ?? receivedSignal;
   if (exitSignal !== null) {
     for (const forwarded of forwardedSignals) process.removeAllListeners(forwarded);
@@ -167,7 +298,9 @@ async function finish(code, signal) {
     setTimeout(() => process.exit(128 + (os.constants.signals[exitSignal] ?? 0)), 1000);
     return;
   }
-  process.exit(code === 0 && !(removed && groupEnded) ? 1 : (code ?? 1));
+  if (code !== 0) process.exit(code ?? 1);
+  const clean = removed && groupEnded && stderrRead && stderrOutput.readError === null && !ownStderrFailed;
+  process.exit(clean && checkStderrOutput() ? 0 : 1);
 }
 
 // The command (the group leader) has been reaped here; the rest of its group may still run.

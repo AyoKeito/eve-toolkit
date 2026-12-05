@@ -144,7 +144,7 @@ function identityCard(arc, agg) {
   }
   const badges = riskBadges(arc, agg);
   if (badges.length > 0) fact("Route", el("span", { class: "fact-badges" }, badges));
-  fact("Missions", `${formatter.format(agg.missionCount)} — ${agg.mixLabel}`);
+  fact("Missions", `${formatter.format(agg.missionCount)} (${agg.mixLabel})`);
   if (meta.metaNote) fact("Cadence", meta.metaNote);
   if (arc.source_url) {
     fact("Guide", el("a", { href: arc.source_url, target: "_blank", rel: "noopener", text: guideLinkText(arc.source_url) }));
@@ -211,7 +211,7 @@ function intelCard(agg) {
   if (agg.dmgTotal > 0) {
     blocks.push(
       el("div", { class: "arc-intel-block" }, [
-        el("span", { class: "arc-intel-label", text: `Incoming damage — tank ${agg.tankAdvice}` }),
+        el("span", { class: "arc-intel-label", text: `Incoming damage: tank ${agg.tankAdvice}` }),
         damageRows(agg)
       ])
     );

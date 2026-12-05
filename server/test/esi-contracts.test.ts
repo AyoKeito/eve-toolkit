@@ -4,6 +4,7 @@ import Database from "better-sqlite3";
 import { migrate, type Db } from "../src/db.js";
 import { contractUpsertChunkRows, denormalizeItems, fetchContracts } from "../src/fetchers/esi-contracts.js";
 import { readComputeDirty } from "../src/lib/compute-generation.js";
+import { enableMockTimers } from "./test-output.js";
 
 const testAppUrl = "https://app.example.test";
 
@@ -377,7 +378,7 @@ test("fetchContracts upserts the listing in chunks with turns between them, then
 
 test("fetchContracts stores the same rows whether the listing is upserted in chunks or in one transaction", async (t) => {
   // One clock for both runs, so first_seen_at, last_seen_at, gone_at and updated_at match too.
-  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-12-04T13:07:30.000Z") });
+  enableMockTimers(t, { apis: ["Date"], now: Date.parse("2026-12-04T13:07:30.000Z") });
   const run = async (db: Db, upsertChunkRows?: number) => {
     const restore = installMockFetch(forgeListingState());
     try {

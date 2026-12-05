@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import Database from "better-sqlite3";
 import Fastify from "fastify";
 import { registerHealthRoutes } from "../src/api/health.js";
@@ -45,6 +46,7 @@ import { computeFailed, readComputeStatus } from "../src/lib/compute-status.js";
 import { lockOwnerFile } from "../src/lib/lock-dir.js";
 import { RefreshLockBusyError, tryAcquireRefreshLock, type RefreshLockHandle } from "../src/lib/refresh-lock.js";
 import { fixtureDatabaseFile, type FixtureDatabase } from "./recompute-fixture.js";
+import { captureConsole } from "./test-output.js";
 
 /*
  * The recompute on a real worker thread (jobs/recompute-worker.ts) against the two-corporation
@@ -164,11 +166,11 @@ function walFramesNotCheckpointed(dbPath: string): number {
   return header.readUInt32LE(16) - header.readUInt32LE(96);
 }
 
-function withFixture(body: (fixture: FixtureDatabase) => Promise<void>): () => Promise<void> {
-  return async () => {
+function withFixture(body: (fixture: FixtureDatabase, t: TestContext) => Promise<void>): (t: TestContext) => Promise<void> {
+  return async (t) => {
     const fixture = fixtureDatabaseFile();
     try {
-      await body(fixture);
+      await body(fixture, t);
     } finally {
       fixture.cleanup();
     }
@@ -269,7 +271,8 @@ test(
 for (const stage of ["write", "publish"] as const) {
   test(
     `a compute lock lost before the ${stage === "write" ? "first write" : "publish"} publishes nothing, is recorded as failed and leaves compute dirty`,
-    withFixture(async ({ db, dbPath, dir }) => {
+    withFixture(async ({ db, dbPath, dir }, t) => {
+      const errors = captureConsole(t, "error");
       markComputeDirty(db, "esi-lp", longAgo);
       const { startWorker } = gatedWorker((at) => {
         if (at === stage) takeOverComputeLock(dir);
@@ -296,6 +299,17 @@ for (const stage of ["write", "publish"] as const) {
       assert.equal(logger.entries[0]?.level, "error");
       assert.ok(logger.entries[0]?.details.err instanceof RecomputeStoppedError);
       assert.ok((await healthOf(db)).issues.includes("compute_failed"));
+      // The compute lock logs the takeover once, naming the job that took it.
+      assert.deepEqual(errors.events(), [
+        {
+          component: "refresh-lock",
+          event: "lock_lost",
+          reason: "taken-over",
+          job: "scheduler:compute-debounced",
+          lock_dir: computeLockDir(dir),
+          current_owner: { job: "manual:compute", pid: process.pid, hostname: os.hostname() }
+        }
+      ]);
     })
   );
 }
@@ -724,7 +738,8 @@ test(
 
 test(
   "an in-process recompute whose failure cannot be recorded still throws its own error",
-  withFixture(async ({ db }) => {
+  withFixture(async ({ db }, t) => {
+    const errors = captureConsole(t, "error");
     // recordComputeFailure reads the previous record first, and this one does not parse.
     writeKv(db, "compute_status", "not a compute status record");
     const control: RecomputeControl = {
@@ -735,12 +750,21 @@ test(
     };
     assert.throws(() => recomputeAndPersist(db, { trigger: "test", control }), /calc exploded before writing/);
     assert.equal(currentComputeGeneration(db), 0);
+    // The recording error is logged once beside it: the record's JSON.parse error.
+    assert.equal(errors.calls.length, 1);
+    const [message, recordError] = errors.calls[0] ?? [];
+    assert.equal(message, "could not record the recompute failure in kv compute_status");
+    // V8 words the message differently across versions; each names JSON.
+    assert.ok(recordError instanceof SyntaxError, `logged ${String(recordError)}`);
+    assert.match(recordError.message, /JSON/);
+    assert.equal(readKvString(db, "compute_status"), "not a compute status record", "the record is left as it was");
   })
 );
 
 test(
   "a Cloudflare purge whose URLs cannot be built is recorded as a failed purge, and the recompute stays published",
-  withFixture(async ({ db }) => {
+  withFixture(async ({ db }, t) => {
+    const warn = captureConsole(t, "warn");
     const originalAppUrl = process.env.APP_URL;
     delete process.env.APP_URL;
     try {
@@ -756,6 +780,8 @@ test(
     assert.equal(purge?.status, "error");
     assert.match(purge?.error ?? "", /APP_URL is required/);
     assert.ok((await healthOf(db)).issues.includes("cloudflare_purge_failed"));
+    // The failed purge is logged once, as the record it stored.
+    assert.deepEqual(warn.events(), [{ component: "cloudflare-purge", ...purge }]);
   })
 );
 

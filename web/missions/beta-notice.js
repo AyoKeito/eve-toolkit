@@ -35,7 +35,7 @@ export function installBetaNotice() {
     el(
       "p",
       { class: "beta-notice-text" },
-      "Mission data is hand-curated and still being verified — damage profiles, EWAR, rewards, and combat intel may be incomplete or inaccurate. Confirm anything mission-critical in game."
+      "Mission data is hand-curated and still being verified; damage profiles, EWAR, rewards, and combat intel may be incomplete or inaccurate. Confirm anything mission-critical in game."
     ),
     el(
       "button",

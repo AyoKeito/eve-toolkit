@@ -4,6 +4,7 @@ import test from "node:test";
 import Database from "better-sqlite3";
 import { migrate } from "../src/db.js";
 import { fetchLpOffers } from "../src/fetchers/esi-lp.js";
+import { captureConsole } from "./test-output.js";
 
 const testAppUrl = process.env.APP_URL?.trim() || "https://app.example.test";
 
@@ -119,10 +120,11 @@ function corpFromUrl(input: unknown): number {
   return Number(match[1]);
 }
 
-test("fetchLpOffers keeps a corp's offers on an empty ESI body, fetches the rest, and records the skip", async () => {
+test("fetchLpOffers keeps a corp's offers on an empty ESI body, fetches the rest, and records the skip", async (t) => {
   const corpIds = Array.from({ length: 20 }, (_, index) => 1_000_030 + index);
   const db = lpStoreDb(corpIds, 1_000_037);
   const requested: number[] = [];
+  const warn = captureConsole(t, "warn");
 
   try {
     const count = await withEsiFetch(
@@ -144,6 +146,15 @@ test("fetchLpOffers keeps a corp's offers on an empty ESI body, fetches the rest
     assert.ok(status.last_success);
     assert.equal(status.last_error_at, null);
     assert.match(status.last_warning_msg ?? "", /^1 of 20 LP stores got an empty ESI body and kept their previous rows \(ids 1000037\)$/);
+    // The run logs the skip once, with the message it records.
+    assert.deepEqual(warn.events(), [
+      {
+        component: "fetcher",
+        fetcher: "esi-lp",
+        event: "partial_run",
+        message: "1 of 20 LP stores got an empty ESI body and kept their previous rows (ids 1000037)"
+      }
+    ]);
   } finally {
     db.close();
   }

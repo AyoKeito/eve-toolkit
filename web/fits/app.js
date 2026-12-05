@@ -56,7 +56,7 @@ function fmtRate(r) {
 }
 function trendCell(f) {
   if (f.momentum_pct == null) {
-    return '<span class="trend up" title="No losses in the prior half of the window — new this window">▲ new</span>';
+    return '<span class="trend up" title="No losses in the prior half of the window; new this window">▲ new</span>';
   }
   const cls = f.trend === "rising" ? "up" : f.trend === "falling" ? "down" : "flat";
   const glyph = f.trend === "rising" ? "▲" : f.trend === "falling" ? "▼" : "·";
@@ -84,7 +84,7 @@ function onMarketCell(f) {
   const sub = n === 0 ? "no sellers" : `${f.exact_contracts} exact`;
   const title =
     n === 0
-      ? "No warzone contracts sell this hull — open shelf"
+      ? "No warzone contracts sell this hull: open shelf"
       : `${n} warzone contract${n === 1 ? "" : "s"} sell this hull, ${f.exact_contracts} your exact fit` +
         (f.cheapest_ask != null ? `; cheapest ask ${isk(f.cheapest_ask)}` : "");
   return `<span class="mkt ${cls}" title="${escapeHtml(title)}"><span class="mkt-num">${n}</span><span class="mkt-sub">${sub}</span></span>`;
@@ -98,8 +98,8 @@ function breadthCell(f) {
   const cls = doc ? "doctrine" : isBroad(f) ? "broad" : "mid";
   const sub = doc ? `${share}% one corp` : `${share}% top corp`;
   const title = doc
-    ? `${f.corps} corp${f.corps === 1 ? "" : "s"} lost this fit but ${share}% of losses come from a single corp — a self-supplied fleet doctrine, not open-market demand. Open-market demand ≈ ${openDemand(f)}.`
-    : `${f.corps} distinct corps lost this fit; the biggest is ${share}% of losses — broad independent demand. Open-market demand ≈ ${openDemand(f)}.`;
+    ? `${f.corps} corp${f.corps === 1 ? "" : "s"} lost this fit but ${share}% of losses come from a single corp: a self-supplied fleet doctrine, not open-market demand. Open-market demand ≈ ${openDemand(f)}.`
+    : `${f.corps} distinct corps lost this fit; the biggest is ${share}% of losses: broad independent demand. Open-market demand ≈ ${openDemand(f)}.`;
   return `<span class="breadth ${cls}" title="${escapeHtml(title)}"><span class="breadth-num">${f.corps || 0}</span><span class="breadth-sub">${sub}</span></span>`;
 }
 // Competition detail: supply counts + cheapest ask vs your sell (undercut check, markup-dependent),
@@ -113,7 +113,7 @@ function competitionCard(f) {
   const coverTxt =
     f.hull_contracts === 0 ? "wide open" : f.losses_per_day > 0 ? `${fmtCover(cover)} days at current loss rate` : "—";
   let verdict;
-  if (cheapest == null) verdict = "No competing asks on the warzone shelf — open lane.";
+  if (cheapest == null) verdict = "No competing asks on the warzone shelf: open lane.";
   else if (undercut) verdict = `Cheapest competitor ${iskFull(cheapest)} undercuts your ${iskFull(sell)} sell.`;
   else verdict = `You'd be the cheapest at ${iskFull(sell)} (next is ${iskFull(cheapest)}).`;
   return (
@@ -123,7 +123,7 @@ function competitionCard(f) {
     `<div class="kv"><span>Cheapest ask</span><b class="${undercut ? "neg" : "pos"}">${cheapest != null ? isk(cheapest) : "—"}</b></div>` +
     `<div class="kv"><span>Days of cover</span><b>${coverTxt}</b></div>` +
     `<div class="kv"><span>Also in Jita</span><b>${f.jita_contracts}</b></div>` +
-    `<div class="buy-sub">${escapeHtml(verdict)} "Warzone" = the 9 FW regions where pilots rebuy; "exact" matches your fitted modules (clean pre-fits only — bundles with extra cargo won't match).</div></div>`
+    `<div class="buy-sub">${escapeHtml(verdict)} "Warzone" = the 9 FW regions where pilots rebuy; "exact" matches your fitted modules (clean pre-fits only; bundles with extra cargo won't match).</div></div>`
   );
 }
 
@@ -247,8 +247,8 @@ function whereCard(f) {
         .join("")
     : `<div class="buy-sub">No location data.</div>`;
   return (
-    `<div class="buy-card"><h4>Where it dies — sell near here</h4>${rows}` +
-    `<div class="buy-sub">Top systems where this fit was lost in the window — stage sell contracts here or at the nearest faction-warfare hub.</div></div>`
+    `<div class="buy-card"><h4>Where it dies: sell near here</h4>${rows}` +
+    `<div class="buy-sub">Top systems where this fit was lost in the window; stage sell contracts here or at the nearest faction-warfare hub.</div></div>`
   );
 }
 

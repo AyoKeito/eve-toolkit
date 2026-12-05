@@ -354,7 +354,7 @@ function buildResistSection(npc) {
     armor: Math.round(numOrZero(npc[`resist_armor_${t.key}`]))
   }));
   return el("section", { class: "npc-resists" }, [
-    el("span", { class: "col-label", text: "Deal to — lower % = better" }),
+    el("span", { class: "col-label", text: "Deal to (lower % = better)" }),
     buildResistChart(rows)
   ]);
 }
@@ -476,7 +476,7 @@ function buildDenseRow(npc) {
     const avg = Math.round((s + a) / 2);
     return el(
       "span",
-      { class: `dense-resist r-${classifyResist(avg)}`, title: `${t.full}: shield ${s}% / armor ${a}% (avg ${avg}% resist — lower is better)` },
+      { class: `dense-resist r-${classifyResist(avg)}`, title: `${t.full}: shield ${s}% / armor ${a}% (avg ${avg}% resist, lower is better)` },
       [damageIcon(t.key, 15), el("span", { class: "dr-pct", text: `${avg}%` })]
     );
   });
@@ -896,7 +896,7 @@ function renderNeighbors(neighbors) {
     // the in-page chooser instead.
     elements.nextMission.href = "#pathChoice";
     elements.nextMission.textContent = "Choose path";
-    elements.nextMission.title = options.map((o) => (o.label ? `${o.label} — ${o.name}` : o.name)).join(" · ");
+    elements.nextMission.title = options.map((o) => (o.label ? `${o.label}: ${o.name}` : o.name)).join(" · ");
     elements.nextMission.hidden = false;
   } else if (neighbors?.next) {
     elements.nextMission.href = `/missions/${neighbors.next.id}`;
@@ -927,7 +927,7 @@ function buildPathChoice(options) {
   });
   return el("section", { class: "mission-card path-choice", id: "pathChoice" }, [
     el("p", { class: "card-title", text: "Choose your path" }),
-    el("p", { class: "path-choice-sub", text: "The arc branches here — pick the mission to continue with." }),
+    el("p", { class: "path-choice-sub", text: "The arc branches here. Pick the mission to continue with." }),
     el("div", { class: "path-options" }, cards)
   ]);
 }

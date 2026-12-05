@@ -664,7 +664,7 @@ function renderRows(rows) {
     if (row.contract_priced) {
       // No hourly rate exists: contract demand, not LP/hour, caps these rows.
       cells.iskHour.textContent = "—";
-      cells.iskHour.title = "Sells via occasional public contracts — no sustainable hourly rate exists. ISK/LP is still a real one-off conversion rate.";
+      cells.iskHour.title = "Sells via occasional public contracts; no sustainable hourly rate exists. ISK/LP is still a real one-off conversion rate.";
     } else {
       cells.iskHour.textContent = isk(row.isk_per_hour);
     }

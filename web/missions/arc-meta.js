@@ -51,7 +51,7 @@ export const ARC_PRESENTATION = {
   },
   2: {
     flavor:
-      "Roineron Aviviere uncovers a Serpentis and Syndicate web entangling Gallente media — 27 missions from the Federation's core to its lowsec fringes.",
+      "Roineron Aviviere uncovers a Serpentis and Syndicate web entangling Gallente media: 27 missions from the Federation's core to its lowsec fringes.",
     risk: { label: "Hisec + low/null legs", tone: "mixed" },
     metaNote: REPEAT_NOTE,
     rewards: [{ value: "Large", label: "Gallente standing", tone: "faction" }]
@@ -65,14 +65,14 @@ export const ARC_PRESENTATION = {
   },
   4: {
     flavor:
-      "Karde Romu dispatches you to root out Sansha infiltration of Amarr nobility — 24 missions culminating in a choice between the Old Guard and the Nation's path.",
+      "Karde Romu dispatches you to root out Sansha infiltration of Amarr nobility: 24 missions culminating in a choice between the Old Guard and the Nation's path.",
     risk: { label: "Hisec + low/null legs", tone: "mixed" },
     metaNote: REPEAT_NOTE,
     rewards: [{ value: "Large", label: "Amarr standing", tone: "faction" }]
   },
   5: {
     flavor:
-      "Chase the Society spy Dagan across all four empires in the canonical first arc for newer pilots — 58 missions, one long journey through hisec.",
+      "Chase the Society spy Dagan across all four empires in the canonical first arc for newer pilots: 58 missions, one long journey through hisec.",
     risk: { label: "Hisec", tone: "hisec" },
     metaNote: REPEAT_NOTE,
     rewards: [{ value: "+0.7 Standing", label: "SoE + empire (choice)", tone: "accent" }]
@@ -89,7 +89,7 @@ export const ARC_PRESENTATION = {
   },
   7: {
     flavor:
-      "Infiltrate Caldari military infrastructure from Venal nullsec. The Guristas want their data — how you get it is up to you. Two diverging endings, one prize.",
+      "Infiltrate Caldari military infrastructure from Venal nullsec. The Guristas want their data; how you get it is up to you. Two diverging endings, one prize.",
     risk: { label: "Nullsec", tone: "nullsec" },
     metaNote: "3 alternate entry agents",
     rewards: [
