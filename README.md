@@ -89,9 +89,16 @@ repeat reports from the same browser can be correlated; the server also returns 
 
 The landing hub is served at `/` from `web/landing/` (legacy root permalinks with a query string
 301 to `/lp/`). The LP frontend is at `/lp/` from `web/lp/` (`/about` → `/lp/about.html`). The
-missions frontend is at `/missions/` from `web/missions/`, with detail pages under `/missions/:id`
-and arc timelines under `/missions/arc/:id`. The agent finder (NPC mission agents grouped by
-solar system and ranked by hub density) is at `/agents/` from `web/agents/`.
+missions frontend is at `/missions/` from `web/missions/`, with detail pages under `/missions/:id`,
+arc timelines under `/missions/arc/:id` and the Anomic burners guide at `/missions/burners`. The
+agent finder (NPC mission agents grouped by solar system and ranked by hub density) is at
+`/agents/` from `web/agents/`.
+
+The burners guide is one page built from `data/missions/burners.json` (`web/missions/burners.js`).
+A mission card shows your ship against the burner, the fits to choose from, and the steps beside
+the fit. The fit panel merges repeated modules into one row with a count; the copy button always
+copies the unmerged EFT block. Below 900px the side menu becomes a "Jump to" bar that sticks to the
+top, and on a phone each fit's module list starts folded.
 
 The Fastify app keeps the public API at `/api/*`. LP calculator routes also have `/lp/api/*`
 aliases; both `http://localhost:3004/api/health` and `/lp/api/health` are valid smoke checks.

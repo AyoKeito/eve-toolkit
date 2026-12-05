@@ -25,7 +25,7 @@
     <link rel="modulepreload" href="/missions/burners-util.js" />
     <link rel="modulepreload" href="/shared/diagnostics.js" />
   </head>
-  <body>
+  <body class="burners-page">
     <header class="missions-topbar">
       <div class="topbar-brand">
         <a class="home-link" href="/" title="EVE Tools home" aria-label="EVE Tools home">
@@ -61,7 +61,7 @@
           </span>
           <a class="codex-nav-item active" href="/missions/burners" aria-current="page">
             <span class="codex-nav-text">Anomic burners</span>
-            <span class="codex-nav-count">18</span>
+            <span class="codex-nav-count">19</span>
           </a>
           <span class="codex-nav-item disabled" aria-disabled="true">
             <span class="codex-nav-text">Data centers</span>
@@ -69,9 +69,19 @@
           </span>
         </nav>
 
-        <p class="codex-rail-label">Guide sections</p>
-        <nav class="codex-nav" id="burnersToc" aria-label="Guide sections">
-          <p class="codex-empty">Loading&hellip;</p>
+        <!-- The guide sections. Beside the text this list is always open; below 900px it is the
+             "Jump to" bar that sticks to the top, and burners.js opens and closes it. -->
+        <p class="codex-rail-label burner-toc-label">Guide sections</p>
+        <nav class="burner-toc-nav" aria-label="Guide sections">
+          <details class="burner-jump" id="burnersJump" open>
+            <summary>
+              <span class="burner-jump-label">Jump to</span>
+              <span class="burner-jump-current" id="burnersJumpCurrent">a mission</span>
+            </summary>
+            <div class="burner-toc" id="burnersToc">
+              <p class="codex-empty">Loading&hellip;</p>
+            </div>
+          </details>
         </nav>
 
         <div class="codex-rail-bottom">

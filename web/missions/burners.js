@@ -1,20 +1,28 @@
-// /missions/burners — Anomic burners mission guide. Single scrollable page: sticky
-// anchor-nav rail (content-type nav + guide-section TOC) and category sections with
-// mission cards, variant tabs, and EFT fit cards. DOM building follows the el()
-// convention used by app.js/detail.js; the DOM-free parsing/ordering/lookup logic
-// lives in burners-util.js so it can be unit tested without a browser.
+// /missions/burners: the Anomic burners mission guide. One scrollable page: a side menu (content
+// types plus the guide sections; below 900px the sections fold into a "Jump to" bar that sticks to
+// the top) and category sections of mission cards. A card shows the matchup (your ship against the
+// burner), the fits to choose from, and the steps beside the fit. DOM building follows the el()
+// convention used by app.js/detail.js; the DOM-free logic lives in burners-util.js, where it is
+// unit tested without a browser.
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { installBetaNotice } from "./beta-notice.js";
 import { el } from "./dom-util.js";
 import {
-  parseEft,
-  isEmptySlotLine,
-  sortVariants,
-  findEnemyShip,
-  missionNameLookup,
-  diffTone,
+  difficultyLabel,
+  difficultyLevel,
   factsEntries,
-  quickFactsEntries
+  findEnemyShips,
+  fitView,
+  guideCounts,
+  keyFacts,
+  missionNameLookup,
+  nextTabIndex,
+  phoneQuery,
+  railFoldQuery,
+  readingLine,
+  sectionAt,
+  sortVariants,
+  splitEnemy
 } from "./burners-util.js";
 
 const DATA_URL = "/api/burners";
@@ -22,45 +30,65 @@ const DATA_URL = "/api/burners";
 initializeDiagnostics();
 installBetaNotice();
 
+function required(selector) {
+  const node = document.querySelector(selector);
+  if (!node) throw new Error(`burners.js: ${selector} is missing from burners.html`);
+  return node;
+}
+
 const elements = {
-  toc: document.querySelector("#burnersToc"),
-  main: document.querySelector("#burnersMain"),
-  status: document.querySelector("#statusLine")
+  toc: required("#burnersToc"),
+  jump: required("#burnersJump"),
+  jumpCurrent: required("#burnersJumpCurrent"),
+  main: required("#burnersMain"),
+  status: required("#statusLine")
 };
 
-// Ship type ids from the payload (name -> typeID), used for ship icons and the
-// "vs <enemy ship>" hint. Populated once the guide loads.
+const railFold = window.matchMedia(railFoldQuery);
+const phone = window.matchMedia(phoneQuery);
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+// Ship type ids from the payload (name -> typeID), used for the ship pictures. Populated once the
+// guide loads.
 let SHIP_IDS = {};
 
-// ---- ship icon: fixed-size placeholder box so nothing shifts while the image loads;
-// on a failed load we hide the <img> (not the box), so a broken network fetch leaves a
-// plain placeholder rather than a broken-image glyph. Unknown ship names (not in the
-// payload's ship_type_ids map) get a two-letter initials badge instead of an icon. ----
-function shipIcon(shipName, size = 34) {
-  const wrap = el("span", {
-    class: "burner-ship-icon-wrap",
-    style: { width: `${size}px`, height: `${size}px` },
-    title: shipName
-  });
+// Every fit's module list, so a change between phone and wider layouts can fold or open them all.
+const fitLists = [];
+
+// ---- ship picture: a fixed-size tile, so nothing shifts while the image loads. On a failed load
+// the <img> is hidden and the tile stays as a plain panel, never a broken-image glyph. A ship name
+// that is not in the payload's ship_type_ids map gets a two-letter badge instead. The name always
+// stands in text next to the tile, so the image itself carries no alt text. ----
+function shipPicture(shipName, modifier = "") {
+  const tile = el("span", { class: modifier ? `burner-ship ${modifier}` : "burner-ship", title: shipName });
   const typeId = SHIP_IDS[shipName];
   if (!typeId) {
-    wrap.append(el("span", { class: "burner-ship-initials", text: shipName.slice(0, 2).toUpperCase() }));
-    return wrap;
+    tile.append(el("span", { class: "burner-ship-initials", "aria-hidden": "true", text: shipName.slice(0, 2).toUpperCase() }));
+    return tile;
   }
   const img = el("img", {
-    class: "burner-ship-icon",
-    width: size,
-    height: size,
+    class: "burner-ship-img",
+    width: 64,
+    height: 64,
     loading: "lazy",
     decoding: "async",
-    src: `https://images.evetech.net/types/${typeId}/icon?size=64`,
-    alt: shipName
+    src: `https://images.evetech.net/types/${typeId}/render?size=128`,
+    alt: ""
   });
   img.addEventListener("error", () => {
     img.style.display = "none";
   });
-  wrap.append(img);
-  return wrap;
+  tile.append(img);
+  return tile;
+}
+
+// The tile for an enemy line that names no known ship (fighter waves, an unnamed frigate).
+function unknownEnemyTile() {
+  return el("span", {
+    class: "burner-ship is-unknown",
+    "aria-hidden": "true",
+    html: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" /><path d="M12 2v5m0 10v5M2 12h5m10 0h5" /></svg>'
+  });
 }
 
 // ---- clipboard ----
@@ -89,14 +117,16 @@ async function copyText(text) {
   }
 }
 
-function copyButton(label, text) {
-  const btn = el("button", { type: "button", class: "button ghost burner-copy", text: label });
+function copyButton(label, text, extra = {}) {
+  const btn = el("button", { type: "button", class: "button burner-copy", text: label, ...extra });
   btn.addEventListener("click", async () => {
     const ok = await copyText(text);
-    btn.textContent = ok ? "Copied!" : "Copy failed";
+    btn.textContent = ok ? "Copied" : "Copy failed";
+    btn.classList.toggle("is-failed", !ok);
     btn.disabled = true;
     setTimeout(() => {
       btn.textContent = label;
+      btn.classList.remove("is-failed");
       btn.disabled = false;
     }, 1500);
   });
@@ -104,165 +134,220 @@ function copyButton(label, text) {
 }
 
 // ---- small building blocks ----
-function chip(children, tone) {
-  return el("span", { class: tone ? `chip is-${tone}` : "chip" }, children);
+function paragraphs(list) {
+  return (list || []).map((text) => el("p", { class: "burner-para", text }));
 }
 
-function diffChip(difficulty) {
-  if (!difficulty) return null;
-  return chip(`${difficulty} difficulty`, diffTone(difficulty));
+function keyFactsList(subject) {
+  const facts = keyFacts(subject);
+  if (!facts.length) return null;
+  return el(
+    "dl",
+    { class: "burner-keys" },
+    facts.flatMap((fact) => [el("dt", { text: fact.label }), el("dd", { text: fact.value })])
+  );
 }
 
-function factsGrid(facts) {
+function tierMeter(difficulty) {
+  const label = difficultyLabel(difficulty);
+  if (!label) return null;
+  const level = difficultyLevel(difficulty);
+  return el("span", { class: "burner-tier" }, [
+    el(
+      "span",
+      { class: "burner-tier-bars", "aria-hidden": "true" },
+      [1, 2, 3].map((step) => el("i", { class: step <= level ? "is-on" : "" }))
+    ),
+    label
+  ]);
+}
+
+function factsStrip(facts) {
   const entries = factsEntries(facts);
   if (!entries.length) return null;
   return el(
-    "div",
-    { class: "burner-facts-grid" },
-    entries.map(([label, value]) =>
-      el("div", { class: "burner-fact-card" }, [
-        el("span", { class: "pf-label", text: label }),
-        el("span", { class: "pf-value", text: value })
-      ])
-    )
+    "dl",
+    { class: "burner-facts" },
+    entries.map(([label, value]) => el("div", { class: "burner-fact" }, [el("dt", { text: label }), el("dd", { text: value })]))
   );
 }
 
-function quickFactsChips(subject) {
-  const entries = quickFactsEntries(subject);
-  if (!entries.length) return null;
-  return el(
-    "div",
-    { class: "burner-quickfacts" },
-    entries.map((entry) => chip([el("b", { text: entry.label }), entry.value], entry.tone))
-  );
+function alertBox(title, items, modifier = "") {
+  const box = el("div", { class: modifier ? `burner-alert ${modifier}` : "burner-alert", role: "note" });
+  if (items.length === 1) box.append(el("strong", { text: `${title}: ` }), items[0]);
+  else box.append(el("strong", { text: title }), el("ul", {}, items.map((item) => el("li", { text: item }))));
+  return box;
 }
 
-// ---- fit card ----
-function buildFitCard(eft) {
-  if (!eft) return null;
-  const { shipName, fitName, modules, cargo } = parseEft(eft);
-  const card = el("div", { class: "burner-fit-card" }, [
-    el("div", { class: "burner-fit-head" }, [
-      el("div", {}, [
-        el("div", { class: "burner-fit-title", text: fitName }),
-        el("div", { class: "burner-fit-ship", text: shipName })
-      ]),
-      copyButton("Copy fit (EFT)", eft)
-    ]),
-    el(
-      "div",
-      { class: "burner-fit-modules" },
-      modules.map((m) => el("div", { class: `burner-fit-line${isEmptySlotLine(m) ? " is-empty" : ""}`, text: m }))
-    )
+// ---- fit panel: the ship and fit name, the copy button, then the module list. The list is a
+// <details> so a phone can fold it (the copy button stays in view); on wider screens it is open
+// and its summary is hidden (burners.css). ----
+function fitRow(count, name, extra = null, empty = false) {
+  return el("li", { class: empty ? "burner-fit-row is-empty" : "burner-fit-row" }, [
+    el("span", { class: "burner-fit-count", text: count > 1 ? `${count}×` : "" }),
+    el("span", { class: "burner-fit-item" }, extra ? [name, " ", extra] : name)
   ]);
-  if (cargo.length) {
-    card.append(
-      el("div", { class: "burner-fit-cargo" }, [
-        el("div", { class: "burner-fit-cargo-heading", text: "Cargo & charges" }),
-        el(
-          "div",
-          { class: "burner-fit-cargo-lines" },
-          cargo.map((c) => el("div", { class: "burner-fit-line", text: c }))
-        )
-      ])
-    );
-  }
-  return card;
 }
 
-// ---- variant tabs + panels ----
-function buildVariantPanel(variant, isActive) {
-  const panel = el("div", { class: "burner-variant-panel", hidden: isActive ? null : "" });
-  panel.append(el("div", { class: "burner-variant-byline", text: `${variant.ship} · by ${variant.author || "bears"}` }));
+function buildFit(eft, subjectName) {
+  if (!eft) return null;
+  const fit = fitView(eft);
+  const shipName = fit.shipName || "Ship";
+  const contents = [`${fit.moduleCount} ${fit.moduleCount === 1 ? "module" : "modules"}`];
+  if (fit.cargo.length) contents.push(`${fit.cargo.length} cargo ${fit.cargo.length === 1 ? "line" : "lines"}`);
 
-  const quick = quickFactsChips(variant);
-  if (quick) panel.append(quick);
-  if (variant.quick?.note) panel.append(el("p", { class: "burner-note", text: variant.quick.note }));
-  if (variant.instructions?.length) {
-    panel.append(el("ol", { class: "burner-instructions" }, variant.instructions.map((step) => el("li", { text: step }))));
-  }
-  if (variant.warnings?.length) {
-    panel.append(
-      el("div", { class: "burner-alert" }, [
-        el("strong", { text: "Warning" }),
-        el("ul", {}, variant.warnings.map((w) => el("li", { text: w })))
-      ])
+  const list = el("details", { class: "burner-fit-list" }, [
+    el("summary", { text: contents.join(", ") }),
+    el("ul", { class: "burner-fit-rows" }, fit.rows.map((row) => fitRow(row.count, row.name, null, row.empty)))
+  ]);
+  if (fit.cargo.length) {
+    list.append(
+      el("div", { class: "burner-fit-cargo-label", text: "Cargo, charges and drones" }),
+      el(
+        "ul",
+        { class: "burner-fit-rows" },
+        fit.cargo.map((item) => fitRow(1, item.name, el("span", { class: "burner-fit-qty", text: `×${item.quantity.toLocaleString("en-US")}` })))
+      )
     );
   }
-  const fitCard = buildFitCard(variant.eft);
-  if (fitCard) panel.append(fitCard);
-  return panel;
+  list.open = !phone.matches;
+  fitLists.push(list);
+
+  return el("div", { class: "burner-fit", role: "group", "aria-label": `${shipName} fit for ${subjectName}` }, [
+    el("div", { class: "burner-fit-head" }, [
+      el("div", { class: "burner-fit-heading" }, [
+        el("div", { class: "burner-fit-title", text: `${shipName} fit` }),
+        el("div", { class: "burner-fit-name", text: fit.fitName })
+      ]),
+      copyButton("Copy fit", eft, { title: "Copies the whole fit as EFT text, ready to import in game." })
+    ]),
+    list
+  ]);
+}
+
+// ---- one fit variant: how to fly it on the left, the fit on the right ----
+function buildVariantBody(variant, missionName) {
+  const flying = el("div", { class: "burner-flying" });
+  const keys = keyFactsList(variant);
+  if (keys) flying.append(keys);
+  if (variant.quick?.note) flying.append(el("p", { class: "burner-note", text: variant.quick.note }));
+  const steps = variant.instructions || [];
+  if (steps.length === 1) flying.append(el("p", { class: "burner-step", text: steps[0] }));
+  else if (steps.length > 1) flying.append(el("ol", { class: "burner-steps" }, steps.map((step) => el("li", { text: step }))));
+  if (variant.warnings?.length) flying.append(alertBox("Warning", variant.warnings));
+
+  const body = el("div", { class: "burner-body" }, [flying]);
+  const fit = buildFit(variant.eft, missionName);
+  if (fit) body.append(fit);
+  return body;
+}
+
+// The "your ship" side of the matchup: it follows the selected fit.
+function yourShipContents(variant) {
+  return [
+    el("div", { class: "burner-side-pics" }, [shipPicture(variant.ship)]),
+    el("div", { class: "burner-side-text" }, [
+      el("div", { class: "burner-side-label", text: "Your ship" }),
+      el("div", { class: "burner-side-name", text: variant.ship }),
+      el("div", { class: "burner-side-rest", text: `Fit by ${variant.author || "bears"}` })
+    ])
+  ];
+}
+
+function enemySide(enemyLine) {
+  const ships = findEnemyShips(enemyLine, Object.keys(SHIP_IDS)).slice(0, 4);
+  const enemy = splitEnemy(enemyLine);
+  const text = el("div", { class: "burner-side-text" }, [
+    el("div", { class: "burner-side-label", text: "Against" }),
+    el("div", { class: "burner-side-name", text: enemy.main })
+  ]);
+  if (enemy.rest) text.append(el("div", { class: "burner-side-rest", text: enemy.rest }));
+  const many = ships.length > 1;
+  return el("div", { class: many ? "burner-side burner-side-enemy has-many" : "burner-side burner-side-enemy" }, [
+    el("div", { class: many ? "burner-side-pics has-many" : "burner-side-pics" }, ships.length ? ships.map((ship) => shipPicture(ship)) : [unknownEnemyTile()]),
+    text
+  ]);
 }
 
 function buildMission(mission) {
   const variants = sortVariants(mission.variants);
-  const uniqueShips = [...new Set(variants.map((v) => v.ship))];
-  const enemyShip = findEnemyShip(mission.enemy || "", Object.keys(SHIP_IDS));
+  if (!variants.length) throw new Error(`burners.js: mission ${mission.id} has no fits`);
 
-  const shipIcons = el("div", { class: "burner-ship-icons" }, uniqueShips.map((s) => shipIcon(s)));
-  if (enemyShip) shipIcons.append(el("span", { class: "burner-vs", text: "vs" }), shipIcon(enemyShip));
-
-  const article = el("article", { id: mission.id, class: "burner-mission", dataset: { observeSection: "" } }, [
-    el("header", { class: "burner-mission-head" }, [
-      el("div", { class: "burner-mission-titles" }, [
-        el("h3", { text: mission.name }),
-        el("p", { class: "burner-mission-enemy", text: mission.enemy })
-      ]),
-      shipIcons
-    ])
+  const yours = el("div", { class: "burner-side burner-side-yours" }, yourShipContents(variants[0]));
+  const head = el("header", { class: "burner-mission-head" }, [
+    el("h3", { text: mission.name }),
+    el("div", { class: "burner-matchup" }, [yours, enemySide(mission.enemy || "")])
   ]);
+  const article = el("article", { id: mission.id, class: "burner-mission", dataset: { observeSection: "" } }, [head]);
 
-  if (mission.caveat) {
-    article.append(
-      el("div", { class: "burner-alert burner-alert-danger" }, [el("strong", { text: "Caveat" }), document.createTextNode(mission.caveat)])
-    );
+  if (mission.caveat) article.append(alertBox("Caveat", [mission.caveat], "is-danger burner-caveat"));
+
+  if (variants.length === 1) {
+    article.append(buildVariantBody(variants[0], mission.name));
+    return article;
   }
 
-  if (variants.length > 1) {
-    const tabs = el("div", { class: "burner-variant-tabs", role: "tablist" });
-    const panelsWrap = el("div", { class: "burner-variant-panels" });
-    variants.forEach((variant, i) => {
-      const isActive = i === 0;
-      const tab = el("button", {
-        type: "button",
-        class: `burner-variant-tab tier-${variant.tier || "standard"}${isActive ? " is-active" : ""}`,
-        role: "tab",
-        "aria-selected": isActive ? "true" : "false",
-        text: variant.label
-      });
-      tab.addEventListener("click", () => {
-        [...tabs.children].forEach((t) => {
-          const active = t === tab;
-          t.classList.toggle("is-active", active);
-          t.setAttribute("aria-selected", active ? "true" : "false");
-        });
-        [...panelsWrap.children].forEach((p, idx) => {
-          p.hidden = idx !== i;
-        });
-      });
-      tabs.append(tab);
-      panelsWrap.append(buildVariantPanel(variant, isActive));
+  // Several fits: a row of tabs, one panel each. Arrow keys move between the tabs.
+  const tabs = [];
+  const panels = [];
+  const select = (index, focus) => {
+    tabs.forEach((tab, i) => {
+      const active = i === index;
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+      tab.tabIndex = active ? 0 : -1;
+      panels[i].hidden = !active;
     });
-    article.append(tabs, panelsWrap);
-  } else if (variants.length === 1) {
-    article.append(el("div", { class: "burner-variant-panels" }, [buildVariantPanel(variants[0], true)]));
-  }
+    yours.replaceChildren(...yourShipContents(variants[index]));
+    if (focus) tabs[index].focus();
+  };
+  variants.forEach((variant, i) => {
+    const tab = el(
+      "button",
+      {
+        type: "button",
+        class: "burner-tab",
+        role: "tab",
+        id: `${mission.id}-tab-${i}`,
+        "aria-controls": `${mission.id}-panel-${i}`,
+        "aria-selected": i === 0 ? "true" : "false"
+      },
+      [shipPicture(variant.ship, "is-small"), el("span", { text: variant.label })]
+    );
+    tab.tabIndex = i === 0 ? 0 : -1;
+    tab.addEventListener("click", () => select(i, false));
+    tab.addEventListener("keydown", (event) => {
+      const next = nextTabIndex(i, variants.length, event.key);
+      if (next == null) return;
+      event.preventDefault();
+      select(next, true);
+    });
+    tabs.push(tab);
 
+    const panel = el("div", { class: "burner-panel", role: "tabpanel", id: `${mission.id}-panel-${i}`, "aria-labelledby": tab.id }, [
+      buildVariantBody(variant, mission.name)
+    ]);
+    panel.hidden = i !== 0;
+    panels.push(panel);
+  });
+  head.append(
+    el("div", { class: "burner-tabs-row" }, [
+      el("span", { class: "burner-tabs-label", text: `${variants.length} fits` }),
+      el("div", { class: "burner-tabs", role: "tablist", "aria-label": `Fits for ${mission.name}` }, tabs)
+    ])
+  );
+  article.append(...panels);
   return article;
 }
 
 function buildCategory(cat) {
   const header = el("div", { class: "burner-category-header" }, [el("h2", { text: cat.name })]);
-  const diff = diffChip(cat.difficulty);
-  if (diff) header.append(diff);
+  const meter = tierMeter(cat.difficulty);
+  if (meter) header.append(meter);
 
-  const section = el("section", { id: cat.id, class: "burner-category", dataset: { observeSection: "" } }, [header]);
-  const grid = factsGrid(cat.facts);
-  if (grid) section.append(grid);
-  if (cat.overview?.length) {
-    section.append(el("div", { class: "burner-overview" }, cat.overview.map((p) => el("p", { class: "burner-para", text: p }))));
-  }
+  const section = el("section", { id: cat.id, class: "burner-category", dataset: { observeSection: "", difficulty: cat.difficulty || "none" } }, [header]);
+  const strip = factsStrip(cat.facts);
+  if (strip) section.append(strip);
+  if (cat.overview?.length) section.append(el("div", { class: "burner-overview" }, paragraphs(cat.overview)));
   section.append(el("div", { class: "burner-missions" }, (cat.missions || []).map(buildMission)));
   return section;
 }
@@ -277,14 +362,14 @@ function buildSkillPlan(plan) {
     el("pre", { class: "burner-skill-list", text: skillsText })
   );
   return el("details", { class: "burner-subdetails" }, [
-    el("summary", {}, [document.createTextNode(plan.name), el("span", { class: "burner-skill-meta", text: `${(plan.skills || []).length} entries` })]),
+    el("summary", {}, [el("span", { text: plan.name }), el("span", { class: "burner-skill-meta", text: `${(plan.skills || []).length} entries` })]),
     body
   ]);
 }
 
 function buildImplants(extras) {
   const ib = extras.implants_boosters || {};
-  const body = el("div", { class: "burner-subdetails-body" }, (ib.paragraphs || []).map((p) => el("p", { class: "burner-para", text: p })));
+  const body = el("div", { class: "burner-subdetails-body" }, paragraphs(ib.paragraphs));
   body.append(
     el(
       "div",
@@ -300,61 +385,80 @@ function buildImplants(extras) {
       ])
     ])
   );
-  return el("details", { class: "burner-subdetails" }, [el("summary", { text: "Implants, boosters & drugs" }), body]);
+  return el("details", { class: "burner-subdetails" }, [el("summary", {}, [el("span", { text: "Implants, boosters and drugs" })]), body]);
 }
 
 function buildGettingStarted(extras) {
   const loc = extras.location_advice || {};
-  const locBlock = el("div", {}, [
-    el("h4", { class: "burner-subheading", text: loc.title || "Choosing a location" }),
-    ...(loc.paragraphs || []).map((p) => el("p", { class: "burner-para", text: p }))
-  ]);
+  const locBlock = el("div", {}, [el("h4", { class: "burner-subheading", text: loc.title || "Choosing a location" }), ...paragraphs(loc.paragraphs)]);
   const skillsBlock = el("div", {}, [
     el("h4", { class: "burner-subheading", text: "Recommended skill plans" }),
-    ...((extras.recommended_skills || {}).paragraphs || []).map((p) => el("p", { class: "burner-para", text: p })),
+    ...paragraphs((extras.recommended_skills || {}).paragraphs),
     el("div", { class: "burner-skill-plans" }, (extras.skill_plans || []).map(buildSkillPlan))
   ]);
   return el("details", { id: "getting-started", class: "burner-details", dataset: { observeSection: "" } }, [
-    el("summary", { text: "Getting started" }),
+    el("summary", {}, [
+      el("span", { class: "burner-details-title", text: "Getting started" }),
+      el("span", { class: "burner-details-hint", text: "Where to run burners, skill plans, implants and boosters" })
+    ]),
     el("div", { class: "burner-details-body" }, [locBlock, skillsBlock, buildImplants(extras)])
   ]);
 }
 
-// ---- Advanced builds: unified fits + pinnacle archive ----
+// ---- Advanced builds: unified fits + pinnacle archive. A unified build is laid out like a
+// mission card: the hull and the missions it covers on top, what to do per mission beside the fit. ----
 function buildUnifiedBuild(build, nameLookup) {
-  const head = el("div", { class: "burner-build-head" }, [el("h3", { text: build.name })]);
-  const quick = quickFactsChips(build);
-  if (quick) head.append(quick);
-
-  const card = el("div", { class: "burner-build-card" }, [
-    head,
-    el(
-      "div",
-      { class: "burner-build-covers" },
-      (build.covers || []).map((id) => chip(nameLookup.get(id) || id, "info"))
-    ),
-    el("div", { class: "mission-table" }, [
-      el("table", { class: "burner-per-mission-table" }, [
-        el("thead", {}, [el("tr", {}, [el("th", { text: "Mission" }), el("th", { text: "Ammo" }), el("th", { text: "Instructions" })])]),
-        el(
-          "tbody",
-          {},
-          (build.per_mission || []).map((pm) => el("tr", {}, [el("td", { text: pm.mission }), el("td", { text: pm.ammo }), el("td", { text: pm.instructions })]))
-        )
+  const fit = fitView(build.eft);
+  const shipName = fit.shipName || "Ship";
+  const covers = el(
+    "div",
+    { class: "burner-covers" },
+    (build.covers || []).map((id) => el("a", { class: "burner-cover", href: `#${id}`, dataset: { target: id }, text: nameLookup.get(id) || id }))
+  );
+  const head = el("header", { class: "burner-mission-head" }, [
+    el("h3", { text: build.name }),
+    el("div", { class: "burner-matchup" }, [
+      el("div", { class: "burner-side burner-side-yours" }, [
+        el("div", { class: "burner-side-pics" }, [shipPicture(shipName)]),
+        el("div", { class: "burner-side-text" }, [el("div", { class: "burner-side-label", text: "Your ship" }), el("div", { class: "burner-side-name", text: shipName })])
+      ]),
+      el("div", { class: "burner-side burner-side-covers" }, [
+        el("div", { class: "burner-side-text" }, [el("div", { class: "burner-side-label", text: "One fit for" }), covers])
       ])
     ])
   ]);
-  for (const note of build.notes || []) card.append(el("p", { class: "burner-para", text: note }));
-  const fitCard = buildFitCard(build.eft);
-  if (fitCard) card.append(fitCard);
-  return card;
+
+  const flying = el("div", { class: "burner-flying" });
+  const keys = keyFactsList(build);
+  if (keys) flying.append(keys);
+  flying.append(
+    el(
+      "div",
+      { class: "burner-per-mission" },
+      (build.per_mission || []).map((pm) =>
+        el("div", { class: "burner-per-mission-item" }, [
+          el("div", { class: "burner-per-mission-head" }, [
+            el("span", { class: "burner-per-mission-name", text: pm.mission }),
+            el("span", { class: "burner-per-mission-ammo", text: `Ammo: ${pm.ammo}` })
+          ]),
+          el("p", { class: "burner-step", text: pm.instructions })
+        ])
+      )
+    )
+  );
+  for (const note of build.notes || []) flying.append(el("p", { class: "burner-note", text: note }));
+
+  const body = el("div", { class: "burner-body" }, [flying]);
+  const fitPanel = buildFit(build.eft, build.name);
+  if (fitPanel) body.append(fitPanel);
+  return el("article", { id: build.id, class: "burner-mission burner-build" }, [head, body]);
 }
 
 function buildPinnacle(pin) {
   if (!pin) return null;
   return el("div", { class: "burner-pinnacle-card" }, [
     el("h3", { text: "Pinnacle collection" }),
-    ...(pin.paragraphs || []).slice(0, 2).map((p) => el("p", { class: "burner-para", text: p })),
+    ...paragraphs((pin.paragraphs || []).slice(0, 2)),
     el("ul", {}, (pin.build_list || []).map((b) => el("li", { text: b }))),
     el("a", { class: "button ghost", href: pin.archive_url, target: "_blank", rel: "noopener noreferrer", text: "HateLesS build archive on EveWorkbench" })
   ]);
@@ -369,14 +473,16 @@ function buildAdvancedBuilds(data) {
   );
   const pinnacle = buildPinnacle(data.pinnacle_collection);
   if (pinnacle) missionsWrap.append(pinnacle);
-  return el("section", { id: "advanced-builds", class: "burner-category", dataset: { observeSection: "" } }, [
+  return el("section", { id: "advanced-builds", class: "burner-category", dataset: { observeSection: "", difficulty: "none" } }, [
     el("div", { class: "burner-category-header" }, [el("h2", { text: "Advanced builds" })]),
-    el("p", { class: "burner-para", text: "Unified fits that cover more than one burner mission on a single hull, plus a curated archive of community builds." }),
+    el("div", { class: "burner-overview" }, [
+      el("p", { class: "burner-para", text: "Unified fits that cover more than one burner mission on a single hull, plus a curated archive of community builds." })
+    ]),
     missionsWrap
   ]);
 }
 
-// ---- rail TOC ----
+// ---- side menu: the guide sections ----
 function tocLink(targetId, label, extraClass) {
   return el("a", { class: `codex-nav-item ${extraClass}`, href: `#${targetId}`, dataset: { target: targetId }, text: label });
 }
@@ -385,11 +491,11 @@ function buildToc(data) {
   const nodes = [tocLink("getting-started", "Getting started", "burner-toc-top")];
   for (const cat of data.categories || []) {
     nodes.push(
-      el("div", { class: "burner-toc-group" }, [
+      el("div", { class: "burner-toc-group", dataset: { difficulty: cat.difficulty || "none" } }, [
         tocLink(cat.id, cat.name, "burner-toc-heading"),
         el(
-          "nav",
-          { class: "codex-nav burner-toc-missions" },
+          "div",
+          { class: "burner-toc-missions" },
           (cat.missions || []).map((m) => tocLink(m.id, m.name, "burner-toc-mission"))
         )
       ])
@@ -414,51 +520,113 @@ function buildAttribution(source) {
 
 function buildMain(data) {
   const frag = document.createDocumentFragment();
-  const header = el("header", { class: "codex-section-header" }, [
-    el("h2", { class: "codex-section-title", text: "Anomic burners" }),
-    el("div", { class: "codex-intro" }, (data.intro || []).map((p) => el("p", { class: "burner-para", text: p }))),
+  const header = el("header", { class: "codex-section-header burner-intro" }, [
+    el("div", {}, [el("h2", { class: "codex-section-title", text: "Anomic burners" }), el("div", { class: "codex-intro" }, paragraphs(data.intro))]),
     buildAttribution(data.source || {})
   ]);
   frag.append(header, buildGettingStarted(data.extras || {}), ...(data.categories || []).map(buildCategory), buildAdvancedBuilds(data));
   return frag;
 }
 
-// ---- deep-linking: rail clicks + scrollspy update the hash via replaceState (no
-// history-entry spam, no fighting between a smooth click-scroll and the observer) ----
-let suppressSpyUntil = 0;
-
-function setActiveNav(targetId) {
-  document.querySelectorAll("[data-target]").forEach((n) => n.classList.toggle("active", n.dataset.target === targetId));
-}
-
+// ---- navigation: menu clicks scroll to a section; while reading, the menu marks the section in
+// view and the address keeps its #fragment (replaceState, so the back button is not flooded). ----
 function installNavigation() {
+  const links = new Map();
+  for (const link of elements.toc.querySelectorAll("[data-target]")) links.set(link.dataset.target, link);
+  const sections = [...document.querySelectorAll("[data-observe-section]")];
+  const rail = elements.toc.closest(".codex-rail");
+  let activeId = null;
+  let suppressSpyUntil = 0;
+
+  // Keeps the marked link in view inside the side menu, which scrolls by itself on a short screen.
+  // Moves only the menu's own scroll position, never the page's.
+  const keepInRail = (link) => {
+    if (!rail || rail.scrollHeight <= rail.clientHeight) return;
+    const railBox = rail.getBoundingClientRect();
+    const box = link.getBoundingClientRect();
+    if (box.top < railBox.top + 8) rail.scrollTop -= railBox.top + 8 - box.top;
+    else if (box.bottom > railBox.bottom - 8) rail.scrollTop += box.bottom - (railBox.bottom - 8);
+  };
+
+  const setActive = (targetId) => {
+    if (targetId === activeId) return;
+    activeId = targetId;
+    for (const [id, link] of links) {
+      const active = id === targetId;
+      link.classList.toggle("active", active);
+      if (active) link.setAttribute("aria-current", "location");
+      else link.removeAttribute("aria-current");
+    }
+    const link = links.get(targetId);
+    elements.jumpCurrent.textContent = link ? link.textContent : "a mission";
+    if (link) keepInRail(link);
+  };
+
+  const closeJump = () => {
+    if (railFold.matches) elements.jump.open = false;
+  };
+
   document.addEventListener("click", (event) => {
-    const link = event.target.closest("[data-target]");
-    if (!link) return;
+    const link = event.target.closest?.("[data-target]");
+    if (!link) {
+      // A tap outside the open "Jump to" list closes it.
+      if (railFold.matches && elements.jump.open && !event.target.closest?.("#burnersJump")) closeJump();
+      return;
+    }
     const targetId = link.dataset.target;
     const target = document.getElementById(targetId);
     if (!target) return;
     event.preventDefault();
+    closeJump();
     suppressSpyUntil = Date.now() + 700;
     if (target.tagName === "DETAILS") target.open = true;
-    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.scrollIntoView({ behavior: reducedMotion.matches ? "auto" : "smooth", block: "start" });
+    // The click was kept from following the link, so keyboard focus has to be carried to the
+    // section by hand; otherwise the next Tab would start from the menu again (or from nowhere,
+    // once the "Jump to" list has closed over the link).
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    target.focus({ preventScroll: true });
     history.replaceState(null, "", `#${targetId}`);
-    setActiveNav(targetId);
+    setActive(targetId);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || !railFold.matches || !elements.jump.open) return;
+    closeJump();
+    elements.jump.querySelector("summary")?.focus();
   });
 
-  const sections = [...document.querySelectorAll("[data-observe-section]")];
-  if (!sections.length) return;
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        setActiveNav(entry.target.id);
-        if (Date.now() >= suppressSpyUntil) history.replaceState(null, "", `#${entry.target.id}`);
-      }
-    },
-    { rootMargin: "-96px 0px -70% 0px", threshold: 0 }
-  );
-  sections.forEach((s) => observer.observe(s));
+  // The list is always open in the side menu and a closed fold-away bar below 900px.
+  const fitJump = () => {
+    elements.jump.open = !railFold.matches;
+  };
+  railFold.addEventListener("change", fitJump);
+  fitJump();
+
+  // A fit's module list starts folded on a phone and open everywhere else.
+  phone.addEventListener("change", () => {
+    for (const list of fitLists) list.open = !phone.matches;
+  });
+
+  let scheduled = false;
+  const markCurrent = () => {
+    scheduled = false;
+    if (Date.now() < suppressSpyUntil) return;
+    const line = phone.matches ? readingLine.phone : railFold.matches ? readingLine.tablet : readingLine.wide;
+    const current = sectionAt(
+      sections.map((section) => ({ id: section.id, top: section.getBoundingClientRect().top })),
+      line
+    );
+    if (!current || current === activeId) return;
+    setActive(current);
+    history.replaceState(null, "", `#${current}`);
+  };
+  const scheduleMark = () => {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(markCurrent);
+  };
+  window.addEventListener("scroll", scheduleMark, { passive: true });
+  window.addEventListener("resize", scheduleMark);
 }
 
 function scrollToHashSection() {
@@ -471,7 +639,7 @@ function scrollToHashSection() {
 }
 
 function renderError(message) {
-  if (elements.status) elements.status.textContent = "Burner guide unavailable";
+  elements.status.textContent = "Burner guide unavailable";
   elements.toc.replaceChildren(el("p", { class: "codex-empty error", text: "Unavailable" }));
   elements.main.replaceChildren(el("div", { class: "burner-error" }, [el("h2", { text: "Could not load the burner guide" }), el("p", { text: message })]));
 }
@@ -483,15 +651,15 @@ async function init() {
     const data = await res.json();
     SHIP_IDS = data.ship_type_ids || {};
 
-    let missionCount = 0;
-    for (const cat of data.categories || []) missionCount += (cat.missions || []).length;
-    if (elements.status) elements.status.textContent = `${missionCount} burner missions · fits, orbits and blitz instructions`;
+    const counts = guideCounts(data);
+    elements.status.textContent = `${counts.guides} mission guides, ${counts.fits} fits to copy`;
 
     elements.toc.replaceChildren(...buildToc(data));
     elements.main.replaceChildren(buildMain(data));
     installNavigation();
     scrollToHashSection();
   } catch (err) {
+    console.error(err);
     renderError(apiErrorMessage(err));
   }
 }
