@@ -388,6 +388,34 @@ test("burners page: the copy button gets the EFT block, and pictures never shift
   assert.match(burnersCss, /\n\.burner-panel\[hidden\] \{ display: none; \}/);
 });
 
+test("burners page: the fit sits under your ship and the steps under the burner; stacked, the steps come first", () => {
+  // Before: the steps were on the left under "Your ship" and the fit on the right under the burner.
+  // The header's order is your ship, then the burner; the body's order is the fit, then the steps.
+  assert.match(burnersJs, /el\("div", \{ class: "burner-matchup" \}, \[yours, enemySide\(/);
+  assert.match(burnersJs, /el\("div", \{ class: "burner-body" \}, fit \? \[fit, flying\] : \[flying\]\)/);
+  // One place builds the body, for mission cards and unified builds alike.
+  assert.equal([...burnersJs.matchAll(/class: "burner-body"/g)].length, 1);
+  assert.equal([...burnersJs.matchAll(/cardBody\(flying, buildFit\(/g)].length, 2);
+
+  // The header and the body share one pair of columns, so each half lines up with its ship.
+  const columns = [...burnersCss.matchAll(/\n\.burner-(matchup|body) \{[^}]*grid-template-columns: ([^;]+);/g)].map((match) => [match[1], match[2]]);
+  assert.deepEqual(columns, [
+    ["matchup", "minmax(0, 10fr) minmax(0, 11fr)"],
+    ["body", "minmax(0, 10fr) minmax(0, 11fr)"]
+  ]);
+
+  // Side by side the page order is kept (no reordering); in one column the steps move above the
+  // fit, by the card's width and, for a browser without container queries, by the phone's.
+  const sideBySide = burnersCss.slice(0, burnersCss.indexOf("@container"));
+  assert.doesNotMatch(sideBySide, /\border:/);
+  assert.match(sideBySide, /\n\.burner-fit \{[^}]*border-right: 1px solid var\(--line\);/);
+  for (const opening of ["@container (max-width: 680px)", `@media ${phoneQuery}`]) {
+    const stacked = cssBlock(burnersCss, opening);
+    assert.match(stacked, /\.burner-flying \{ order: -1; \}/, `${opening}: the steps do not move above the fit`);
+    assert.match(stacked, /\.burner-fit \{ border-top: 1px solid var\(--line\); border-right: 0; \}/, `${opening}: the fit keeps its side border`);
+  }
+});
+
 test("burners page: the stylesheet's breakpoints and offsets are the ones the script uses", () => {
   assert.equal(railFoldQuery, "(max-width: 900px)");
   assert.equal(phoneQuery, "(max-width: 700px)");

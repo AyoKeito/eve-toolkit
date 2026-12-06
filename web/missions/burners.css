@@ -264,9 +264,9 @@
 .burner-overview { max-width: 720px; margin-bottom: 20px; }
 .burner-missions { display: grid; gap: 16px; }
 
-/* --- mission card: the matchup on top, then the steps beside the fit. The card is a size
-   container, so the two columns fold into one by the card's own width, whatever the side menu
-   is doing. --- */
+/* --- mission card: the matchup on top; below it the fit under your ship and the steps under
+   the burner. The card is a size container, so the two columns fold into one by the card's own
+   width, whatever the side menu is doing. Folded, the steps go above the fit. --- */
 .burner-mission {
   container-type: inline-size;
   border: 1px solid var(--line);
@@ -290,7 +290,7 @@
 }
 .burner-matchup {
   display: grid;
-  grid-template-columns: minmax(0, 11fr) minmax(0, 10fr);
+  grid-template-columns: minmax(0, 10fr) minmax(0, 11fr);
   gap: 12px 0;
 }
 .burner-side { display: flex; align-items: center; gap: 13px; min-width: 0; }
@@ -373,8 +373,11 @@
 .burner-panel[hidden] { display: none; }
 .burner-caveat { margin: 16px 20px 0; }
 
-.burner-body { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 10fr); }
+/* the same two columns as the matchup above: the steps are prose, so they get the wider one */
+.burner-body { display: grid; grid-template-columns: minmax(0, 10fr) minmax(0, 11fr); }
 .burner-flying { display: grid; align-content: start; gap: 13px; padding: 16px 20px 18px; }
+/* a card without a fit: the steps take the whole width */
+.burner-flying:only-child { grid-column: 1 / -1; }
 
 .burner-keys {
   display: grid;
@@ -426,7 +429,7 @@
    Plain text in the page font: what gets copied is the EFT block, not these rows. --- */
 .burner-fit {
   padding: 14px 20px 16px;
-  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
   background: color-mix(in srgb, var(--panel-2) 50%, transparent);
 }
 .burner-fit-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
@@ -482,7 +485,8 @@
   .burner-side-covers {
     padding-left: 0;
   }
-  .burner-fit { border-top: 1px solid var(--line); border-left: 0; }
+  .burner-flying { order: -1; }
+  .burner-fit { border-top: 1px solid var(--line); border-right: 0; }
 }
 /* a section that a menu link moved focus to shows the ring inside its own edge */
 .burner-mission:focus-visible,
@@ -663,7 +667,8 @@
   .burner-side-covers {
     padding-left: 0;
   }
-  .burner-fit { border-top: 1px solid var(--line); border-left: 0; }
+  .burner-flying { order: -1; }
+  .burner-fit { border-top: 1px solid var(--line); border-right: 0; }
   .burner-matchup { gap: 9px 0; }
   .burner-ship { width: 46px; height: 46px; border-radius: 9px; }
   .burner-side-pics.has-many .burner-ship { width: 38px; height: 38px; }

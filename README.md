@@ -95,10 +95,11 @@ agent finder (NPC mission agents grouped by solar system and ranked by hub densi
 `/agents/` from `web/agents/`.
 
 The burners guide is one page built from `data/missions/burners.json` (`web/missions/burners.js`).
-A mission card shows your ship against the burner, the fits to choose from, and the steps beside
-the fit. The fit panel merges repeated modules into one row with a count; the copy button always
-copies the unmerged EFT block. Below 900px the side menu becomes a "Jump to" bar that sticks to the
-top, and on a phone each fit's module list starts folded.
+A mission card shows your ship against the burner and the fits to choose from, then the fit under
+your ship and the steps under the burner. The fit panel merges repeated modules into one row with a
+count; the copy button always copies the unmerged EFT block. Below 900px the side menu becomes a
+"Jump to" bar that sticks to the top. A card narrower than 680px stacks the two halves with the
+steps above the fit, and on a phone each fit's module list starts folded.
 
 The Fastify app keeps the public API at `/api/*`. LP calculator routes also have `/lp/api/*`
 aliases; both `http://localhost:3004/api/health` and `/lp/api/health` are valid smoke checks.

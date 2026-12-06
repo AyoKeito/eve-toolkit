@@ -1,9 +1,9 @@
 // /missions/burners: the Anomic burners mission guide. One scrollable page: a side menu (content
 // types plus the guide sections; below 900px the sections fold into a "Jump to" bar that sticks to
 // the top) and category sections of mission cards. A card shows the matchup (your ship against the
-// burner), the fits to choose from, and the steps beside the fit. DOM building follows the el()
-// convention used by app.js/detail.js; the DOM-free logic lives in burners-util.js, where it is
-// unit tested without a browser.
+// burner), the fits to choose from, then the fit under your ship and the steps under the burner.
+// DOM building follows the el() convention used by app.js/detail.js; the DOM-free logic lives in
+// burners-util.js, where it is unit tested without a browser.
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { installBetaNotice } from "./beta-notice.js";
 import { el } from "./dom-util.js";
@@ -225,7 +225,14 @@ function buildFit(eft, subjectName) {
   ]);
 }
 
-// ---- one fit variant: how to fly it on the left, the fit on the right ----
+// The lower half of a card. The fit sits on the left, under "Your ship"; how to fly it sits on the
+// right, under the burner. Where the card is too narrow for two columns burners.css stacks them
+// and moves the steps above the fit.
+function cardBody(flying, fit) {
+  return el("div", { class: "burner-body" }, fit ? [fit, flying] : [flying]);
+}
+
+// ---- one fit variant: its fit and how to fly it ----
 function buildVariantBody(variant, missionName) {
   const flying = el("div", { class: "burner-flying" });
   const keys = keyFactsList(variant);
@@ -236,10 +243,7 @@ function buildVariantBody(variant, missionName) {
   else if (steps.length > 1) flying.append(el("ol", { class: "burner-steps" }, steps.map((step) => el("li", { text: step }))));
   if (variant.warnings?.length) flying.append(alertBox("Warning", variant.warnings));
 
-  const body = el("div", { class: "burner-body" }, [flying]);
-  const fit = buildFit(variant.eft, missionName);
-  if (fit) body.append(fit);
-  return body;
+  return cardBody(flying, buildFit(variant.eft, missionName));
 }
 
 // The "your ship" side of the matchup: it follows the selected fit.
@@ -406,7 +410,8 @@ function buildGettingStarted(extras) {
 }
 
 // ---- Advanced builds: unified fits + pinnacle archive. A unified build is laid out like a
-// mission card: the hull and the missions it covers on top, what to do per mission beside the fit. ----
+// mission card: the hull and the missions it covers on top, the fit below the hull, what to do per
+// mission below the missions. ----
 function buildUnifiedBuild(build, nameLookup) {
   const fit = fitView(build.eft);
   const shipName = fit.shipName || "Ship";
@@ -448,10 +453,7 @@ function buildUnifiedBuild(build, nameLookup) {
   );
   for (const note of build.notes || []) flying.append(el("p", { class: "burner-note", text: note }));
 
-  const body = el("div", { class: "burner-body" }, [flying]);
-  const fitPanel = buildFit(build.eft, build.name);
-  if (fitPanel) body.append(fitPanel);
-  return el("article", { id: build.id, class: "burner-mission burner-build" }, [head, body]);
+  return el("article", { id: build.id, class: "burner-mission burner-build" }, [head, cardBody(flying, buildFit(build.eft, build.name))]);
 }
 
 function buildPinnacle(pin) {
