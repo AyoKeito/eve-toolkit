@@ -107,7 +107,8 @@ export function iconChip(flag) {
   const code = flag?.code || "RISK_UNKNOWN";
   const label = flag.message || flagNames[code] || String(code).replaceAll("_", " ");
   const span = document.createElement("span");
-  span.className = `chip flag ${flag?.severity || "warn"}`;
+  // An access-risk chip is drawn quieter than a data warning (style.css .flag.risk).
+  span.className = `chip flag ${flag?.severity || "warn"}${String(code).startsWith("RISK_") ? " risk" : ""}`;
   span.title = label;
   span.setAttribute("role", "button");
   span.setAttribute("tabindex", "0");

@@ -357,6 +357,22 @@ test("the Advanced fold reads as a filter section heading and spaces its own gro
   assert.match(style, /\.column-menu-panel\s*\{[^}]*position:\s*absolute/);
 });
 
+test("colour is kept for results and problems: costs, healthy chips and access-risk chips are quiet", () => {
+  // LP and ISK cost are what an offer costs: plain text beside the coloured result columns.
+  assert.match(style, /\.value-cost\s*\{\s*color:\s*var\(--text\);\s*\}/);
+  assert.match(style, /\.value-lp\s*\{\s*color:\s*var\(--text\);\s*\}/);
+  assert.match(style, /\.value-isk-lp\s*\{\s*color:\s*var\(--accent\)/);
+  // A healthy status chip has no rule of its own; a failing one is red.
+  assert.doesNotMatch(style, /\.staleness-chip\[data-tone="good"\]\s*\{/);
+  assert.match(style, /\.staleness-chip\[data-tone="bad"\]\s*\{[^}]*color:\s*var\(--danger\)/);
+  // An access-risk chip keeps its tier's hue at low strength; a data warning is full strength.
+  assert.match(style, /\.flag\.risk\.strong\s*\{[^}]*color:\s*color-mix\(in srgb, var\(--danger\) 50%, var\(--muted\)\)/);
+  assert.match(style, /\.flag\.risk\.warn\s*\{[^}]*color:\s*color-mix\(in srgb, var\(--warning\) 50%, var\(--muted\)\)/);
+  assert.match(style, /\.flag\.strong\s*\{\s*border-color:\s*var\(--danger\);\s*color:\s*var\(--danger\);/);
+  const flagsJs = fs.readFileSync(path.resolve("web/lp/flags.js"), "utf8");
+  assert.match(flagsJs, /String\(code\)\.startsWith\("RISK_"\) \? " risk" : ""/);
+});
+
 test("desktop CSS exposes space risk, valuation, level 5 missions, and BPC as segmented ribbon filters", () => {
   assert.match(style, /\.risk-tier-filter\s*\{/);
   assert.match(style, /\.risk-tier-filter,\s*\.level5-missions-filter,\s*\.basis-filter,\s*\.bpc-filter\s*\{[\s\S]*width:\s*100%/);
@@ -377,10 +393,11 @@ test("desktop CSS exposes space risk, valuation, level 5 missions, and BPC as se
 
 test("desktop CSS colors space risk icons by space tier", () => {
   assert.match(style, /--space-highsec:\s*#3b82f6/);
-  assert.match(style, /--space-nullsec:\s*#ef4444/);
+  assert.doesNotMatch(style, /--space-nullsec/);
   assert.doesNotMatch(style, /--space-lowsec\s*:/);
   assert.match(style, /\.risk-tier-filter button\[data-risk-filter="HIGHSEC"\]\s*\{[\s\S]*--tier-color:\s*var\(--space-highsec\)/);
-  assert.match(style, /\.risk-tier-filter button\[data-risk-filter="NULLSEC"\]\s*\{[\s\S]*--tier-color:\s*var\(--space-nullsec\)/);
+  // "All" is the default and restricts nothing: it is pressed in the accent, not in red.
+  assert.match(style, /\.risk-tier-filter button\[data-risk-filter="NULLSEC"\]\s*\{\s*--tier-color:\s*var\(--profit\)/);
   assert.doesNotMatch(style, /data-risk-filter="LOWSEC"/);
   assert.doesNotMatch(style, /data-risk-filter="WORMHOLE"/);
   assert.match(style, /\.risk-tier-filter\s+\.tier-icon\s*\{[\s\S]*color:\s*var\(--tier-color\)/);

@@ -9,7 +9,6 @@
 
 :root {
   --space-highsec: #3b82f6;
-  --space-nullsec: #ef4444;
   --detail-cols: 1.25fr 1fr 1fr 1.45fr 1fr;
 }
 
@@ -128,11 +127,8 @@ h1 {
   white-space: nowrap;
 }
 
-.staleness-chip[data-tone="good"] {
-  border-color: color-mix(in srgb, var(--success) 42%, var(--line));
-  color: var(--success);
-}
-
+/* A chip with nothing wrong (data-tone="good") keeps the plain chip style: colour marks a
+   problem. */
 .staleness-chip[data-tone="bad"] {
   border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
   color: var(--danger);
@@ -452,8 +448,9 @@ select {
   --tier-color: var(--space-highsec);
 }
 
+/* "All" is the default and restricts nothing, so it is not drawn in the danger colour. */
 .risk-tier-filter button[data-risk-filter="NULLSEC"] {
-  --tier-color: var(--space-nullsec);
+  --tier-color: var(--profit);
 }
 
 .tier-icon {
@@ -1899,12 +1896,14 @@ th:nth-child(3) .sort-header {
   font-weight: 650;
 }
 
+/* What an offer costs is plain text; colour is kept for what it returns (ISK/LP, ISK/hr,
+   ROI). */
 .value-cost {
-  color: var(--warning);
+  color: var(--text);
 }
 
 .value-lp {
-  color: var(--focus);
+  color: var(--text);
 }
 
 .value-volume {
@@ -2308,6 +2307,18 @@ li {
 .flag.strong {
   border-color: var(--danger);
   color: var(--danger);
+}
+
+/* An access-risk chip says where the store is and sits on most rows of the default list.
+   It keeps its tier's hue at low strength, so the data warnings beside it stand out. */
+.flag.risk.warn {
+  border-color: color-mix(in srgb, var(--warning) 30%, var(--line));
+  color: color-mix(in srgb, var(--warning) 50%, var(--muted));
+}
+
+.flag.risk.strong {
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--line));
+  color: color-mix(in srgb, var(--danger) 50%, var(--muted));
 }
 
 .flag-wrap {
