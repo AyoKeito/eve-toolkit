@@ -2,7 +2,9 @@ import { fillTheta } from "./fill.js";
 import {
   DEFAULT_LP_PER_HOUR,
   iskPerHour,
+  saleSideForBasis,
   sellableLpPerDay,
+  sideVolumeShare,
   type Basis,
   type OfferCalc,
   type OfferQuery,
@@ -41,6 +43,31 @@ export function basisSortExpr(basis: Basis): string {
           WHEN calc.isk_per_lp_patient IS NULL THEN calc.isk_per_lp_instant
           WHEN calc.isk_per_lp_instant >= calc.isk_per_lp_patient THEN calc.isk_per_lp_instant
           ELSE calc.isk_per_lp_patient
+        END
+      `;
+  }
+}
+
+/**
+ * SQL expression for the share of the primary output's daily volume the basis ratio's way of
+ * selling can take: offer-types sideVolumeShare(saleSideForBasis(...)) over the persisted row.
+ * calc.sell_order_share is the measured sell-order share, NULL when it is not measured.
+ */
+function volumeShareSortExpr(basis: Basis): string {
+  const sellOrders = `COALESCE(calc.sell_order_share, ${fillTheta})`;
+  const buyOrders = `(1 - ${sellOrders})`;
+  switch (basis) {
+    case "instantSell":
+      return buyOrders;
+    case "patientSell":
+      return sellOrders;
+    case "best":
+      return `
+        CASE
+          WHEN calc.isk_per_lp_instant IS NULL THEN ${sellOrders}
+          WHEN calc.isk_per_lp_patient IS NULL THEN ${buyOrders}
+          WHEN calc.isk_per_lp_instant >= calc.isk_per_lp_patient THEN ${buyOrders}
+          ELSE ${sellOrders}
         END
       `;
   }
@@ -88,11 +115,11 @@ export function sortExpr(sortBy: SortBy, basis: Basis): string {
       return roiSortExpr(basis);
     case "iskPerHour":
       // offer-types iskPerHour in SQL: the basis ratio times the lower of the LP/hour rate
-      // (@lpPerHour, bound with sortBindings) and the LP a day the market takes
-      // (sellableLpPerDay; MIN is NULL when days_of_supply is). A contract-priced row, a row
-      // without the ratio and a row without volume history have no hourly rate; NULL sorts
-      // them last via the `(expr) IS NULL ASC` prefix in the ORDER BY.
-      return `CASE WHEN calc.contract_priced=1 THEN NULL ELSE (${basisSortExpr(basis)}) * MIN(@lpPerHour, o.lp_cost * ${fillTheta} / calc.days_of_supply) END`;
+      // (@lpPerHour, bound with sortBindings) and the LP a day the ratio's side of the market
+      // takes (sellableLpPerDay at volumeShareSortExpr; MIN is NULL when days_of_supply is). A
+      // contract-priced row, a row without the ratio and a row without volume history have no
+      // hourly rate; NULL sorts them last via the `(expr) IS NULL ASC` prefix in the ORDER BY.
+      return `CASE WHEN calc.contract_priced=1 THEN NULL ELSE (${basisSortExpr(basis)}) * MIN(@lpPerHour, o.lp_cost * (${volumeShareSortExpr(basis)}) / calc.days_of_supply) END`;
     case "volume":
       return "calc.avg_daily_volume_28d";
     case "daysOfSupply":
@@ -185,7 +212,16 @@ export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis, lpPerHou
     case "iskPerHour":
       // Computed at the rate the list is ordered at, not read from row.isk_per_hour: that is
       // null on a row computed without a rate, and the SQL side always has one (sortBindings).
-      return iskPerHour(row.isk_per_lp, lpPerHour, row.contract_priced, sellableLpPerDay(row.lp_cost, row.days_of_supply));
+      return iskPerHour(
+        row.isk_per_lp,
+        lpPerHour,
+        row.contract_priced,
+        sellableLpPerDay(
+          row.lp_cost,
+          row.days_of_supply,
+          sideVolumeShare(saleSideForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis), row.sell_order_share)
+        )
+      );
     case "volume":
       return row.avg_daily_volume_28d;
     case "daysOfSupply":

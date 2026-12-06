@@ -40,6 +40,10 @@ export interface OfferRow {
   /** LP a day whose primary output the market takes; null without 28-day volume. Absent on a
    * body from before the server sent it. */
   sellable_lp_per_day?: number | null;
+  /** Measured share of the primary output's daily volume bought from sell orders; null when assumed half. */
+  sell_order_share?: number | null;
+  /** Share of the daily volume the row's way of selling can take (behind sellable_lp_per_day). */
+  sellable_volume_share?: number | null;
   contract_priced?: boolean;
   cargo_m3?: number;
   days_of_supply?: number;

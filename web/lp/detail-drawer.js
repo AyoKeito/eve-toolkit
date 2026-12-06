@@ -148,9 +148,15 @@ export function fillEstimateTitle(row) {
   }
   const volume = row?.avg_daily_volume_28d;
   if (!isNoValue(volume)) {
-    const rate = volume / 2;
+    // sell_order_share is the measured share of the volume bought from sell orders; a row
+    // without one was estimated at half (server/src/calc/fill.ts fillTheta).
+    const measured = !isNoValue(row?.sell_order_share);
+    const rate = volume * (measured ? row.sell_order_share : 0.5);
     const rateLabel = rate >= 10 ? numericFormat.format(Math.round(rate)) : ratioFormat.format(rate);
-    parts.push(`About ${rateLabel} a day are bought from sell orders (half the 28-day average daily volume).`);
+    const share = measured
+      ? `${Math.round(row.sell_order_share * 100)}% of the 28-day average daily volume, measured from trade prices`
+      : "assumed half of the 28-day average daily volume";
+    parts.push(`About ${rateLabel} a day are bought from sell orders (${share}).`);
   }
   const dayLabel = days < 10 ? ratioFormat.format(days) : numericFormat.format(Math.round(days));
   parts.push(`That gives ${dayLabel} days for those and your own units.`);

@@ -1005,7 +1005,11 @@ test("ISK/hour column blanks rows without an hourly rate and marks capped figure
   assert.match(appJs, /cells\.iskHour\.title = iskPerHourTitle\(row, hourState, lpPerHour\);/);
   assert.match(appJs, /no sustainable hourly rate exists/i);
   assert.match(appJs, /No hourly rate: the output has no market volume in the last 28 days\./);
-  assert.match(appJs, /Capped by sales\. The market takes the output of about \$\{isk\(row\.sellable_lp_per_day\)\} LP a day/);
+  assert.match(appJs, /Capped by sales\. The market takes the output of about \$\{isk\(row\.sellable_lp_per_day\)\} LP a day \(\$\{share\}\), less than one hour at/);
+  // The share behind that LP a day: measured from trade prices when the row carries one, half otherwise.
+  assert.match(appJs, /isNoValue\(row\.sell_order_share\) \|\| isNoValue\(row\.sellable_volume_share\)\s+\? "assumed half of the 28-day daily volume"/);
+  assert.match(appJs, /`\$\{Math\.round\(row\.sellable_volume_share \* 100\)\}% of the 28-day daily volume, measured from trade prices`/);
+  assert.doesNotMatch(appJs, /half the 28-day daily volume/);
   // A capped figure is grey on the desktop table and labelled on a phone card, which has no tooltip.
   assert.match(appJs, /if \(hourState === "capped"\) \{\s*cells\.iskHour\.classList\.add\("is-capped"\);[\s\S]{0,120}cells\.iskHour\.dataset\.label = "ISK\/hr \(sales cap\)";/);
   const style = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");

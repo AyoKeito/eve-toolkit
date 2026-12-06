@@ -11,6 +11,7 @@ import {
   estimateDaysToFill,
   expectedRelists,
   relistDiscount,
+  sellOrderShareOrPrior,
   type FillEstimate
 } from "./fill.js";
 import {
@@ -29,6 +30,8 @@ import {
   iskPerHour,
   sellableLpPerDay,
   ratioForBasis,
+  saleSideForBasis,
+  sideVolumeShare,
   storeOption,
   valuationBasis,
   type Basis,
@@ -89,6 +92,11 @@ export interface HistoryRow {
   max_price_28d: number | null;
   days: number;
   updated_at: string | null;
+  /** Measured share of the 28-day volume bought from sell orders; null when not measured
+   * (fetchers/esi-history.ts measureSellOrderShare). */
+  sell_order_share_28d: number | null;
+  /** Days of the window the share was measured over. */
+  sell_share_days: number;
 }
 
 interface RatioStatements {
@@ -460,6 +468,7 @@ function lineQualityFlags(db: Db, line: BreakdownLine, label: string, memo: Offe
     sellTopQtyShare: price?.sell_top_qty_share ?? null,
     sellMinAtJita44: price?.sell_min_at_jita_44 === 1,
     queueAheadQty: sellBook.queueAheadQty,
+    sellOrderShare: history?.sell_order_share_28d ?? null,
     hasSellOrders: sellBook.hasSellOrders
   }).map((flag) => ({ ...flag, message: `${label} ${line.name}: ${flag.message}` }));
 }
@@ -1052,12 +1061,21 @@ export function calculateOffer(
   const primaryPatient = patientTargets[0];
   const primaryHistory = primaryTarget ? getHistory(db, primaryTarget.type_id, memo) : null;
   const avgDailyVolume = primaryHistory?.avg_daily_volume_28d ?? null;
+  // How much of that volume is bought from sell orders: measured from the output's trade prices,
+  // or null when it is not, and the estimates below then assume half.
+  const sellOrderShare = primaryHistory?.sell_order_share_28d ?? null;
   // The listing goes up at the cheapest ask, so the queue ahead of it is what is already listed
   // at that price. With no ask there is nothing to queue behind and no listing price.
   const listPrice = primaryPatient?.walk.avg_price ?? null;
   const fill: FillEstimate =
     primaryPatient && listPrice !== null
-      ? estimateDaysToFill(getBook(db, primaryPatient.type_id, "sell", memo), listPrice, primaryPatient.quantity, avgDailyVolume)
+      ? estimateDaysToFill(
+          getBook(db, primaryPatient.type_id, "sell", memo),
+          listPrice,
+          primaryPatient.quantity,
+          avgDailyVolume,
+          sellOrderShareOrPrior(sellOrderShare)
+        )
       : emptyFillEstimate;
 
   const marketValuePatient = listedValue - contractValuePatient;
@@ -1159,10 +1177,12 @@ export function calculateOffer(
 
   const cargo = targets.reduce((sum, target) => sum + getPackagedVolume(db, target.type_id, memo) * target.quantity, 0);
   const daysOfSupply = primaryTarget && avgDailyVolume && avgDailyVolume > 0 ? primaryTarget.quantity / avgDailyVolume : null;
-  const lpPerDay = sellableLpPerDay(lpCost, daysOfSupply);
   const instantRatio = lpCost > 0 && netInstant !== null ? netInstant / lpCost : null;
   const patientRatio = lpCost > 0 && netPatient !== null ? netPatient / lpCost : null;
   const selectedRatio = ratioForBasis(instantRatio, patientRatio, valuationBasis(query));
+  // The ISK/hour cap counts the volume of the side the selected ratio sells on.
+  const volumeShare = sideVolumeShare(saleSideForBasis(instantRatio, patientRatio, valuationBasis(query)), sellOrderShare);
+  const lpPerDay = sellableLpPerDay(lpCost, daysOfSupply, volumeShare);
   const isVanity = offerHasVanityTarget(db, products, targets, memo);
 
   // (sell) rows flip the BPC to a direct contract sale: the only ISK "capital" is
@@ -1228,6 +1248,7 @@ export function calculateOffer(
     days_to_fill: fill.daysToFill,
     fill_queue_ahead: primaryPatient ? fill.queueAhead : null,
     avg_daily_volume_28d: avgDailyVolume,
+    sell_order_share: sellOrderShare,
     cargo_m3: cargo,
     contract_priced: contractPricedRow,
     // Contract-priced rows: isk_per_lp is a real marginal rate, but no hourly
@@ -1235,6 +1256,7 @@ export function calculateOffer(
     // No rate on this path (persist/compute) yields null, matching the old
     // `query.lpPerHour &&` truthiness (undefined/0 rate → null). The other rows count at
     // most the LP a day whose output the market takes (lpPerDay).
+    sellable_volume_share: volumeShare,
     sellable_lp_per_day: lpPerDay,
     isk_per_hour: iskPerHour(selectedRatio, query.lpPerHour ?? 0, contractPricedRow, lpPerDay),
     fees,

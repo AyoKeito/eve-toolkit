@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
+import { sellOrderShareMax, sellOrderShareMin } from "./calc/fill.js";
 import { dataDir, loadConfig } from "./config.js";
 import { seedComputeStatusFromCalc } from "./lib/compute-status.js";
 import { errorMessage } from "./lib/parse.js";
@@ -62,6 +63,10 @@ const calcColumnDefs: CalcColumn[] = [
   { name: "days_to_fill", definition: "REAL" },
   { name: "avg_daily_volume_28d", definition: "REAL" },
   { name: "cargo_m3", definition: "REAL" },
+  // The primary output's measured sell-order share (history.sell_order_share_28d) the row was
+  // computed with; NULL when it is not measured and the row used the 0.5 prior (calc/fill.ts).
+  // The ISK/hour sort reads it (calc/offer-sort.ts).
+  { name: "sell_order_share", definition: "REAL" },
   // Hash of every column above (calc/offer-persist.ts rowContentHash): a recompute rewrites only
   // the rows whose hash changed. NULL on rows written before the column existed, so the first run
   // after the upgrade rewrites every row once.
@@ -70,6 +75,17 @@ const calcColumnDefs: CalcColumn[] = [
   // value leaves it; the time of the last compute is kv compute_status (lib/compute-status.ts).
   { name: "computed_at", definition: "TEXT NOT NULL", base: true }
 ];
+
+/**
+ * history.sell_order_share_28d: NULL while the share is not measured, otherwise inside the bounds
+ * the measurement clamps to (fetchers/esi-history.ts measureSellOrderShare). The fill estimate
+ * divides by it, so a value outside them is refused at the write.
+ */
+const sellOrderShareColumnDef =
+  `REAL CHECK (sell_order_share_28d IS NULL OR ` +
+  `(sell_order_share_28d >= ${sellOrderShareMin} AND sell_order_share_28d <= ${sellOrderShareMax}))`;
+/** history.sell_share_days: the days of the 28-day window the share was measured over. */
+const sellShareDaysColumnDef = "INTEGER NOT NULL DEFAULT 0";
 
 /** Names of all `calc` columns, in DDL order. Exported for schema tests. */
 export const calcColumnNames: readonly string[] = calcColumnDefs.map((column) => column.name);
@@ -330,8 +346,25 @@ export function migrate(db: Db): void {
       max_price_28d REAL,
       days INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT,
+      sell_order_share_28d ${sellOrderShareColumnDef},
+      sell_share_days ${sellShareDaysColumnDef},
       FOREIGN KEY(type_id) REFERENCES types(type_id)
     );
+
+    -- One row per UTC day and type with an LP-offer role: the sums and counts of the cheapest
+    -- sell price and the highest buy price over that day's price fetches (lib/price-days.ts).
+    -- The history fetcher reads a day's mean prices to tell which side of the market that day's
+    -- trades were on, and deletes the days it no longer reads. The day comes first in the key so
+    -- one day's rows sit together: a price run rewrites today's rows only.
+    CREATE TABLE IF NOT EXISTS price_days(
+      day TEXT NOT NULL,
+      type_id INTEGER NOT NULL,
+      sell_min_sum REAL NOT NULL DEFAULT 0,
+      sell_min_samples INTEGER NOT NULL DEFAULT 0,
+      buy_max_sum REAL NOT NULL DEFAULT 0,
+      buy_max_samples INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(day, type_id)
+    ) WITHOUT ROWID;
 
     -- Public contracts (ESI), one row per contract ever seen; gone_at marks contracts
     -- that vanished from the region listing. Items are immutable once fetched.
@@ -699,6 +732,8 @@ export function migrate(db: Db): void {
   ensureColumn(db, "systems", "constellation_id", "INTEGER");
   ensureColumn(db, "esi_cache", "headers_json", "TEXT");
   ensureColumn(db, "fetcher_status", "last_warning_msg", "TEXT");
+  ensureColumn(db, "history", "sell_order_share_28d", sellOrderShareColumnDef);
+  ensureColumn(db, "history", "sell_share_days", sellShareDaysColumnDef);
   ensureColumn(db, "missions", "space_risk", "TEXT");
   ensureColumn(db, "missions", "objective_notes", "TEXT");
   ensureColumn(db, "contracts", "fit_hash", "TEXT");

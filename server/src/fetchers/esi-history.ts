@@ -1,7 +1,9 @@
+import { sellOrderShareMax, sellOrderShareMin } from "../calc/fill.js";
 import type { Db } from "../db.js";
 import { nowIso } from "../db.js";
 import { isEsiClientError, createEsiClient } from "../lib/esi.js";
 import { runFetcher, settleEmptyBodySkips } from "../lib/fetcher.js";
+import { PRICE_DAYS_KEPT, prunePriceDays, readPriceDays, type PriceDay } from "../lib/price-days.js";
 import { median } from "../lib/stats.js";
 import { referencedTypeIds } from "./esi-prices.js";
 
@@ -88,6 +90,77 @@ export function summarizeHistory(history: HistoryDay[], windowEnd: string): Hist
   };
 }
 
+/** The 28 UTC days of the window ending at `windowEnd`, oldest first. */
+export function historyWindowDays(windowEnd: string): string[] {
+  return Array.from({ length: HISTORY_WINDOW_DAYS }, (_, index) => isoDateDaysBefore(windowEnd, HISTORY_WINDOW_DAYS - 1 - index));
+}
+
+/**
+ * A day counts toward the sell-order share only when its recorded sell price is at least this
+ * far above its recorded buy price, as a fraction of the sell price. Below that the day's price
+ * movement is as large as the gap, and where the average sits between the two says nothing:
+ * Tritanium's gap was 3.6% on 2026-12-06 and its daily trade range 2% to 5%. On a production
+ * copy that day 1,304 of the 1,614 LP-store outputs with volume had a gap of 10% or more.
+ */
+export const SELL_SHARE_MIN_SPREAD = 0.1;
+/**
+ * Days that have to count before a share is stored. With fewer the type keeps the 0.5 prior
+ * (calc/fill.ts fillTheta): a type that trades on fewer than 7 days of the 28, or has fewer than
+ * 7 days of recorded prices, is not measured.
+ */
+export const SELL_SHARE_MIN_DAYS = 7;
+
+export interface SellOrderShare {
+  /**
+   * The share of the counted days' units that were bought from sell orders, kept inside
+   * [sellOrderShareMin, sellOrderShareMax]. Null when fewer than SELL_SHARE_MIN_DAYS days count.
+   */
+  share: number | null;
+  /** How many days of the window count. */
+  days: number;
+}
+
+/**
+ * How much of a type's traded volume was bought from sell orders, over the 28 UTC days ending at
+ * `windowEnd`. ESI's history gives one average price a day and no split by side, but a trade
+ * executes at the price of the order that was already standing: buy orders stand at or below the
+ * buy price and sell orders at or above the sell price. So where a day's average trade price sits
+ * between that day's recorded buy and sell price (`priceDays`, lib/price-days.ts) is the share of
+ * its units bought from sell orders: at the buy price none, at the sell price all, and an average
+ * outside the two counts as the nearer end. Days are weighted by units.
+ *
+ * A day counts when it traded and has both prices recorded at least SELL_SHARE_MIN_SPREAD apart.
+ * The day's own highest and lowest trade price are not used as the two ends: on a third of
+ * item-days they are one price, a single odd trade moves them, and when every trade is on one
+ * side they are both on that side (production copy, 28 days to 2026-12-05: where every trade of
+ * a day was above the midpoint of buy and sell, the highest/lowest form answered 0.50 at the
+ * median).
+ */
+export function measureSellOrderShare(
+  history: readonly HistoryDay[],
+  priceDays: ReadonlyMap<string, PriceDay>,
+  windowEnd: string
+): SellOrderShare {
+  const windowStart = isoDateDaysBefore(windowEnd, HISTORY_WINDOW_DAYS - 1);
+  let units = 0;
+  let unitsFromSellOrders = 0;
+  let days = 0;
+  for (const day of history) {
+    if (day.date < windowStart || day.date > windowEnd) continue;
+    if (!(day.volume > 0) || !(day.average > 0)) continue;
+    const prices = priceDays.get(day.date);
+    if (!prices || prices.sellMin === null || prices.buyMax === null) continue;
+    const { sellMin, buyMax } = prices;
+    if (!(buyMax > 0) || !(sellMin - buyMax >= SELL_SHARE_MIN_SPREAD * sellMin)) continue;
+    const dayShare = Math.min(1, Math.max(0, (day.average - buyMax) / (sellMin - buyMax)));
+    units += day.volume;
+    unitsFromSellOrders += day.volume * dayShare;
+    days += 1;
+  }
+  if (days < SELL_SHARE_MIN_DAYS) return { share: null, days };
+  return { share: Math.min(sellOrderShareMax, Math.max(sellOrderShareMin, unitsFromSellOrders / units)), days };
+}
+
 /**
  * Up to `count` of `typeIds` whose stored history traded on at least 27 of the 28 days of its
  * window, highest avg_daily_volume_28d first: the types resolveHistoryWindowEnd probes. One missing
@@ -172,14 +245,19 @@ export async function fetchHistory(db: Db, limit?: number, options: FetchHistory
   const esi = createEsiClient(db);
   const typeIds = referencedTypeIds(db).slice(0, limit ?? Number.POSITIVE_INFINITY);
   const upsert = db.prepare(`
-    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO history(
+      type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at,
+      sell_order_share_28d, sell_share_days
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(type_id) DO UPDATE SET
       avg_daily_volume_28d=excluded.avg_daily_volume_28d,
       median_price_28d=excluded.median_price_28d,
       max_price_28d=excluded.max_price_28d,
       days=excluded.days,
-      updated_at=excluded.updated_at
+      updated_at=excluded.updated_at,
+      sell_order_share_28d=excluded.sell_order_share_28d,
+      sell_share_days=excluded.sell_share_days
   `);
   /** One type's history; undefined when ESI does not know the type (400/404). */
   const requestHistory: HistoryRequest = async (typeId) => {
@@ -244,6 +322,8 @@ export async function fetchHistory(db: Db, limit?: number, options: FetchHistory
       );
     }
 
+    const windowDays = historyWindowDays(window.windowEnd);
+    let measuredShares = 0;
     const emptyBodyTypeIds: number[] = [];
     for (const typeId of typeIds) {
       const history = await requestHistory(typeId);
@@ -257,10 +337,34 @@ export async function fetchHistory(db: Db, limit?: number, options: FetchHistory
       // Recomputed on every run, also when the body came from esi_cache or is unchanged:
       // the window moves every day even when the records do not.
       const summary = summarizeHistory(history, window.windowEnd);
-      upsert.run(typeId, summary.avgDailyVolume28d, summary.medianPrice28d, summary.maxPrice28d, summary.days, nowTs);
+      const sellShare = measureSellOrderShare(history, readPriceDays(db, typeId, windowDays), window.windowEnd);
+      if (sellShare.share !== null) measuredShares += 1;
+      upsert.run(
+        typeId,
+        summary.avgDailyVolume28d,
+        summary.medianPrice28d,
+        summary.maxPrice28d,
+        summary.days,
+        nowTs,
+        sellShare.share,
+        sellShare.days
+      );
       run.committed();
       count += 1;
     }
+    // Prices from before the days a window can still reach are never read again.
+    const prunedPriceDays = prunePriceDays(db, isoDateDaysBefore(window.windowEnd, PRICE_DAYS_KEPT - 1));
+    console.log(
+      JSON.stringify({
+        component: "fetcher",
+        fetcher: "esi-history",
+        event: "sell_order_shares",
+        window_end: window.windowEnd,
+        types: count,
+        measured: measuredShares,
+        pruned_price_day_rows: prunedPriceDays
+      })
+    );
     settleEmptyBodySkips(run, "market history types", typeIds.length, emptyBodyTypeIds);
     return count;
   });

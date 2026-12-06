@@ -1187,6 +1187,64 @@ test("v16 bodies that count LP the market cannot take in ISK/hour are not served
   db.close();
 });
 
+test("v17 bodies that give either side half of the volume are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // What the last v17 compute materialized: the probe's fill time and its LP a day at half of
+  // 436.57 units a day, and neither sell_order_share nor sellable_volume_share, which the page
+  // reads to say whether a rate was measured or assumed.
+  const v17Etag = `W/"gen-${generation}-v17"`;
+  const insert = db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `);
+  const v17Body = Buffer.from(
+    JSON.stringify({
+      rows: [
+        {
+          offer_name: "Surgical Warp Disrupt Probe",
+          lp_cost: 150,
+          isk_per_lp: 35426.33,
+          isk_per_lp_patient: 35426.33,
+          avg_daily_volume_28d: 436.57,
+          days_to_fill: 1.93,
+          sellable_lp_per_day: 327.4275,
+          isk_per_hour: 11_599_594
+        }
+      ]
+    })
+  );
+  const lists: Array<[string, OfferQuery]> = [
+    ["/api/offers/top", {}],
+    ["/api/offers/top?sortBy=iskPerHour", { sortBy: "iskPerHour" }]
+  ];
+  for (const [, query] of lists) {
+    const key = responseCacheKey("/api/offers/top", canonicalOfferQuery(query));
+    insert.run(key, generation, v17Body, v17Etag);
+    assert.equal(readMaterializedResponse(db, key), null);
+  }
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v17"$/);
+  assert.match(computeGenerationEtag(generation), /-v18"$/);
+
+  // A browser revalidating a v17 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  for (const [url, query] of lists) {
+    const listEtag = responseEtag(generation, offerListEtagInput(responseCacheKey("/api/offers/top", canonicalOfferQuery(query)), {}));
+    const v17ListEtag = listEtag.replace(/-v\d+-/, "-v17-");
+    assert.notEqual(v17ListEtag, listEtag);
+    const response = await app.inject({ url, headers: { "if-none-match": v17ListEtag } });
+    assert.equal(response.statusCode, 200, `${url}: a browser holding the v17 body gets the new one`);
+    assert.equal(response.headers.etag, listEtag);
+    assert.deepEqual(response.json(), { rows: [] });
+  }
+
+  await app.close();
+  db.close();
+});
+
 test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");

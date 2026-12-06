@@ -10,7 +10,14 @@ import { listOfferCalcs } from "../calc/offer-list.js";
 import type { MarketSnapshot } from "../calc/market-snapshot.js";
 import { SELL_VARIANT_OFFSET, stationNameLookup, summarizeOfferCalc } from "../calc/offer-calc.js";
 // Value imports from the leaf modules (not the ratio.js barrel — see note above).
-import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis, sellableLpPerDay } from "../calc/offer-types.js";
+import {
+  DEFAULT_LP_PER_HOUR,
+  iskPerHour,
+  ratioForBasis,
+  saleSideForBasis,
+  sellableLpPerDay,
+  sideVolumeShare
+} from "../calc/offer-types.js";
 import { offerOrderBySql, sortBindings } from "../calc/offer-sort.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "../calc/risk.js";
 import { namesGroupBefore, uniqueStoreOptionsByCorpId } from "./offer-grouping.js";
@@ -59,6 +66,8 @@ type SummaryCacheRow = {
   avg_daily_volume_28d: number | null;
   days_of_supply: number | null;
   days_to_fill: number | null;
+  /** Measured sell-order share of the primary output; null when it is not measured. */
+  sell_order_share: number | null;
   cargo_m3: number | null;
   flags_json: string;
 };
@@ -206,7 +215,8 @@ export function offerRowsToCsv(rows: OfferSummary[]): string {
 function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSummary {
   const flags = currentFlags(row);
   const selectedRatio = ratioForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis);
-  const lpPerDay = sellableLpPerDay(row.lp_cost, row.days_of_supply);
+  const volumeShare = sideVolumeShare(saleSideForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis), row.sell_order_share);
+  const lpPerDay = sellableLpPerDay(row.lp_cost, row.days_of_supply, volumeShare);
   return {
     rank: undefined,
     offer_id: row.offer_id,
@@ -250,8 +260,10 @@ function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSumm
     days_to_fill: row.days_to_fill,
     fill_queue_ahead: null,
     avg_daily_volume_28d: row.avg_daily_volume_28d,
+    sell_order_share: row.sell_order_share,
     cargo_m3: row.cargo_m3 ?? 0,
     contract_priced: false,
+    sellable_volume_share: volumeShare,
     sellable_lp_per_day: lpPerDay,
     isk_per_hour: iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, false, lpPerDay),
     flags,
@@ -347,6 +359,7 @@ function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): Summar
       calc.avg_daily_volume_28d,
       calc.days_of_supply,
       calc.days_to_fill,
+      calc.sell_order_share,
       calc.cargo_m3,
       calc.flags_json
     FROM calc
@@ -389,9 +402,15 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
     parsed.isk_per_lp = selectedRatio;
     parsed.isk_per_lp_instant = head.isk_per_lp_instant;
     parsed.isk_per_lp_patient = head.isk_per_lp_patient;
-    // From the LP cost and days of supply the ORDER BY read, so the ISK/hour figures and the
-    // ISK/hour order agree whatever the stored summary holds.
-    parsed.sellable_lp_per_day = sellableLpPerDay(head.lp_cost, head.days_of_supply);
+    // From the LP cost, days of supply and sell-order share the ORDER BY read, for the side the
+    // basis ratio sells on, so the ISK/hour figures and the ISK/hour order agree whatever the
+    // stored summary holds (it was computed on the best basis).
+    parsed.sell_order_share = head.sell_order_share;
+    parsed.sellable_volume_share = sideVolumeShare(
+      saleSideForBasis(head.isk_per_lp_instant, head.isk_per_lp_patient, basis),
+      head.sell_order_share
+    );
+    parsed.sellable_lp_per_day = sellableLpPerDay(head.lp_cost, head.days_of_supply, parsed.sellable_volume_share);
     parsed.isk_per_hour = iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, parsed.contract_priced, parsed.sellable_lp_per_day);
     parsed.risk_tier = normalizeRiskTier(parsed.risk_tier as RiskTier) as OfferSummary["risk_tier"];
     const storeOptions = uniqueStoreOptions(stores);

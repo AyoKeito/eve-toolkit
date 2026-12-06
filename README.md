@@ -560,8 +560,14 @@ Buy-order sales, required inputs and build materials walk
 the saved top 50 orders per type and side; a leg those orders do not cover gets the strong
 `INSUFFICIENT_DEPTH` flag. A sell-order listing walks nothing: every unit is valued at the cheapest
 ask, so it never raises that flag. Every row carries a queue-aware estimated fill time
-(`days_to_fill`: the units already listed at the cheapest ask plus the listed quantity, against half
-the daily volume); the opt-in realistic-patient mode discounts sell-order valuations by fill time
+(`days_to_fill`: the units already listed at the cheapest ask plus the listed quantity, against the
+share of the daily volume bought from sell orders). That share is measured per item from trade
+prices: the price fetchers add a sample of each offer type's buy and sell price to `price_days`
+every run, and the daily history run reads where each day's average trade price sits between that
+day's mean buy and sell price (`measureSellOrderShare` in `server/src/fetchers/esi-history.ts`).
+An item with fewer than 7 usable days in the 28-day window keeps the 0.5 prior. The ISK/hour cap
+uses the same share for a sell-order listing and the rest of the volume for a sale into buy orders.
+The opt-in realistic-patient mode discounts sell-order valuations by fill time
 and relist fees. The quality flags are defined on the methodology page (`web/lp/about.html`).
 
 The methodology page is layered for players: each section opens with a one or two sentence summary,

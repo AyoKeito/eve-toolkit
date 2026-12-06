@@ -1,4 +1,4 @@
-import { queueFillDays } from "./fill.js";
+import { queueFillDays, sellOrderShareOrPrior } from "./fill.js";
 
 export type FlagSeverity = "warn" | "strong";
 
@@ -45,10 +45,15 @@ export interface FlagInputs {
   /**
    * Sell-book units listed at or below the output's listing price, the cheapest
    * ask. Set only for the output leg, where SLOW_FILL becomes queue-aware: the
-   * queue plus the own quantity fills at the sell-side share (theta) of daily
-   * volume. Cost legs leave it unset and keep the plain quantity-vs-volume rule.
+   * queue plus the own quantity fills at the sell-order share of daily volume
+   * (sellOrderShare). Cost legs leave it unset and keep the plain quantity-vs-volume rule.
    */
   queueAheadQty?: number | null;
+  /**
+   * The measured share of the leg's daily volume bought from sell orders, read by the
+   * queue-aware SLOW_FILL. Unset or null means not measured: half (fill.ts fillTheta).
+   */
+  sellOrderShare?: number | null;
   /**
    * False when the leg has no market sell order for the sell-order rules to describe. offer-calc
    * sets it for two legs:
@@ -91,7 +96,7 @@ export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
 
   const queueAware = typeof inputs.queueAheadQty === "number" && Number.isFinite(inputs.queueAheadQty);
   const fillDays = queueAware
-    ? queueFillDays(inputs.queueAheadQty as number, inputs.productQty, avgVolume)
+    ? queueFillDays(inputs.queueAheadQty as number, inputs.productQty, avgVolume, sellOrderShareOrPrior(inputs.sellOrderShare))
     : avgVolume > 0
       ? inputs.productQty / avgVolume
       : null;

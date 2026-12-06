@@ -1,5 +1,5 @@
 import type { feeRates, FeeParams } from "./fees.js";
-import { fillTheta } from "./fill.js";
+import { sellOrderShareOrPrior } from "./fill.js";
 import type { ListingValue, WalkResult } from "./depth.js";
 import type { QualityFlag } from "./flags.js";
 import type { RiskTier } from "./risk.js";
@@ -175,12 +175,20 @@ export interface OfferCalc {
   /** Sell-book units listed at or below the cheapest ask (the listing price) of the primary output. */
   fill_queue_ahead: number | null;
   avg_daily_volume_28d: number | null;
+  /** The share of the primary output's 28-day volume that was bought from sell orders, measured
+   * from its trade prices (history.sell_order_share_28d). Null when it is not measured: the fill
+   * estimate and the ISK/hour cap then assume half (fillTheta). */
+  sell_order_share: number | null;
   cargo_m3: number;
   /** True when any sales target is valued from contract asks. Such rows have no
    * sustainable sale velocity, so isk_per_hour stays null — extrapolating the
    * contract price by LP/hour would invent income the market cannot absorb. */
   contract_priced: boolean;
-  /** LP a day whose primary output one side of the market trades (sellableLpPerDay). Null
+  /** The share of the primary output's daily volume the row's way of selling can take
+   * (sideVolumeShare): sell_order_share for a sell-order listing, the rest for a sale into buy
+   * orders, half on either side when the share is not measured. */
+  sellable_volume_share: number;
+  /** LP a day whose primary output the row's side of the market trades (sellableLpPerDay). Null
    * without 28-day volume history for the primary output. */
   sellable_lp_per_day: number | null;
   /** The basis ratio times the LP an hour of play can sell: the LP/hour rate, or
@@ -319,17 +327,51 @@ export function ratioForBasis(instant: number | null, patient: number | null, ba
   }
 }
 
+/** The two ways a row's output is sold: into buy orders, or as a sell-order listing. */
+export type SaleSide = "instant" | "patient";
+
+/**
+ * The way of selling the basis ratio (ratioForBasis) comes from: its own side under a one-sided
+ * basis, and under best the side with the higher ratio, the buy-order sale on a tie. Null when
+ * the basis has no ratio. offer-sort volumeShareSortExpr spells the same choice in SQL.
+ */
+export function saleSideForBasis(instant: number | null, patient: number | null, basis: Basis): SaleSide | null {
+  switch (basis) {
+    case "instantSell":
+      return instant === null ? null : "instant";
+    case "patientSell":
+      return patient === null ? null : "patient";
+    case "best":
+      if (instant === null) return patient === null ? null : "patient";
+      if (patient === null) return "instant";
+      return instant >= patient ? "instant" : "patient";
+  }
+}
+
+/**
+ * The share of the primary output's daily volume one way of selling can take. A sell-order
+ * listing is bought by the trades that hit sell orders: `sellOrderShare`, the measured share, or
+ * half when it is not measured. A sale into buy orders gets the rest. With no side (no ratio, so
+ * no hourly rate either) it is the sell-order share.
+ */
+export function sideVolumeShare(side: SaleSide | null, sellOrderShare: number | null): number {
+  const sellOrders = sellOrderShareOrPrior(sellOrderShare);
+  return side === "instant" ? 1 - sellOrders : sellOrders;
+}
+
 /**
  * LP a day whose primary output one side of the market trades: the LP an offer costs per unit
- * of its primary output, times the share of that item's 28-day average daily volume one side
- * takes (fillTheta, the share the fill estimate gives sell orders). `daysOfSupply` is
- * OfferCalc.days_of_supply, the primary output quantity over the average daily volume, so the
- * run count cancels out. Null without volume history or without an LP cost. offer-sort sortExpr
- * spells the same value in SQL.
+ * of its primary output, times `volumeShare` of that item's 28-day average daily volume
+ * (sideVolumeShare). `daysOfSupply` is OfferCalc.days_of_supply, the primary output quantity
+ * over the average daily volume, so the run count cancels out. Null without volume history or
+ * without an LP cost. offer-sort sortExpr spells the same value in SQL.
  */
-export function sellableLpPerDay(lpCost: number, daysOfSupply: number | null): number | null {
+export function sellableLpPerDay(lpCost: number, daysOfSupply: number | null, volumeShare: number): number | null {
+  if (!(volumeShare > 0 && volumeShare <= 1)) {
+    throw new RangeError(`a share of daily volume must be above 0 and at most 1, got ${volumeShare}`);
+  }
   if (daysOfSupply === null || !(daysOfSupply > 0) || !(lpCost > 0)) return null;
-  return (lpCost * fillTheta) / daysOfSupply;
+  return (lpCost * volumeShare) / daysOfSupply;
 }
 
 /**

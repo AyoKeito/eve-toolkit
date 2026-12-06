@@ -698,8 +698,15 @@ function iskPerHourTitle(row, state, lpPerHour) {
       return "Sells via occasional public contracts; no sustainable hourly rate exists. ISK/LP is still a real one-off conversion rate.";
     case "noVolume":
       return "No hourly rate: the output has no market volume in the last 28 days.";
-    case "capped":
-      return `Capped by sales. The market takes the output of about ${isk(row.sellable_lp_per_day)} LP a day (half the 28-day daily volume), less than one hour at ${isk(lpPerHour)} LP/hour. This is what that day of sales pays.`;
+    case "capped": {
+      // sellable_volume_share is the share of the volume the row's way of selling can take. It
+      // comes from a measured sell-order share when the row has one, and is half otherwise.
+      const share =
+        isNoValue(row.sell_order_share) || isNoValue(row.sellable_volume_share)
+          ? "assumed half of the 28-day daily volume"
+          : `${Math.round(row.sellable_volume_share * 100)}% of the 28-day daily volume, measured from trade prices`;
+      return `Capped by sales. The market takes the output of about ${isk(row.sellable_lp_per_day)} LP a day (${share}), less than one hour at ${isk(lpPerHour)} LP/hour. This is what that day of sales pays.`;
+    }
     default:
       return "";
   }

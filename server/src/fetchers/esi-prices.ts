@@ -8,6 +8,7 @@ import { runFetcher, settleEmptyBodySkips, type FetcherRun } from "../lib/fetche
 import { mapWithConcurrency } from "../lib/concurrency.js";
 import { errorMessage } from "../lib/parse.js";
 import { prepareCached } from "../lib/prepare-cache.js";
+import { recordPriceDay, utcDayOf } from "../lib/price-days.js";
 import { chunk, sqlPlaceholders } from "../lib/sql.js";
 
 const jita44 = 60003760;
@@ -282,6 +283,9 @@ function writeOrdersForType(db: Db, typeId: number, orders: EsiOrder[], updatedA
       sell_min_at_jita_44=excluded.sell_min_at_jita_44,
       updated_at=excluded.updated_at
   `).run(typeId, sellMin, buyMax, sell.length, buy.length, sellTopQtyShare, sellMinAtJita44, updatedAt);
+  // One sample of the day's buy and sell price, for the sell-order share the history fetcher
+  // measures (lib/price-days.ts). In the caller's transaction, like the prices row.
+  recordPriceDay(db, typeId, utcDayOf(updatedAt), sellMin, buyMax);
 
   prepareCached(db, "DELETE FROM prices_book WHERE type_id=?").run(typeId);
   const insertBook = prepareCached(db, `

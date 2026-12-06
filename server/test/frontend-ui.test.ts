@@ -1992,7 +1992,20 @@ test("the drawer states the sell-order time as a rounded duration and keeps the 
   assert.equal(fillEstimateText(probe), "Sells in about 2 days as a sell order");
   assert.match(
     fillEstimateTitle(probe),
-    /^Estimate for a sell order of the primary output placed at the cheapest ask\. 321 units are already listed at or below that price and sell first\. About 218 a day are bought from sell orders \(half the 28-day average daily volume\)\. That gives 1[.,]93 days for those and your own units\.$/
+    /^Estimate for a sell order of the primary output placed at the cheapest ask\. 321 units are already listed at or below that price and sell first\. About 218 a day are bought from sell orders \(assumed half of the 28-day average daily volume\)\. That gives 1[.,]93 days for those and your own units\.$/
+  );
+  // The same row once its share is measured: 83.5% of the volume, and the days that gives.
+  const measuredProbe = { ...probe, sell_order_share: 0.835, days_to_fill: 1.16 };
+  assert.match(
+    fillEstimateTitle(measuredProbe),
+    /^Estimate for a sell order of the primary output placed at the cheapest ask\. 321 units are already listed at or below that price and sell first\. About 364 a day are bought from sell orders \(84% of the 28-day average daily volume, measured from trade prices\)\. That gives 1[.,]16 days for those and your own units\.$/
+  );
+  // A row from a server that sends no share (null or absent) reads as assumed.
+  assert.match(fillEstimateTitle({ ...probe, sell_order_share: null }), /About 218 a day are bought from sell orders \(assumed half of the 28-day average daily volume\)\./);
+  // A measured share at the lower bound keeps its decimals in the daily rate.
+  assert.match(
+    fillEstimateTitle({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 10, sell_order_share: 0.05 }),
+    /About 0[.,]5 a day are bought from sell orders \(5% of the 28-day average daily volume, measured from trade prices\)\./
   );
   // A slow item: the daily rate keeps its decimals instead of rounding to 0.
   assert.match(fillEstimateTitle({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5 }), /About 0[.,]25 a day are bought from sell orders/);

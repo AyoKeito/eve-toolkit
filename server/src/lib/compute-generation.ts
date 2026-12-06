@@ -58,7 +58,12 @@ import { prepareCached } from "./prepare-cache.js";
 // iskPerHour order follows that figure at the request's LP/hour rate. v16 bodies carry ratio x
 // rate on every row (1,062,790,000 ISK/hour for Surgical Warp Disrupt Probe, whose market takes
 // the output of 327 LP a day; production, 2026-12-06) and list iskPerHour in ratio order.
-const responsePayloadVersion = 17;
+// Bumped 17 -> 18: rows carry the measured sell-order share of their primary output
+// (sell_order_share, null when not measured) and the share of daily volume their way of selling
+// can take (sellable_volume_share). days_to_fill, the queue-aware SLOW_FILL and
+// sellable_lp_per_day use them where a v17 body used half the volume on either side, and the page
+// reads both fields to say whether a rate was measured or assumed.
+const responsePayloadVersion = 18;
 
 export interface ComputeDirtyMarker {
   seq: number;

@@ -217,6 +217,7 @@ const persistedColumns = [
   "days_to_fill",
   "avg_daily_volume_28d",
   "cargo_m3",
+  "sell_order_share",
   "content_hash",
   "computed_at"
 ] as const;
@@ -271,7 +272,8 @@ function calcRowContent(row: OfferCalc, stationName: StationNameLookup): CalcVal
     row.days_of_supply,
     row.days_to_fill,
     row.avg_daily_volume_28d,
-    row.cargo_m3
+    row.cargo_m3,
+    row.sell_order_share
   ];
 }
 

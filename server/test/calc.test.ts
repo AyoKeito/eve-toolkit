@@ -5,7 +5,7 @@ import { migrate } from "../src/db.js";
 import { effectiveRuns } from "../src/calc/budget.js";
 import { walkOrders } from "../src/calc/depth.js";
 import { feeRates } from "../src/calc/fees.js";
-import { estimateDaysToFill } from "../src/calc/fill.js";
+import { estimateDaysToFill, fillTheta } from "../src/calc/fill.js";
 import { countFlags, noSellOrdersFlag, qualityFlags, suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { leastRiskTier, riskAllowed, riskTierFromSecurity } from "../src/calc/risk.js";
@@ -510,21 +510,21 @@ test("days-to-fill estimator counts sell-book units at or below the list price",
   ];
 
   // listing at the front level: only its own depth queues ahead
-  const front = estimateDaysToFill(book, 100, 200, 1000);
+  const front = estimateDaysToFill(book, 100, 200, 1000, fillTheta);
   assert.equal(front.queueAhead, 300);
   assert.equal(front.daysToFill, (300 + 200) / (0.5 * 1000));
 
   // a list price between levels counts only levels at or below it
-  const between = estimateDaysToFill(book, 105, 400, 100);
+  const between = estimateDaysToFill(book, 105, 400, 100, fillTheta);
   assert.equal(between.queueAhead, 300);
 
   // listing at the second level queues behind both cheap levels, not the expensive tail
-  const walked = estimateDaysToFill(book, 110, 400, 100);
+  const walked = estimateDaysToFill(book, 110, 400, 100, fillTheta);
   assert.equal(walked.queueAhead, 500);
   assert.equal(walked.daysToFill, (500 + 400) / (0.5 * 100));
 
   // no market history -> queue is measured but days stay null
-  const noHistory = estimateDaysToFill(book, 100, 200, null);
+  const noHistory = estimateDaysToFill(book, 100, 200, null, fillTheta);
   assert.equal(noHistory.queueAhead, 300);
   assert.equal(noHistory.daysToFill, null);
 
@@ -533,7 +533,8 @@ test("days-to-fill estimator counts sell-book units at or below the list price",
     [{ price: 100, qty: Number.MAX_SAFE_INTEGER, location_id: null }],
     100,
     200,
-    1000
+    1000,
+    fillTheta
   );
   assert.equal(synthetic.queueAhead, 0);
   assert.equal(synthetic.daysToFill, (0 + 200) / (0.5 * 1000));

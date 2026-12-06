@@ -94,13 +94,13 @@ const byRatio = ["Surgical Probe", "Amulet Gamma", "Steel Plates"];
 const byHourAt30k = ["Amulet Gamma", "Steel Plates", "Surgical Probe"];
 
 test("sellableLpPerDay is the LP cost of the units one side of the market trades in a day", () => {
-  assertClose(sellableLpPerDay(150, 100 / 436.57), 327.4275, "150 LP for 100 units, 436.57 units a day");
+  assertClose(sellableLpPerDay(150, 100 / 436.57, 0.5), 327.4275, "150 LP for 100 units, 436.57 units a day");
   // Ten runs cost ten times the LP and hold ten times the units: the same LP a day.
-  assertClose(sellableLpPerDay(1_500, 1_000 / 436.57), 327.4275, "ten runs");
-  assert.equal(sellableLpPerDay(15_000, 1 / 52), 390_000);
-  assert.equal(sellableLpPerDay(150, null), null, "no volume history");
-  assert.equal(sellableLpPerDay(150, 0), null);
-  assert.equal(sellableLpPerDay(0, 1), null, "an offer that costs no LP");
+  assertClose(sellableLpPerDay(1_500, 1_000 / 436.57, 0.5), 327.4275, "ten runs");
+  assert.equal(sellableLpPerDay(15_000, 1 / 52, 0.5), 390_000);
+  assert.equal(sellableLpPerDay(150, null, 0.5), null, "no volume history");
+  assert.equal(sellableLpPerDay(150, 0, 0.5), null);
+  assert.equal(sellableLpPerDay(0, 1, 0.5), null, "an offer that costs no LP");
 });
 
 test("iskPerHour counts the LP/hour rate, or a day of sales when that is less", () => {
