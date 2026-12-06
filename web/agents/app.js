@@ -1,26 +1,53 @@
-import { resolveCorpOption } from "/lp/ui-model.js";
+// /agents/: the agent finder. A ranked list of mission hubs (solar systems, stations,
+// constellations or regions), a filter card, and the agent table of one hub.
+//
+// On a wide screen the hub list scrolls inside its own box and the agent table of the selected hub
+// stays beside it. At or below 860px the page is one column, and a hub's agent table opens under
+// the row that was tapped. Either way a click on a hub changes only its highlight and the agent
+// table; the list is rebuilt only when a filter, the grouping or the data changes, and it draws
+// 100 hubs at a time. The DOM-free logic (filtering, ranking, paging, corporation matching) lives
+// in agents-util.js, where it is unit tested without a browser.
 import { apiErrorMessage, apiFetch, initializeDiagnostics } from "/shared/diagnostics.js";
 import { debounce, escapeHtml } from "/shared/utils.js";
+import {
+  RANK_PAGE,
+  agentBucket,
+  agentsRequestUrl,
+  barLevels,
+  filterAgents,
+  keptSelection,
+  matchingName,
+  nextShown,
+  rankGroups,
+  resolveCorpOption,
+  secColor,
+  secLabel,
+  sortedForDetail,
+  stackedQuery,
+  systemExtras,
+  withMinimum
+} from "/agents/agents-util.js";
 
-const $ = (id) => document.getElementById(id);
+// A missing element is a mistake in index.html: say which one instead of failing later on null.
+const $ = (id) => {
+  const element = document.getElementById(id);
+  if (!element) throw new Error(`agents/app.js: #${id} is missing from index.html`);
+  return element;
+};
 
-const groupNouns = { system: "systems", station: "stations", constellation: "constellations", region: "regions" };
+// [one, several] for each way of grouping.
+const groupNames = {
+  system: ["system", "systems"],
+  station: ["station", "stations"],
+  constellation: ["constellation", "constellations"],
+  region: ["region", "regions"]
+};
+const groupNoun = (count = 2) => groupNames[state.group][count === 1 ? 0 : 1];
 
 // Synthetic combobox entry that clears the corp filter and switches to the all-corporations view.
 const ALL_CORPS = { corp_id: "", name: "All corporations" };
 
-// The agent finder loads BasicAgent + storyline (6,7) + EpicArc (10) in one request so the
-// Type segment switches client-side and the Basic view can mark systems that also host a
-// storyline/epic agent. parseAgentTypeIds on the server validates and dedupes the list.
-const AGENT_TYPE_IDS = "2,6,7,10";
 const typeLabels = { all: "", basic: "Basic ", story: "Storyline ", epic: "Epic-arc " };
-
-// Collapse an agent's raw type id into the three buckets the Type segment exposes.
-function agentBucket(agent) {
-  if (agent.agent_type_id === 10) return "epic";
-  if (agent.agent_type_id === 6 || agent.agent_type_id === 7) return "story";
-  return "basic";
-}
 
 // Agent level color scale (defined in style.css): low = cold/dim, high = hot/bright.
 const levelColor = (level) => `var(--l${level})`;
@@ -32,6 +59,8 @@ const state = {
   // "corp" when a corporation is picked, "all" when the field is empty (cross-corp hub finder).
   scope: "all",
   agents: [],
+  // system_id -> { story, epic } for the loaded agents (systemExtras), rebuilt on every load.
+  extras: new Map(),
   emptyReason: null,
   group: "system",
   type: "all",
@@ -42,76 +71,21 @@ const state = {
   // Minimum matching agents a hub must have to appear, as a string "1".."5" ("1" = no minimum).
   min: "1",
   hubQuery: "",
+  // The key of the hub whose agent table is shown, or null when none is (stacked layout only).
   selectedKey: null,
   loading: false
 };
 
+// What the list shows, derived from the state: `agents` pass the filter buttons, `allGroups` are
+// their hubs in rank order, `minGroups` those with the minimum number of agents, `groups` those
+// that also match the typed name. The first `shown` of `groups` are drawn. `ready` is false while
+// the page shows a message instead of hubs (loading, an error, no data).
+const view = { ready: false, agents: [], allGroups: [], minGroups: [], groups: [], shown: 0 };
+
+// One column, with a hub's agents under its row, instead of the list beside the agent table.
+const stacked = window.matchMedia(stackedQuery);
+
 const scopeLabel = () => (state.scope === "all" ? "All corporations" : state.corpName);
-
-// The all-corporations view ranks ~1600 systems / ~4700 stations; render only the densest top
-// slice (the rest are reachable by filtering/searching) so a keystroke never rebuilds thousands
-// of DOM rows. The status line still reports the true total.
-const RANK_CAP = 300;
-
-// EVE rounds true security to one decimal for display, except (0, 0.05) rounds up to 0.1
-// so a positive-security system never shows 0.0.
-function roundedSec(sec) {
-  if (sec === null || sec === undefined) return null;
-  if (sec > 0 && sec < 0.05) return 0.1;
-  return Math.round(sec * 10) / 10;
-}
-
-function secLabel(sec) {
-  const rounded = roundedSec(sec);
-  return rounded === null ? "?" : rounded.toFixed(1);
-}
-
-// Official in-game security color table (developers.eveonline.com/docs/guides/system-security).
-const secPalette = {
-  "1.0": "#2c75e1",
-  "0.9": "#399aeb",
-  "0.8": "#4ecef8",
-  "0.7": "#60dba3",
-  "0.6": "#71e754",
-  "0.5": "#f5ff83",
-  "0.4": "#dc6c06",
-  "0.3": "#ce440f",
-  "0.2": "#bb1116",
-  "0.1": "#731f1f"
-};
-const nullsecColor = "#8d3163";
-
-function secColor(sec) {
-  const rounded = roundedSec(sec);
-  if (rounded === null || rounded <= 0) return nullsecColor;
-  return secPalette[Math.min(rounded, 1).toFixed(1)] ?? nullsecColor;
-}
-
-function filteredAgents() {
-  return state.agents.filter(
-    (agent) =>
-      (state.type === "all" || agentBucket(agent) === state.type) &&
-      (state.sec === "all" || agent.risk_tier === state.sec) &&
-      (state.level === "all" || String(agent.level) === state.level) &&
-      (state.division === "all" || String(agent.division_id) === state.division) &&
-      (state.locator === "all" || agent.is_locator === 1)
-  );
-}
-
-// system_id -> { story, epic }: which systems also host a storyline/epic agent, regardless of
-// the active Type tab. Drives the ★/◆ hub-row markers in the Basic view.
-function systemExtras() {
-  const map = new Map();
-  for (const agent of state.agents) {
-    const bucket = agentBucket(agent);
-    if (bucket === "basic") continue;
-    const entry = map.get(agent.system_id) ?? { story: false, epic: false };
-    if (bucket === "story") entry.story = true;
-    else entry.epic = true;
-    map.set(agent.system_id, entry);
-  }
-  return map;
-}
 
 function sysMarksHtml(extra) {
   if (!extra || (!extra.story && !extra.epic)) return "";
@@ -121,79 +95,8 @@ function sysMarksHtml(extra) {
   return `<span class="sysmarks">${marks}</span>`;
 }
 
-function describeSystem(agent) {
-  return {
-    key: agent.system_id,
-    label: agent.system_name ?? `System ${agent.system_id}`,
-    region: agent.region_name ?? "",
-    security: agent.security_status,
-    riskTier: agent.risk_tier
-  };
-}
-
-// A station hub: finer than a system, so the label is the station and the system name moves into
-// the subtitle. Every finder agent is stationed (in-space ones are filtered out), so station_id
-// is reliable; the fallback only guards malformed rows.
-function describeStation(agent) {
-  return {
-    key: agent.station_id ?? `s${agent.agent_id}`,
-    label: agent.station_name ?? "In space",
-    system: agent.system_name ?? "",
-    region: agent.region_name ?? "",
-    security: agent.security_status,
-    riskTier: agent.risk_tier
-  };
-}
-
-function describeGroup(agent) {
-  if (state.group === "station") return describeStation(agent);
-  if (state.group === "region") {
-    return { key: agent.region_id ?? agent.region_name ?? 0, label: agent.region_name ?? "Unknown region", region: "" };
-  }
-  if (state.group === "constellation") {
-    return {
-      key: agent.constellation_id ?? `c${agent.system_id}`,
-      label: agent.constellation_name ?? "Unknown constellation",
-      region: agent.region_name ?? ""
-    };
-  }
-  return describeSystem(agent);
-}
-
-// Groups agents by the chosen map unit and ranks the groups so the best mission hubs
-// come first: most L5s, then most L4s, then total agents, then highest level, then name.
-function rankedGroups(agents, describe) {
-  const map = new Map();
-  for (const agent of agents) {
-    const meta = describe(agent);
-    if (!map.has(meta.key)) map.set(meta.key, { ...meta, agents: [], systemIds: new Set() });
-    const group = map.get(meta.key);
-    group.agents.push(agent);
-    group.systemIds.add(agent.system_id);
-  }
-  const groups = [...map.values()];
-  for (const group of groups) {
-    group.counts = [0, 0, 0, 0, 0, 0];
-    for (const agent of group.agents) group.counts[agent.level] += 1;
-    group.maxLevel = Math.max(...group.agents.map((agent) => agent.level));
-  }
-  groups.sort(
-    (a, b) =>
-      b.counts[5] - a.counts[5] ||
-      b.counts[4] - a.counts[4] ||
-      b.agents.length - a.agents.length ||
-      b.maxLevel - a.maxLevel ||
-      a.label.localeCompare(b.label)
-  );
-  return groups;
-}
-
 function levelBars(group) {
-  const bars = group.agents
-    .slice()
-    .sort((a, b) => b.level - a.level)
-    .slice(0, 12)
-    .map((agent) => `<i style="height:${6 + agent.level * 3}px;background:${levelColor(agent.level)}"></i>`);
+  const bars = barLevels(group.counts).map((level) => `<i style="height:${6 + level * 3}px;background:${levelColor(level)}"></i>`);
   return `<span class="bars">${bars.join("")}</span>`;
 }
 
@@ -232,9 +135,7 @@ function corpLineHtml(agent) {
 // When grouping by station the station name is already in the section header, so the per-row
 // station column is dropped to avoid repeating it on every line.
 function agentRowsHtml(agents, { showStation = true } = {}) {
-  return agents
-    .slice()
-    .sort((a, b) => b.level - a.level || a.agent_name.localeCompare(b.agent_name))
+  return sortedForDetail(agents)
     .map(
       (agent) => `
         <tr>
@@ -247,17 +148,13 @@ function agentRowsHtml(agents, { showStation = true } = {}) {
     .join("");
 }
 
-function renderDetail(group) {
-  const detail = $("detail");
-  if (!group) {
-    detail.innerHTML = `<p class="empty-state">No ${groupNouns[state.group]} match the current filters.</p>`;
-    return;
-  }
+// The agent table of one hub.
+function detailHtml(group) {
   if (state.group === "system" || state.group === "station") {
     // A station header carries its parent system in the subtitle; the per-row station column is
     // then redundant and dropped.
     const subtitle = state.group === "station" ? [group.system, group.region].filter(Boolean).join(" · ") : group.region;
-    detail.innerHTML = `
+    return `
       <div class="dethead">
         <span class="sysname">${escapeHtml(group.label)}</span>
         <span class="secbadge" style="--c:${secColor(group.security)}">${secLabel(group.security)}</span>
@@ -265,11 +162,10 @@ function renderDetail(group) {
         <span class="countwrap">${countChips(group)}</span>
       </div>
       <table><tbody>${agentRowsHtml(group.agents, { showStation: state.group !== "station" })}</tbody></table>`;
-    return;
   }
   // Constellation/region detail: the same hub ranking applied to the systems inside the group,
   // each system rendered as its own sub-section.
-  const sections = rankedGroups(group.agents, describeSystem)
+  const sections = rankGroups(group.agents, "system")
     .map(
       (sys) => `
         <div class="syshead">
@@ -281,7 +177,7 @@ function renderDetail(group) {
         <table><tbody>${agentRowsHtml(sys.agents)}</tbody></table>`
     )
     .join("");
-  detail.innerHTML = `
+  return `
     <div class="dethead">
       <span class="sysname">${escapeHtml(group.label)}</span>
       ${group.region ? `<span class="region">${escapeHtml(group.region)}</span>` : ""}
@@ -293,10 +189,203 @@ function renderDetail(group) {
     ${sections}`;
 }
 
+// ---- the hub list ----
+
+// Hub rows `from` (inclusive) to `to` (exclusive) of view.groups, as one HTML string. A row is a
+// button that carries its index; one listener on the list handles every click. Each button sits
+// in its own .rankitem, which also holds the hub's agent table while it is open in the stacked
+// layout: the open row then sticks to the top of the screen for as long as its table is on it.
+function rowsHtml(from, to) {
+  // System and station rows are anchored to one solar system, so they show a security badge;
+  // constellation/region rows span many systems and show a system count instead.
+  const isLeaf = state.group === "system" || state.group === "station";
+  // Cross-type markers only make sense per-system in the Basic view (constellation/region
+  // groups span multiple systems; the storyline/epic tabs already list those agents).
+  const extras = state.group === "system" && state.type === "basic" ? state.extras : null;
+  let html = "";
+  for (let index = from; index < to; index += 1) {
+    const group = view.groups[index];
+    const selected = group.key === state.selectedKey;
+    const badge = isLeaf
+      ? `<span class="secbadge" style="--c:${secColor(group.security)}">${secLabel(group.security)}</span>`
+      : `<span class="syscount">${group.systemIds.size} sys</span>`;
+    html +=
+      '<div class="rankitem">' +
+      `<button type="button" class="rankrow${selected ? " sel" : ""}" data-index="${index}"${rowStateAttributes(selected)}>` +
+      `<span class="num">${index + 1}</span>` +
+      `<span class="name">${escapeHtml(group.label)}</span>` +
+      (extras ? sysMarksHtml(extras.get(group.key)) : "") +
+      badge +
+      levelBars(group) +
+      `<span class="num">${group.agents.length}</span>` +
+      '<span class="chev" aria-hidden="true"></span>' +
+      "</button></div>";
+  }
+  return html;
+}
+
+// Stacked, a row opens and closes the agent table under it; wide, it marks the hub whose table is
+// beside the list.
+function rowStateAttributes(selected) {
+  if (stacked.matches) return ` aria-expanded="${selected}" aria-controls="detail"`;
+  return selected ? ' aria-current="true"' : "";
+}
+
+function markRow(row, selected) {
+  row.classList.toggle("sel", selected);
+  if (stacked.matches) row.setAttribute("aria-expanded", String(selected));
+  else if (selected) row.setAttribute("aria-current", "true");
+  else row.removeAttribute("aria-current");
+}
+
+function moreButtonText(left) {
+  return `Show ${Math.min(RANK_PAGE, left)} more`;
+}
+
+function moreNoteText(left) {
+  return `${left.toLocaleString("en-US")} ${groupNoun(left)} not shown`;
+}
+
+// The footer under the shown hubs while more match than are drawn.
+function moreHtml() {
+  const left = view.groups.length - view.shown;
+  if (left <= 0) return "";
+  return `<div class="rankmore" id="rankMore"><button type="button" id="rankMoreButton">${moreButtonText(left)}</button><span id="rankMoreNote">${moreNoteText(left)}</span></div>`;
+}
+
+// The agent table lives in the right column. In the stacked layout it is moved between the hub
+// rows, so it has to be taken out of the list before the rows are replaced.
+function parkDetail() {
+  const detail = $("detail");
+  const home = $("detailHome");
+  if (detail.parentElement !== home) home.append(detail);
+  detail.classList.remove("is-inline");
+}
+
+function replaceRows(html) {
+  parkDetail();
+  const rankRows = $("rankRows");
+  rankRows.innerHTML = html;
+  rankRows.scrollTop = 0;
+}
+
+function selectedIndex() {
+  if (state.selectedKey === null) return -1;
+  for (let index = 0; index < view.shown; index += 1) {
+    if (view.groups[index].key === state.selectedKey) return index;
+  }
+  return -1;
+}
+
+function rowAt(index) {
+  const row = $("rankRows").querySelector(`.rankrow[data-index="${index}"]`);
+  if (!row) throw new Error(`agents/app.js: the hub list has no row ${index}`);
+  return row;
+}
+
+// Fills the agent table for the selected hub and puts it where the layout wants it: beside the
+// list, or under the selected row when stacked.
+function showDetail() {
+  const detail = $("detail");
+  if (view.groups.length === 0) {
+    parkDetail();
+    detail.hidden = false;
+    detail.innerHTML = `<p class="empty-state">No ${groupNoun()} match the current filters.</p>`;
+    return;
+  }
+  const index = selectedIndex();
+  if (index === -1) {
+    // Stacked with no hub open: there is nothing to show until a hub is tapped.
+    parkDetail();
+    detail.hidden = true;
+    detail.replaceChildren();
+    return;
+  }
+  detail.innerHTML = detailHtml(view.groups[index]);
+  detail.hidden = false;
+  if (stacked.matches) {
+    rowAt(index).after(detail);
+    detail.classList.add("is-inline");
+  } else {
+    parkDetail();
+  }
+}
+
+// Changes which hub is selected without rebuilding the list: the old row loses its highlight, the
+// new one gets it, and the agent table is refilled.
+function setSelection(key) {
+  const previous = $("rankRows").querySelector(".rankrow.sel");
+  if (previous) markRow(previous, false);
+  state.selectedKey = key;
+  const index = selectedIndex();
+  if (index !== -1) markRow(rowAt(index), true);
+  showDetail();
+}
+
+// Wide layout: a visitor who scrolled down a long agent table and picks another hub gets the new
+// table's top back on screen.
+function revealDetail() {
+  const detail = $("detail");
+  const top = detail.getBoundingClientRect().top;
+  if (top < $("agentsTopbar").getBoundingClientRect().bottom || top > window.innerHeight - 80) detail.scrollIntoView({ block: "start" });
+}
+
+function onRowClick(row) {
+  const group = view.groups[Number(row.dataset.index)];
+  if (!group) return;
+  if (stacked.matches) {
+    // A tap opens the hub, a second tap closes it. Closing a table pulls the rows below it up the
+    // page, and a row that was stuck to the top of the screen drops back to its place in the
+    // list: scroll by the same amount so the tapped row stays under the finger.
+    const before = row.getBoundingClientRect().top;
+    setSelection(state.selectedKey === group.key ? null : group.key);
+    // The row itself may be stuck to the top of the screen now; its .rankitem is where the row
+    // really is in the list.
+    window.scrollBy(0, row.parentElement.getBoundingClientRect().top - before);
+    return;
+  }
+  if (state.selectedKey === group.key) return;
+  setSelection(group.key);
+  revealDetail();
+}
+
+// Draws the next page of hubs under the ones already there; the rows above are left alone.
+function showMore() {
+  const from = view.shown;
+  view.shown = nextShown(view.shown, view.groups.length);
+  const footer = $("rankMore");
+  footer.insertAdjacentHTML("beforebegin", rowsHtml(from, view.shown));
+  const left = view.groups.length - view.shown;
+  if (left > 0) {
+    $("rankMoreButton").textContent = moreButtonText(left);
+    $("rankMoreNote").textContent = moreNoteText(left);
+    return;
+  }
+  // The button is gone with the footer: keyboard focus continues on the first new hub.
+  footer.remove();
+  rowAt(from).focus();
+}
+
 function renderEmpty(message) {
-  $("rankTitle").textContent = `Hub ${groupNouns[state.group]}`;
-  $("rankRows").replaceChildren();
-  $("detail").innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
+  view.ready = false;
+  view.groups = [];
+  view.shown = 0;
+  $("rankTitle").textContent = `Hub ${groupNoun()}`;
+  replaceRows("");
+  const detail = $("detail");
+  detail.hidden = false;
+  detail.innerHTML = `<p class="empty-state">${escapeHtml(message)}</p>`;
+}
+
+// The list for the current name filter: the first page of hubs, the selection and the agent table.
+// Runs alone when only the typed name changed, because the hubs are already ranked.
+function renderHubs() {
+  view.groups = matchingName(view.minGroups, state.hubQuery);
+  view.shown = Math.min(view.groups.length, RANK_PAGE);
+  state.selectedKey = keptSelection(view.groups.slice(0, view.shown), state.selectedKey, stacked.matches);
+  $("rankTitle").textContent = `Hub ${groupNoun()} (${view.groups.length})`;
+  replaceRows(rowsHtml(0, view.shown) + moreHtml());
+  showDetail();
 }
 
 function render() {
@@ -314,59 +403,17 @@ function render() {
     return;
   }
 
-  const agents = filteredAgents();
-  const allGroups = rankedGroups(agents, describeGroup);
+  view.agents = filterAgents(state.agents, state);
+  view.allGroups = rankGroups(view.agents, state.group);
   // Minimum-density gate: hide hubs with fewer than the chosen number of matching agents
   // ("show me systems with at least N L4 Security agents"). "1" means no minimum.
   const minN = Number(state.min);
-  const minGroups = minN > 1 ? allGroups.filter((group) => group.agents.length >= minN) : allGroups;
-  // Live name filter on the hub list — typing narrows visible systems/stations/constellations/regions.
-  const hubQuery = state.hubQuery.trim().toLowerCase();
-  const groups = hubQuery ? minGroups.filter((group) => group.label.toLowerCase().includes(hubQuery)) : minGroups;
-  if (!groups.some((group) => group.key === state.selectedKey)) {
-    state.selectedKey = groups[0]?.key ?? null;
-  }
+  view.minGroups = withMinimum(view.allGroups, minN);
+  view.ready = true;
+  renderHubs();
 
-  $("rankTitle").textContent = `Hub ${groupNouns[state.group]} (${groups.length})`;
-  // Cross-type markers only make sense per-system in the Basic view (constellation/region
-  // groups span multiple systems; the storyline/epic tabs already list those agents).
-  const extras = state.group === "system" && state.type === "basic" ? systemExtras() : null;
-  // System and station rows are anchored to one solar system, so they show a security badge;
-  // constellation/region rows span many systems and show a system count instead.
-  const isLeaf = state.group === "system" || state.group === "station";
-  const rankRows = $("rankRows");
-  rankRows.replaceChildren();
-  const shown = groups.length > RANK_CAP ? groups.slice(0, RANK_CAP) : groups;
-  for (const [index, group] of shown.entries()) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "rankrow" + (group.key === state.selectedKey ? " sel" : "");
-    const badge = isLeaf
-      ? `<span class="secbadge" style="--c:${secColor(group.security)}">${secLabel(group.security)}</span>`
-      : `<span class="syscount">${group.systemIds.size} sys</span>`;
-    button.innerHTML = `
-      <span class="num">${index + 1}</span>
-      <span class="name">${escapeHtml(group.label)}</span>
-      ${extras ? sysMarksHtml(extras.get(group.key)) : ""}
-      ${badge}
-      ${levelBars(group)}
-      <span class="num">${group.agents.length}</span>`;
-    button.addEventListener("click", () => {
-      state.selectedKey = group.key;
-      render();
-    });
-    rankRows.append(button);
-  }
-  if (groups.length > shown.length) {
-    const more = document.createElement("div");
-    more.className = "rankmore";
-    more.textContent = `+${groups.length - shown.length} more; refine the filters or search to narrow`;
-    rankRows.append(more);
-  }
-
-  renderDetail(groups.find((group) => group.key === state.selectedKey) ?? null);
-  let status = `${scopeLabel()}: ${agents.length} ${typeLabels[state.type]}agents in ${allGroups.length} ${groupNouns[state.group]}`;
-  if (minN > 1) status += ` · ${minGroups.length} with ≥${minN}`;
+  let status = `${scopeLabel()}: ${view.agents.length} ${typeLabels[state.type]}agents in ${view.allGroups.length} ${groupNoun()}`;
+  if (minN > 1) status += ` · ${view.minGroups.length} with ≥${minN}`;
   setStatus(status);
 }
 
@@ -423,6 +470,15 @@ function updateFilterAvailability() {
 // the all-corps payload is large/slow, so a stale response must not overwrite a newer view.
 let loadToken = 0;
 
+// The script in the head of index.html starts the first agents request before this module has
+// arrived and leaves it in window.eveAgentsEarly. It is taken once, and used only when it asked
+// for the URL this load wants.
+function takeEarlyRequest(url) {
+  const early = window.eveAgentsEarly;
+  window.eveAgentsEarly = null;
+  return early && early.url === url ? early.request : null;
+}
+
 async function loadAgents() {
   const corpId = $("corp").value;
   const token = ++loadToken;
@@ -434,10 +490,10 @@ async function loadAgents() {
   state.loading = true;
   setStatus(corpId ? "Loading agents…" : "Loading all corporations…");
   try {
-    const url = corpId
-      ? `/api/agents?corp=${encodeURIComponent(corpId)}&type=${AGENT_TYPE_IDS}`
-      : `/api/agents?type=${AGENT_TYPE_IDS}`;
-    const response = await apiFetch(url);
+    const url = agentsRequestUrl(corpId);
+    const early = takeEarlyRequest(url);
+    // An early request that failed on the network is asked again the normal way.
+    const response = (early && (await early.catch(() => null))) || (await apiFetch(url));
     if (token !== loadToken) return; // superseded by a newer load
     if (!response.ok) throw Object.assign(new Error("agents request failed"), { status: response.status });
     const data = await response.json();
@@ -445,11 +501,13 @@ async function loadAgents() {
     state.scope = data.scope ?? state.scope;
     state.corpName = corpId ? (data.corp_name ?? state.corpName) : "";
     state.agents = Array.isArray(data.agents) ? data.agents : [];
+    state.extras = systemExtras(state.agents);
     state.emptyReason = data.empty_reason ?? null;
     state.selectedKey = null;
   } catch (error) {
     if (token !== loadToken) return;
     state.agents = [];
+    state.extras = new Map();
     state.emptyReason = null;
     state.loading = false;
     updateFilterAvailability();
@@ -509,7 +567,7 @@ function openCorpList() {
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", "false");
     option.textContent = corp.name;
-    // mousedown would blur the input (closing the list before click fires) — suppress it.
+    // mousedown would blur the input (closing the list before click fires): suppress it.
     option.addEventListener("mousedown", (event) => event.preventDefault());
     option.addEventListener("click", () => selectCorp(corp));
     list.append(option);
@@ -558,7 +616,7 @@ function setCorpOptions(rows) {
 
 async function loadCorpOptions() {
   try {
-    // Every corporation that has agents — not just the LP-store subset that /api/corps returns.
+    // Every corporation that has agents, not just the LP-store subset that /api/corps returns.
     // /api/corps filters has_lp_store=1, so it omitted valid mission corporations the /api/agents
     // view can still surface (e.g. Jove Navy, InterBus), making them unreachable from the picker.
     // This endpoint is keyed by SDE import version and cached like the rest of /api/agents.
@@ -615,16 +673,41 @@ wireChips("secFilter", "sec");
 wireChips("levelFilter", "level");
 wireChips("divisionFilter", "division");
 wireChips("locatorFilter", "locator");
-// Minimum agents per hub — the density gate behind "show me places with at least N agents".
+// Minimum agents per hub: the density gate behind "show me places with at least N agents".
 wireChips("minFilter", "min", updateUrl);
 
-// Live hub-list name filter: narrows the ranked hubs as the user types. The render is debounced
-// because the all-corporations view re-groups a large dataset and rebuilds the list each call.
-const renderHubFilter = debounce(render, 140);
+// One listener for the whole hub list: its rows are replaced as HTML on every filter change.
+$("rankRows").addEventListener("click", (event) => {
+  if (event.target.closest("#rankMoreButton")) {
+    showMore();
+    return;
+  }
+  const row = event.target.closest(".rankrow");
+  if (row) onRowClick(row);
+});
+
+// Live hub-list name filter: narrows the ranked hubs as the user types. The hubs are already
+// ranked, so a keystroke only filters them by name and redraws the first page; the short delay
+// keeps fast typing from redrawing on every key.
+const renderHubFilter = debounce(() => {
+  if (view.ready) renderHubs();
+}, 80);
 $("hubSearch").addEventListener("input", () => {
   state.hubQuery = $("hubSearch").value;
   renderHubFilter();
 });
+
+// Crossing the 860px breakpoint moves the agent table between the right column and the list, and
+// the rows change what they announce (expanded or current), so the list is drawn again.
+stacked.addEventListener("change", () => {
+  if (view.ready) renderHubs();
+});
+
+// The hub list sticks under the top bar and fills the rest of the window. The bar grows when its
+// text wraps, so the stylesheet takes the bar's height from here.
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty("--agents-topbar", `${Math.round($("agentsTopbar").getBoundingClientRect().height)}px`);
+}).observe($("agentsTopbar"));
 
 const corpChanged = debounce(() => {
   if (resolveCorpSelection()) {

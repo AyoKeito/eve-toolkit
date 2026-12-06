@@ -64,6 +64,7 @@ const STATIC_PURGE_PATHS = [
   "/shared/base.css",
   "/agents/",
   "/agents/app.js",
+  "/agents/agents-util.js",
   "/agents/style.css",
   "/missions/",
   "/missions/browse",

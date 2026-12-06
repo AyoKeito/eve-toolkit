@@ -94,6 +94,13 @@ arc timelines under `/missions/arc/:id` and the Anomic burners guide at `/missio
 agent finder (NPC mission agents grouped by solar system and ranked by hub density) is at
 `/agents/` from `web/agents/`.
 
+The agent finder is one page (`web/agents/app.js`, with its logic in `web/agents/agents-util.js`).
+It loads every mission agent in one request, which the page head starts before the scripts arrive,
+and filters, groups and ranks the agents in the browser. The hub list draws 100 hubs at a time and
+a click on a hub redraws only its highlight and its agent table. On a wide screen the list scrolls
+inside its own box beside the agent table; at 860px and below the page is one column and a hub's
+agent table opens under its row.
+
 The burners guide is one page built from `data/missions/burners.json` (`web/missions/burners.js`).
 A mission card shows your ship against the burner and the fits to choose from, then the fit under
 your ship and the steps under the burner. The fit panel merges repeated modules into one row with a
@@ -474,8 +481,9 @@ lock when another connection holds it.
   `corp_count` and `corp_ids`, sorted by name).
 - `GET /api/corp/:id`: one corporation plus its filtered rows; computed per request, so each
   request spends from the same budget (2-7 ms on a production copy). It ignores `faction`.
-- `GET /api/agents`: one corporation's NPC mission agents (requires `corp`) joined to systems,
-  stations, constellations, regions, and divisions.
+- `GET /api/agents`: NPC mission agents joined to systems, stations, constellations, regions, and
+  divisions: every corporation's, or one corporation's with `corp`.
+- `GET /api/agents/corps`: the corporations that have agents, for the agent finder's picker.
 - `GET /api/contract-prices`: scam-filtered public-contract ask aggregates for contract-only
   types (optional `type`).
 - `GET /api/missions`: mission list rows, filterable by level, faction, type, arc, and search.

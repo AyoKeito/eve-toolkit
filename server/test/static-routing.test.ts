@@ -40,7 +40,7 @@ test("server exposes the agent finder under the /agents route namespace", () => 
   // The agents API rides registerApiRoutes (root /api only, like missions).
   assert.match(indexTs, /registerAgentRoutes\(target, db\)/);
 
-  for (const fileName of ["index.html", "app.js", "style.css"]) {
+  for (const fileName of ["index.html", "app.js", "agents-util.js", "style.css"]) {
     assert.ok(fs.existsSync(path.resolve(`web/agents/${fileName}`)), `missing web/agents/${fileName}`);
   }
 });

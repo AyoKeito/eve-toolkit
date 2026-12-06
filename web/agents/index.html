@@ -12,18 +12,37 @@
     <meta property="og:url" content="https://eve.ayokei.to/agents/" />
     <title>EVE Agent Finder</title>
     <link rel="icon" type="image/svg+xml" href="/lp/favicon.svg" />
+    <!-- Starts the agents request now, while the module scripts below are still on their way, so
+         the page does not wait one more network round trip for its data. app.js takes the
+         request from window.eveAgentsEarly when it asks for the same URL (agentsRequestUrl in
+         agents-util.js builds it), and sends its own otherwise. Kept above the stylesheets so
+         nothing delays it. -->
+    <script>
+      (function () {
+        var corp = new URLSearchParams(location.search).get("corp");
+        var url = "/api/agents?" + (corp && /^\d+$/.test(corp) ? "corp=" + corp + "&" : "") + "type=2,6,7,10";
+        var init;
+        try {
+          var id = localStorage.getItem("eveClientId");
+          if (id && /^[A-Za-z0-9_-]{6,96}$/.test(id)) init = { headers: { "X-EVE-Client-Id": id } };
+        } catch (error) {}
+        var request = fetch(url, init);
+        request.catch(function () {});
+        window.eveAgentsEarly = { url: url, request: request };
+      })();
+    </script>
     <link rel="preload" href="/lp/assets/fonts/inter-var.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/lp/theme.css" />
     <link rel="stylesheet" href="/shared/base.css" />
     <link rel="stylesheet" href="/agents/style.css" />
     <!-- Full import graph of /agents/app.js: preloading flattens the ES-module discovery
          waterfall to a single parallel round trip. Keep in sync with the import chains. -->
-    <link rel="modulepreload" href="/lp/ui-model.js" />
+    <link rel="modulepreload" href="/agents/agents-util.js" />
     <link rel="modulepreload" href="/shared/utils.js" />
     <link rel="modulepreload" href="/shared/diagnostics.js" />
   </head>
   <body>
-    <header class="agents-topbar">
+    <header class="agents-topbar" id="agentsTopbar">
       <div class="topbar-brand">
         <a class="home-link" href="/" title="EVE Tools home" aria-label="EVE Tools home">
           <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
@@ -53,7 +72,7 @@
         </div>
         <div id="rankRows"></div>
       </aside>
-      <div class="rightcol">
+      <div class="rightcol" id="detailHome">
         <section class="filterbar" aria-label="Corporation and filters">
           <div class="fg corp-field">
             <label class="flabel" for="corpSearch">Corporation</label>

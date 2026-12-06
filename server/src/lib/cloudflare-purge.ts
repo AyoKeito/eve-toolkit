@@ -74,6 +74,7 @@ const staticPurgePaths = [
   // Agent finder app.
   "/agents/",
   "/agents/app.js",
+  "/agents/agents-util.js",
   "/agents/style.css",
   // Missions app. The shell is purged at its canonical navigated URL "/missions/" (served by
   // GET /missions/). The per-id detail/arc pages (/missions/:id, /missions/arc/:id) cannot be

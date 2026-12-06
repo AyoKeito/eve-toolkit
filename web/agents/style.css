@@ -1,4 +1,6 @@
-/* Agent finder — layout D (full-height ranked hub list + filter card over detail).
+/* Agent finder. Wide: a ranked hub list that scrolls inside its own box, beside the filter card
+   and the agent table of the selected hub. At or below 860px: one column, and a hub's agent table
+   opens under its row (app.js moves #detail there and gives it .is-inline).
    Design tokens come from /lp/theme.css; .diagnostic-chip comes from /shared/base.css. */
 
 :root {
@@ -234,7 +236,7 @@ a {
   color: var(--accent);
 }
 
-/* The "All corporations" entry that resets to the cross-corp view — accented and separated from
+/* The "All corporations" entry that resets to the cross-corp view: accented and separated from
    the corp list (the rule trails the list except when the box is empty, so the divider sits on
    top). */
 .corp-option-all {
@@ -260,11 +262,34 @@ a {
   min-width: 0;
 }
 
+/* The list sticks under the top bar and is never taller than the rest of the window, so its rows
+   scroll inside it and the agent table beside it stays on screen. app.js keeps --agents-topbar at
+   the top bar's real height; 75px is its height on one line, used until the script has run. */
 .ranklist {
+  position: sticky;
+  top: calc(var(--agents-topbar, 75px) + 18px);
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - var(--agents-topbar, 75px) - 36px);
+  max-height: calc(100dvh - var(--agents-topbar, 75px) - 36px);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   overflow: hidden;
+}
+
+.ranklist h2,
+.rankfilter {
+  flex: 0 0 auto;
+}
+
+#rankRows {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
 }
 
 .ranklist h2 {
@@ -341,12 +366,44 @@ a {
   background: var(--panel-2);
 }
 
-/* Trailing note when the ranked list is capped (dense all-corporations views). */
+.rankrow:focus-visible,
+.rankmore button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* The mark that a row opens and closes; only the stacked layout shows it. */
+.rankrow .chev {
+  display: none;
+}
+
+/* Footer under the shown hubs while more match: the list draws 100 at a time. */
 .rankmore {
-  padding: 9px 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
   border-top: 1px solid var(--line);
   color: var(--subtle);
   font-size: 11.5px;
+}
+
+.rankmore button {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rankmore button:hover {
+  background: color-mix(in srgb, var(--accent) 17%, transparent);
 }
 
 .rankrow.sel {
@@ -408,6 +465,12 @@ a {
   border-radius: 12px;
   overflow: hidden;
   min-height: 220px;
+  /* where app.js scrolls it to when a hub is picked from far down a long table */
+  scroll-margin-top: calc(var(--agents-topbar, 75px) + 18px);
+}
+
+.detail[hidden] {
+  display: none;
 }
 
 .detail .empty-state {
@@ -509,10 +572,6 @@ a {
   width: 50px;
 }
 
-.detail td.agent {
-  width: 230px;
-}
-
 .detail td.div {
   color: var(--muted);
   width: 130px;
@@ -608,6 +667,22 @@ a {
   .agents-shell {
     display: flex;
     flex-direction: column;
+    /* every card as wide as the screen allows, whatever is inside it: with the grid's "start" a
+       card took the width of its widest content and could push the page wider than the screen */
+    align-items: stretch;
+    padding: 0 12px;
+  }
+
+  .filterbar,
+  .ranklist,
+  .detail {
+    min-width: 0;
+  }
+
+  /* a row of filter buttons wraps instead of sticking out of the card on a narrow phone */
+  .seg {
+    display: flex;
+    flex-wrap: wrap;
   }
 
   .rightcol {
@@ -631,10 +706,117 @@ a {
     width: min(240px, 86vw);
   }
 
+  /* The list is part of the page again: no box of its own, no scrolling inside it. */
+  .ranklist {
+    position: static;
+    display: block;
+    max-height: none;
+    /* clip, not hidden: the corners stay rounded and the open row below can still stick */
+    overflow: clip;
+  }
+
+  #rankRows {
+    overflow: visible;
+  }
+
+  .rankrow .chev {
+    display: block;
+    flex: 0 0 7px;
+    width: 7px;
+    height: 7px;
+    margin: 0 2px 3px 0;
+    border-right: 1.5px solid var(--subtle);
+    border-bottom: 1.5px solid var(--subtle);
+    transform: rotate(45deg);
+  }
+
+  .rankrow.sel .chev {
+    margin-bottom: -3px;
+    border-color: var(--accent);
+    transform: rotate(-135deg);
+  }
+
+  /* The open hub's row stays under the top bar while its agent table scrolls past, so the name
+     stays in view and one tap closes the table. It sticks inside its own .rankitem, so it leaves
+     with the end of the table. */
+  .rankrow.sel {
+    position: sticky;
+    top: var(--agents-topbar, 75px);
+    z-index: 1;
+    background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+  }
+
+  /* The agent table of the open hub, between the rows. The row above it already shows the hub's
+     name and security, so the table's header keeps only the region and the level counts. */
+  .detail.is-inline {
+    min-height: 0;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    background: color-mix(in srgb, var(--panel-2) 45%, var(--panel));
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+
+  .detail.is-inline .dethead {
+    padding: 9px 14px;
+    background: none;
+    gap: 8px;
+  }
+
+  .detail.is-inline .dethead .sysname,
+  .detail.is-inline .dethead > .secbadge {
+    display: none;
+  }
+
+  .detail.is-inline .dethead .countwrap {
+    margin-left: 0;
+  }
+
+  .dethead,
+  .syshead {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  /* An agent takes two lines instead of four columns: level and name, then division and station.
+     Four columns were wider than a phone screen and made the browser shrink the whole page. */
+  .detail table,
+  .detail tbody {
+    display: block;
+  }
+
+  .detail tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 10px;
+    padding: 9px 14px;
+    border-top: 1px solid var(--line);
+  }
+
+  .detail td {
+    padding: 0;
+    border-top: 0;
+  }
+
+  .detail td.lvl {
+    flex: 0 0 34px;
+    width: auto;
+  }
+
+  .detail td.agent {
+    flex: 1 1 calc(100% - 44px);
+    width: auto;
+    min-width: 0;
+  }
+
+  .detail td.div {
+    width: auto;
+    margin-left: 44px;
+  }
+
   .detail td.station {
-    max-width: 200px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    flex: 1 1 0;
+    min-width: 0;
   }
 }
