@@ -593,6 +593,46 @@ test("the drawer shows a sell-order listing as units valued at the cheapest ask,
   assert.equal(unlisted, "1 units / no sell orders");
 });
 
+test("a build material line gives the name, the quantity and what that many cost", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const materialLineHtml = drawer.materialLineHtml as (item: unknown) => string;
+  const parts = (item: unknown) => {
+    const $ = loadHtml(materialLineHtml(item));
+    return { name: $("strong").text(), quantity: $("span.qty").text(), cost: $("span.cost").text(), each: $("span.cost").attr("title"), children: $("body").children().length };
+  };
+
+  // Lines of live rows (2026-12-06), as /api/offers serves them in detail_summary.buildMaterials.items.
+  const biopaste = parts({ name: "Gel-Matrix Biopaste", quantity: 501, totalValue: 64_578_900, avgPrice: 128_900, insufficientDepth: false });
+  assert.equal(biopaste.children, 3);
+  assert.equal(biopaste.name, "Gel-Matrix Biopaste");
+  assert.equal(biopaste.quantity, "× 501");
+  assert.match(biopaste.cost, /^64[.,]58M ISK$/);
+  assert.match(biopaste.each ?? "", /^avg 128\D?900 ISK each$/);
+  // A large quantity keeps its separators: 15 million Tritanium is not "15041664".
+  const tritanium = parts({ name: "Tritanium", quantity: 15_041_664, totalValue: 58_942_714.09, avgPrice: 3.918629886294495, insufficientDepth: false });
+  assert.match(tritanium.quantity, /^× 15\D041\D664$/);
+  assert.match(tritanium.cost, /^58[.,]94M ISK$/);
+  assert.match(tritanium.each ?? "", /^avg 3[.,]92 ISK each$/);
+
+  // A material with no sell orders has no cost: the line says so and makes up no price.
+  const unpriced = parts({ name: "Antikythera Element", quantity: 1, totalValue: null, avgPrice: null, insufficientDepth: false, unpriced: true });
+  assert.equal(unpriced.quantity, "× 1");
+  assert.equal(unpriced.cost, "no sell orders");
+  assert.equal(unpriced.each, undefined);
+  // A name is text, never markup.
+  const hostile = materialLineHtml({ name: '<img src=x onerror="alert(1)">', quantity: 2, totalValue: 10, avgPrice: 5 });
+  assert.doesNotMatch(hostile, /<img/);
+  assert.match(hostile, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+
+  // The drawer's summary carries every material, not a capped few, so the list is complete.
+  const eighteen = Array.from({ length: 18 }, (_, index) => ({ type_id: 100 + index, name: `Material ${index + 1}`, quantity: index + 1, walk: { requested_qty: index + 1, filled_qty: index + 1, total_value: 1000 * (index + 1), avg_price: 1000, insufficient_depth: false } }));
+  const summary = summarizeDetailDrawer({ build_lines: eighteen } as unknown as OfferRow);
+  assert.ok(summary);
+  assert.equal(summary.buildMaterials.items.length, 18);
+  assert.equal(summary.buildMaterials.remaining, 0);
+  assert.deepEqual(summary.buildMaterials.items.map((item: { quantity: number | null }) => item.quantity), eighteen.map((line) => line.quantity));
+});
+
 test("the drawer says why a row has no fill estimate: no ask to list at, no market history, or both", async () => {
   const drawer = await importWebModule("web/lp/detail-drawer.js");
   const fillEstimateText = drawer.fillEstimateText as (row: unknown) => string;

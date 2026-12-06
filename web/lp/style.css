@@ -1878,11 +1878,13 @@ th:nth-child(3) .sort-header {
   background: color-mix(in srgb, var(--panel-3) 72%, var(--panel));
 }
 
+/* The drawer is as tall as its tallest block, so nothing in it is cut off. (It used to stop
+   at 286px, which hid the last lines of the store block on built rows.) overflow: hidden is
+   for the open and close animation in polish.css, which runs the height down to nothing. */
 .detail-grid {
   display: grid;
   grid-template-columns: var(--detail-cols);
-  min-height: 238px;
-  max-height: 286px;
+  min-height: 0;
   overflow: hidden;
 }
 
@@ -1978,11 +1980,12 @@ li {
   min-width: 0;
 }
 
+/* A name or a line that is wider than its block goes on to the next line. It is never cut
+   short: the cut-off part was the price or the end of an item's name. */
 .detail-list strong,
 .detail-list span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .detail-list strong {
@@ -1996,19 +1999,59 @@ li {
   font-size: 12px;
 }
 
-.material-summary {
-  margin: 0;
-  color: var(--accent);
-  line-height: 1.55;
-  white-space: normal;
+/* Build materials: one line each, with the quantities in one column and the costs in another.
+   Every line takes its columns from the list (subgrid), so the numbers line up down the list. */
+.material-list {
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  gap: 5px 14px;
+}
+
+.material-list li {
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  column-gap: 14px;
+  align-items: baseline;
+}
+
+.material-list strong {
+  font-weight: 500;
+}
+
+.material-list .qty,
+.material-list .cost {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.material-list .qty {
+  color: var(--text);
+}
+
+/* The chip of a material with no sell orders, and the "+N more" line, go under the name. */
+.material-list li > .chip,
+.material-list .more-line {
+  grid-column: 1 / -1;
+  justify-self: start;
 }
 
 .material-summary-cost {
-  margin: 10px 0 0;
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 9px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
   color: var(--warning);
   font-size: 12px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+}
+
+.detail-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .fill-estimate {

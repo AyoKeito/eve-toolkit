@@ -85,7 +85,21 @@ test("desktop CSS fits the concept metric strip and compact detail drawer above 
   assert.match(style, /\.metric-strip\s*\{[\s\S]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
   assert.match(style, /:root\s*\{[\s\S]*--detail-cols:\s*1\.25fr\s+1fr\s+1fr\s+1\.45fr\s+1fr/);
   assert.match(style, /\.detail-grid\s*\{[\s\S]*grid-template-columns:\s*var\(--detail-cols\)/);
-  assert.match(style, /\.detail-grid\s*\{[\s\S]*max-height:\s*286px/);
+  // The drawer is as tall as its content. It used to stop at 286px, which cut the last lines
+  // of the store block on built rows (313px to 332px of content, measured on live rows).
+  const detailGrid = /\n\.detail-grid \{([^}]*)\}/.exec(style)?.[1] ?? "";
+  assert.match(detailGrid, /min-height:\s*0;\s*overflow:\s*hidden;/);
+  assert.doesNotMatch(detailGrid, /max-height|(?<!min-)height:/);
+  for (const [name, sheet] of [["style.css", style], ["polish.css", polish], ["mobile.css", mobile]] as const) {
+    assert.doesNotMatch(sheet, /height:\s*286px/, `${name} still has the old height of the drawer`);
+    assert.doesNotMatch(sheet, /\.detail-grid[^{]*\{[^}]*max-height/, `${name} limits the height of the drawer`);
+  }
+  // It opens and closes by a grid row that runs between 0fr and 1fr, which needs no fixed
+  // height. A closed drawer is hidden from the keyboard as well, once it has closed.
+  assert.match(polish, /\n\.detail-row \.detail \{\s*display: grid;\s*grid-template-rows: 1fr;[^}]*transition: grid-template-rows 240ms/);
+  assert.match(polish, /\n\.detail-row\[hidden\] \.detail \{\s*grid-template-rows: 0fr;\s*opacity: 0;\s*visibility: hidden;[^}]*visibility 0s 240ms;/);
+  assert.match(polish, /\n\.detail-row \.detail-grid \{[^}]*min-height: 0;\s*overflow: hidden;/);
+  assert.match(polish, /prefers-reduced-motion: reduce\) \{[^}]*\.detail-row \.detail \{\s*transition: none !important;/);
   assert.doesNotMatch(style, /\.terminal-controls\s*\{/);
   assert.doesNotMatch(style, /\.terminal-icon\s*\{/);
   assert.doesNotMatch(style, /\.menu-icon\s*\{/);
@@ -101,8 +115,34 @@ test("desktop CSS fits the concept metric strip and compact detail drawer above 
 
 test("desktop CSS lets LP-store details and material summaries wrap cleanly", () => {
   assert.match(style, /\.mini-dl div\s*\{[\s\S]*grid-template-columns:\s*70px\s+minmax\(0,\s*1fr\)/);
-  assert.match(style, /\.material-summary\s*\{[\s\S]*white-space:\s*normal/);
   assert.match(style, /\.material-summary-cost\s*\{[\s\S]*color:\s*var\(--warning\)/);
+});
+
+test("desktop CSS never cuts a name or a line of the detail drawer short", () => {
+  // An item's name and the line under it wrap. They used to end in an ellipsis, which hid the
+  // price of every source order and the end of long item names.
+  const lineText = /\n\.detail-list strong,\n\.detail-list span \{([^}]*)\}/.exec(style)?.[1];
+  assert.ok(lineText, "the rule for the text of a drawer line was not found");
+  assert.match(lineText, /min-width:\s*0;\s*overflow-wrap:\s*anywhere;/);
+  assert.doesNotMatch(lineText, /ellipsis|nowrap|overflow:\s*hidden/);
+  // No rule of the three sheets puts an ellipsis on a part of the drawer.
+  for (const [name, sheet] of [["style.css", style], ["polish.css", polish], ["mobile.css", mobile]] as const) {
+    for (const rule of sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (!/\.detail-list|\.material-|\.mini-dl|\.detail-primary|\.fill-estimate|\.detail-empty/.test(rule[1])) continue;
+      assert.doesNotMatch(rule[2], /text-overflow:\s*ellipsis/, `${name}: ${rule[1].trim()} cuts its text short`);
+    }
+  }
+});
+
+test("desktop CSS lines the build materials up in three columns", () => {
+  // Name, quantity, cost. Every line takes its columns from the list, so the numbers of all
+  // lines sit in the same two columns; the gap is set on the line because a subgrid has its own.
+  assert.match(style, /\n\.material-list \{\s*grid-template-columns: minmax\(0, 1fr\) max-content max-content;/);
+  assert.match(style, /\n\.material-list li \{\s*grid-column: 1 \/ -1;\s*grid-template-columns: subgrid;\s*column-gap: 14px;/);
+  assert.match(style, /\n\.material-list \.qty,\n\.material-list \.cost \{[^}]*text-align: right;\s*font-variant-numeric: tabular-nums;\s*white-space: nowrap;/);
+  // The total sits under the list, its label on the left and the sum under the cost column.
+  assert.match(style, /\n\.material-summary-cost \{\s*display: flex;\s*justify-content: space-between;/);
+  assert.doesNotMatch(style, /\.material-summary \{/);
 });
 
 test("desktop CSS gives detail section count labels right-side breathing room", () => {

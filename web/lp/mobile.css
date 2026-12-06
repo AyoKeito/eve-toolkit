@@ -256,17 +256,15 @@
   }
 
   /* The polish layer keeps .detail-row at display: table-row (for the expand
-     animation) and animates .detail-grid with the desktop five-column template and
-     a 286px height cap; all three break the stacked card. :not([hidden]) outranks
-     polish while leaving the collapsed state animatable at max-height 0. */
+     animation) and lays .detail-grid out with the desktop five-column template; both
+     break the stacked card. :not([hidden]) outranks polish while leaving the collapsed
+     state as polish sets it. */
   .detail-row:not([hidden]) {
     display: block;
   }
 
   .detail-row:not([hidden]) .detail-grid {
     grid-template-columns: 1fr;
-    min-height: 0;
-    max-height: none;
   }
 
   .detail-grid section {

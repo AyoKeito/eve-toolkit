@@ -341,7 +341,7 @@ test("phone leaderboard cards keep four key metrics and collapse filters by defa
   for (const cellName of ["rank", "lp", "isk", "instant", "patient", "cargo"]) {
     assert.match(mobileCss, new RegExp(`\\.data-row td\\[data-cell="${cellName}"\\]`), cellName);
   }
-  // the polish layer's 5-column 286px-capped detail animation must not leak into phones
+  // the polish layer's 5-column detail grid must not leak into phones
   assert.match(mobileCss, /\.detail-row:not\(\[hidden\]\) \.detail-grid/);
   // phones start with the filter panel collapsed unless the user chose otherwise
   assert.match(appJs, /matchMedia\("\(max-width: 700px\)"\)\.matches/);
@@ -766,12 +766,19 @@ test("numeric table and metric values expose semantic tone classes", () => {
   }
 });
 
-test("detail drawer summarizes build sections by visible counts", () => {
+test("detail drawer lists every build material with its quantity and cost", () => {
   assert.match(detailDrawerJs, /detailSectionTitle/);
-  assert.match(detailDrawerJs, /summary\.buildMaterials\.total/);
-  assert.match(detailDrawerJs, /summary\.buildMaterials\.names/);
-  assert.match(detailDrawerJs, /summary\.buildMaterials\.totalCost/);
-  assert.doesNotMatch(detailDrawerJs, /summary\.buildMaterials,[\s\S]*showRemaining:\s*false/);
+  assert.match(detailDrawerJs, /detail\.append\(buildSection\(summary\.buildMaterials\)\);/);
+  // One line for each material, from the same items the server sends (all of them), with the
+  // unpriced and thin-depth chips renderDetailList adds; the total under the list.
+  assert.match(detailDrawerJs, /const list = renderDetailList\(materials, materialLineHtml\);\n\s*list\.classList\.add\("material-list"\);/);
+  assert.match(detailDrawerJs, /<span>Materials total<\/span><span>\$\{costTotal\(materials\.totalCost, materials\.unpriced\)\}<\/span>/);
+  assert.match(detailDrawerJs, /detailSectionTitle\("Build \/ materials", `\$\{numericFormat\.format\(materials\.total\)\} total`\)/);
+  // An offer that is not built says so once, with no "0 materials / 0 ISK total" line.
+  assert.match(detailDrawerJs, /if \(materials\.total === 0\) \{\n[\s\S]*?none\.textContent = "No build materials";\n\s*build\.append\(none\);\n\s*return build;/);
+  // The names joined by commas are no longer what the drawer shows.
+  assert.doesNotMatch(detailDrawerJs, /buildMaterials\.names|materials\.names|material-summary"/);
+  assert.doesNotMatch(detailDrawerJs, /showRemaining:\s*false/);
 });
 
 test("diagnostics exports escapeHtml that escapes HTML special characters", () => {
@@ -814,7 +821,7 @@ test("detail drawer says unknown only for a cost group marked unpriced, and keep
   assert.match(detailDrawerJs, /function costTotal\(value, unpriced\) \{\s*return unpriced \? "unknown" : `\$\{compact\(value\)\} ISK`;\s*\}/);
   assert.match(detailDrawerJs, /const capitalUnpriced = Boolean\(summary\.requiredItems\.unpriced \|\| summary\.buildMaterials\.unpriced\);/);
   assert.match(detailDrawerJs, /costTotal\(summary\.store\.capitalRequired, capitalUnpriced\)/);
-  assert.match(detailDrawerJs, /costTotal\(summary\.buildMaterials\.totalCost, summary\.buildMaterials\.unpriced\)/);
+  assert.match(detailDrawerJs, /costTotal\(materials\.totalCost, materials\.unpriced\)/);
   // No other path prints "unknown" for a null value.
   assert.equal(detailDrawerJs.match(/"unknown"/g)?.length, 1);
 });

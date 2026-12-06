@@ -3,8 +3,10 @@
    Non-goals: changing the layout, colors, spacing, or visual character. */
 
 /* ---------- 2. Smoother detail-row expand ----------
-   Source toggles [hidden] instantly. Replace with a grid-rows animation
-   that opens the detail strip in 220ms. */
+   Source toggles [hidden] instantly. Replace with a grid-rows animation that opens the
+   detail strip in 240ms: .detail is a grid of one row that goes from 0fr to 1fr, so the
+   strip opens to whatever height its content has, with no fixed height to cut it off.
+   A closed strip is also taken out of the tab order (visibility), once it has closed. */
 .detail-row {
   display: table-row;
 }
@@ -15,19 +17,24 @@
   padding: 0;
   border-bottom: 0;
 }
+.detail-row .detail {
+  display: grid;
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transition: grid-template-rows 240ms cubic-bezier(.2,.7,.3,1), opacity 180ms ease, visibility 0s;
+}
+.detail-row[hidden] .detail {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: grid-template-rows 240ms cubic-bezier(.2,.7,.3,1), opacity 180ms ease, visibility 0s 240ms;
+}
 .detail-row .detail-grid {
   display: grid;
   grid-template-columns: var(--detail-cols);
-  overflow: hidden;
-  max-height: 286px;
-  opacity: 1;
-  transition: max-height 240ms cubic-bezier(.2,.7,.3,1), opacity 180ms ease;
-}
-.detail-row[hidden] .detail-grid {
-  max-height: 0;
-  opacity: 0;
-  pointer-events: none;
   min-height: 0;
+  overflow: hidden;
 }
 .detail-row[hidden] > td {
   border-bottom: 0;
@@ -108,7 +115,7 @@ th:not([aria-sort]) .sort-indicator {
 @media (prefers-reduced-motion: reduce) {
   .data-row td:nth-child(2)::after,
   .sort-indicator,
-  .detail-row .detail-grid {
+  .detail-row .detail {
     transition: none !important;
     animation: none !important;
   }

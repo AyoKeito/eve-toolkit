@@ -58,6 +58,15 @@ export function productLineHtml(item) {
   return `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / ${value}</span>`;
 }
 
+// A build material: its name, how many the job takes, and what that many cost. The average
+// price of one unit is the cost's tooltip. A material with no sell orders has no cost: say so.
+export function materialLineHtml(item) {
+  const priced = !item.unpriced && !isNoValue(item.totalValue);
+  const cost = item.unpriced ? "no sell orders" : `${compact(item.totalValue)} ISK`;
+  const each = priced && !isNoValue(item.avgPrice) ? ` title="avg ${ratio(item.avgPrice)} ISK each"` : "";
+  return `<strong>${escapeHtml(item.name)}</strong><span class="qty">× ${isk(item.quantity)}</span><span class="cost"${each}>${cost}</span>`;
+}
+
 // A source line. A buy-order sale lists the buy orders it fills. A sell-order listing takes no
 // order: every unit is valued at the cheapest ask, and the line names the order it was read from.
 export function sourceOrderHtml(item) {
@@ -117,6 +126,27 @@ export function storeSectionHtml(summary, row) {
   `;
 }
 
+// The build block: one line for each material (name, quantity, cost) and their total under
+// them. An offer that is not built says so in one line and shows no total.
+function buildSection(materials) {
+  const build = document.createElement("section");
+  build.innerHTML = detailSectionTitle("Build / materials", `${numericFormat.format(materials.total)} total`);
+  if (materials.total === 0) {
+    const none = document.createElement("p");
+    none.className = "detail-empty";
+    none.textContent = "No build materials";
+    build.append(none);
+    return build;
+  }
+  const list = renderDetailList(materials, materialLineHtml);
+  list.classList.add("material-list");
+  const total = document.createElement("p");
+  total.className = "material-summary-cost";
+  total.innerHTML = `<span>Materials total</span><span>${costTotal(materials.totalCost, materials.unpriced)}</span>`;
+  build.append(list, total);
+  return build;
+}
+
 function detailSummaryBlock(summary, row) {
   const detail = document.createElement("div");
   detail.className = "detail-grid";
@@ -140,16 +170,7 @@ function detailSummaryBlock(summary, row) {
   required.append(renderDetailList(summary.requiredItems, (item) => `<strong>${escapeHtml(item.name)}</strong><span>${isk(item.quantity)} units / ${costLine(item)}</span>`));
   detail.append(required);
 
-  const build = document.createElement("section");
-  build.innerHTML = detailSectionTitle("Build / materials", `${numericFormat.format(summary.buildMaterials.total)} total`);
-  const materialNames = document.createElement("p");
-  materialNames.className = "material-summary";
-  materialNames.textContent = summary.buildMaterials.names || "No build materials";
-  const materialCost = document.createElement("p");
-  materialCost.className = "material-summary-cost";
-  materialCost.textContent = `${numericFormat.format(summary.buildMaterials.total)} materials / ${costTotal(summary.buildMaterials.totalCost, summary.buildMaterials.unpriced)} total`;
-  build.append(materialNames, materialCost);
-  detail.append(build);
+  detail.append(buildSection(summary.buildMaterials));
 
   const orders = document.createElement("section");
   orders.innerHTML = detailSectionTitle("Source orders", `${numericFormat.format(summary.sourceOrders.total)} total`);
