@@ -47,10 +47,6 @@
     white-space: normal;
   }
 
-  .metric-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .control-ribbon {
     margin: 10px 10px 0;
   }
@@ -80,8 +76,6 @@
     padding: 10px;
   }
 
-  /* the metric strip keeps the 900px two-up layout — six stacked cards
-     cost 1.5 phone screens before the table */
   .grid-two {
     grid-template-columns: 1fr;
   }
@@ -124,6 +118,15 @@
 
   .floating-table-header {
     display: none !important;
+  }
+
+  /* a phone card shows a fixed set of cells, so there are no columns to choose */
+  .column-menu {
+    display: none;
+  }
+
+  .results-bar {
+    padding-left: 0;
   }
 
   table,

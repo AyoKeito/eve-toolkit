@@ -54,7 +54,8 @@ test("desktop CSS defines the two-zone workstation shell", () => {
   assert.match(style, /\.filter-edge-toggle\s*\{/);
   assert.doesNotMatch(style, /\.intelligence-rail\s*\{/);
   assert.match(style, /\.staleness-chips\s*\{/);
-  assert.match(style, /\.metric-strip\s*\{/);
+  assert.match(style, /\.results-bar\s*\{/);
+  assert.doesNotMatch(style, /\.metric-(strip|card)/);
 });
 
 test("desktop CSS overlays the filter toggle without reserving table width", () => {
@@ -84,8 +85,7 @@ test("desktop CSS keeps the full filter sidebar compact for 1080px tall viewport
   assert.doesNotMatch(style, /(^|\n)summary\s*\{/);
 });
 
-test("desktop CSS fits the concept metric strip and compact detail drawer above the fold", () => {
-  assert.match(style, /\.metric-strip\s*\{[\s\S]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\)/);
+test("desktop CSS fits the compact detail drawer above the fold", () => {
   assert.match(style, /:root\s*\{[\s\S]*--detail-cols:\s*1\.25fr\s+1fr\s+1fr\s+1\.45fr\s+1fr/);
   assert.match(style, /\.detail-grid\s*\{[\s\S]*grid-template-columns:\s*var\(--detail-cols\)/);
   // The drawer is as tall as its content. It used to stop at 286px, which cut the last lines
@@ -345,8 +345,16 @@ test("desktop CSS applies concept numeric color tones", () => {
   for (const selector of [".value-isk-lp", ".value-instant", ".value-patient", ".value-roi", ".value-cost", ".value-lp", ".value-volume"]) {
     assert.match(style, new RegExp(selector.replace(".", "\\.") + "\\s*\\{[\\s\\S]*color:"));
   }
-  assert.match(style, /\.metric-card\[data-value-tone="profit"\]\s+strong\s*\{/);
-  assert.match(style, /\.metric-card\[data-value-tone="cost"\]\s+strong\s*\{/);
+});
+
+test("the Advanced fold reads as a filter section heading and spaces its own groups", () => {
+  assert.match(style, /\.advanced-filters > summary\s*\{[^}]*text-transform:\s*uppercase/);
+  assert.match(style, /\.advanced-filters > summary::-webkit-details-marker\s*\{\s*display:\s*none/);
+  // The folded groups are not grid items of .filters, so the fold gives them their gap.
+  assert.match(style, /\.advanced-filters > \.filter-group \+ \.filter-group\s*\{\s*margin-top:\s*8px/);
+  // The open Columns menu lies over the table's first rows.
+  assert.match(style, /\.results-bar\s*\{[^}]*position:\s*relative[^}]*z-index:\s*5/);
+  assert.match(style, /\.column-menu-panel\s*\{[^}]*position:\s*absolute/);
 });
 
 test("desktop CSS exposes space risk, valuation, level 5 missions, and BPC as segmented ribbon filters", () => {

@@ -4,7 +4,7 @@ import { compact, isk, numericFormat, ratio, ratioFormat } from "./format.js";
 import { iconChip } from "./flags.js";
 
 // The expandable per-offer detail drawer: LP store facts, product/source/required/build
-// breakdowns, the patient-fill estimate and the profit sum. summarizeDetailDrawer (ui-model)
+// breakdowns, the sell-order time estimate and the profit sum. summarizeDetailDrawer (ui-model)
 // shapes the row into the grouped summary this renders.
 
 // A required input or build material with no sell orders: the row carries UNPRICED_INPUT, and the
@@ -113,15 +113,48 @@ function noFillReason(row) {
   return noAsk ? "no sell orders" : "no market history";
 }
 
+// How long a sell order takes to sell out, in the unit a person would say it in.
+export function fillDurationLabel(days) {
+  if (days < 1) return "under a day";
+  if (days < 13.5) {
+    const whole = Math.round(days);
+    return `about ${whole} ${whole === 1 ? "day" : "days"}`;
+  }
+  if (days < 59.5) return `about ${Math.round(days / 7)} weeks`;
+  if (days < 700) return `about ${Math.round(days / 30)} months`;
+  return `about ${numericFormat.format(Math.round(days / 365))} years`;
+}
+
+// The drawer's one line on selling by sell order. The numbers behind it are in the line's
+// tooltip (fillEstimateTitle).
 export function fillEstimateText(row) {
   const days = row?.days_to_fill;
-  if (isNoValue(days)) return `Est. patient fill: n/a (${noFillReason(row)})`;
-  const dayLabel = days < 10 ? ratioFormat.format(days) : numericFormat.format(Math.round(days));
+  if (isNoValue(days)) return `No sell-order estimate (${noFillReason(row)})`;
+  return `Sells in ${fillDurationLabel(days)} as a sell order`;
+}
+
+const fillEstimateIntro = "Estimate for a sell order of the primary output placed at the cheapest ask.";
+
+// The sum behind fillEstimateText: the units listed ahead, the daily rate they sell at and
+// the days that gives. A part the row does not carry is left out.
+export function fillEstimateTitle(row) {
+  const days = row?.days_to_fill;
+  if (isNoValue(days)) return `${fillEstimateIntro} It needs a sell order to price against and 28 days of market history.`;
+  const parts = [fillEstimateIntro];
   const queue = row?.fill_queue_ahead;
-  const queuePart = isNoValue(queue) ? "" : `, queue ${unitsLabel(Math.round(queue))} ahead`;
+  if (!isNoValue(queue)) {
+    const ahead = Math.round(queue);
+    parts.push(`${unitsLabel(ahead)} ${ahead === 1 ? "is" : "are"} already listed at or below that price and ${ahead === 1 ? "sells" : "sell"} first.`);
+  }
   const volume = row?.avg_daily_volume_28d;
-  const ratePart = isNoValue(volume) ? "" : `, ~${numericFormat.format(Math.round(volume / 2))}/day sell-side`;
-  return `Est. patient fill: ~${dayLabel} days${queuePart}${ratePart}`;
+  if (!isNoValue(volume)) {
+    const rate = volume / 2;
+    const rateLabel = rate >= 10 ? numericFormat.format(Math.round(rate)) : ratioFormat.format(rate);
+    parts.push(`About ${rateLabel} a day are bought from sell orders (half the 28-day average daily volume).`);
+  }
+  const dayLabel = days < 10 ? ratioFormat.format(days) : numericFormat.format(Math.round(days));
+  parts.push(`That gives ${dayLabel} days for those and your own units.`);
+  return parts.join(" ");
 }
 
 // How many of the other stores are named before the rest fold behind "+N more". A list up
@@ -271,7 +304,7 @@ function productsSection(summary, row) {
   products.append(renderDetailList(summary.products, productLineHtml, { unpricedChip: unpricedListingChip }));
   const fillEstimate = document.createElement("p");
   fillEstimate.className = "fill-estimate";
-  fillEstimate.title = "Estimated days for a sell listing of the primary output, placed at the cheapest ask, to fill: the units already listed at that price plus your quantity, against the sell-side half of daily volume.";
+  fillEstimate.title = fillEstimateTitle(row);
   fillEstimate.textContent = fillEstimateText(row);
   products.append(fillEstimate);
   return products;

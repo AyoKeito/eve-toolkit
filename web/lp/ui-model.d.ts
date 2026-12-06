@@ -89,22 +89,6 @@ export interface OfferLine {
   };
 }
 
-export interface OfferMetrics {
-  offerCount: number;
-  bestInstant: OfferRow | null;
-  bestPatient: OfferRow | null;
-  bestIskPerHour: number | null;
-  medianIskPerLp: number | null;
-  totalOffers: number;
-  totalLpVolume: number | null;
-  totalIskVolume: number | null;
-  priceHealth: {
-    label: string;
-    tone: "good" | "warn" | "bad" | "muted";
-    note: string;
-  };
-}
-
 export interface HealthPayload {
   /** Every issue counted; the header chip reads this with the owner view on (owner-view.js). */
   status?: string;
@@ -295,13 +279,14 @@ export function duplicateStoresDisabledReason(corpId: string | number | null | u
 export function corpListFromResponse(data: unknown): CorpList;
 export function offerRowKey(row: { offer_id?: number | string }): string;
 export function initiallyExpandedKey(rows: OfferRow[] | null | undefined, userKey: string | null | undefined): string | null;
+export const tableColumnKeys: string[];
+export const optionalColumnKeys: string[];
+export const defaultHiddenColumns: string[];
+export function parseHiddenColumns(stored: unknown): string[] | null;
+export function visibleColumnCount(hiddenColumns: string[]): number;
+export function resultsSummaryText(count: number, limit: number): string;
 export function healthRefreshAction(input: HealthRefreshInput): "skip" | "fetch" | "rerender";
 
-export function deriveOfferMetrics(
-  rows: OfferRow[] | null | undefined,
-  lpPerHourValue: string | null | undefined,
-  basisValue?: ValuationBasis
-): OfferMetrics;
 export function isNoValue(value: unknown): boolean;
 export function compactMagnitude(value: number, format: (value: number) => string, suffix?: string): string;
 export function formatDailyVolume(value: number | null | undefined): string;

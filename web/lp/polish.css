@@ -105,13 +105,7 @@ th:not([aria-sort]) .sort-indicator {
   color: color-mix(in srgb, var(--accent) 35%, var(--muted));
 }
 
-/* ---------- 6. Metric strip number, slight weight bump ---------- */
-.metric-card strong {
-  font-weight: 650;
-  letter-spacing: -0.005em;
-}
-
-/* ---------- 7. Reduced-motion respect ---------- */
+/* ---------- 6. Reduced-motion respect ---------- */
 @media (prefers-reduced-motion: reduce) {
   .data-row td:nth-child(2)::after,
   .sort-indicator,

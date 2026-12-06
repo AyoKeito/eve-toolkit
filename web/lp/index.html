@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-hidden-cols="instant patient roi cargo">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -141,6 +141,32 @@
             </div>
           </div>
           <div class="field-group">
+            <span class="field-label" title="Choose which market exit path drives ISK/LP, ISK/hr, and default ranking.">Valuation</span>
+            <input id="basis" name="basis" type="hidden" value="best" data-default-value="best" />
+            <div class="basis-filter" role="group" aria-label="Valuation basis">
+              <button type="button" data-basis-filter="instantSell" aria-label="Buy-order valuation" title="Use buy-order cashout for ISK/LP, ISK/hr, and default ranking." aria-pressed="false">
+                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14" /><path d="m7 10 5-5 5 5" /><path d="M5 19h14" /></svg>
+                <span>Buy</span>
+              </button>
+              <button type="button" data-basis-filter="patientSell" aria-label="Sell-order valuation" title="Use sell-order listing economics for ISK/LP, ISK/hr, and default ranking." aria-pressed="false">
+                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5" /><path d="m7 14 5 5 5-5" /><path d="M5 5h14" /></svg>
+                <span>Sell</span>
+              </button>
+              <button type="button" data-basis-filter="best" aria-label="Highest valuation" title="Use the higher of buy-order and sell-order ISK/LP." aria-pressed="true">
+                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m4 14 5-5 4 4 7-7" /><path d="M20 6v6h-6" /><path d="M4 20h16" /></svg>
+                <span>Highest</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <details id="advancedFilters" class="advanced-filters">
+          <summary title="Mission level, sorting, run and budget limits, quality filters, fees and skills.">
+            <span class="advanced-title">Advanced</span>
+            <span id="advancedChanged" class="advanced-changed" hidden></span>
+          </summary>
+        <section class="filter-group">
+          <div class="field-group">
             <span class="field-label" title="Corporation availability for normal level 5 mission agents.">Level 5 Missions</span>
             <input id="level5Missions" name="level5Missions" type="hidden" value="show" data-default-value="show" />
             <div class="level5-missions-filter" role="group" aria-label="Level 5 mission availability">
@@ -162,24 +188,6 @@
 
         <section class="filter-group">
           <h2>Ranking</h2>
-          <div class="field-group">
-            <span class="field-label" title="Choose which market exit path drives ISK/LP, ISK/hr, and default ranking.">Valuation</span>
-            <input id="basis" name="basis" type="hidden" value="best" data-default-value="best" />
-            <div class="basis-filter" role="group" aria-label="Valuation basis">
-              <button type="button" data-basis-filter="instantSell" aria-label="Buy-order valuation" title="Use buy-order cashout for ISK/LP, ISK/hr, and default ranking." aria-pressed="false">
-                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14" /><path d="m7 10 5-5 5 5" /><path d="M5 19h14" /></svg>
-                <span>Buy</span>
-              </button>
-              <button type="button" data-basis-filter="patientSell" aria-label="Sell-order valuation" title="Use sell-order listing economics for ISK/LP, ISK/hr, and default ranking." aria-pressed="false">
-                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 19V5" /><path d="m7 14 5 5 5-5" /><path d="M5 5h14" /></svg>
-                <span>Sell</span>
-              </button>
-              <button type="button" data-basis-filter="best" aria-label="Highest valuation" title="Use the higher of buy-order and sell-order ISK/LP." aria-pressed="true">
-                <svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="m4 14 5-5 4 4 7-7" /><path d="M20 6v6h-6" /><path d="M4 20h16" /></svg>
-                <span>Highest</span>
-              </button>
-            </div>
-          </div>
           <label>
             Sort By
             <select id="sortBy" name="sortBy" title="Choose the column that controls leaderboard ordering.">
@@ -322,6 +330,7 @@
             </label>
           </div>
         </section>
+        </details>
         </aside>
         <button id="toggleFilters" class="filter-edge-toggle" type="button" aria-controls="filtersPanel" aria-expanded="true" aria-label="Collapse filters" title="Collapse filters">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 5h16M4 19h16M4 5v14M9 5v14"/></svg>
@@ -330,37 +339,29 @@
       </div>
 
       <section class="results" aria-label="LP offer leaderboard">
-        <div class="metric-strip" aria-label="Leaderboard summary">
-          <article class="metric-card" data-value-tone="profit" title="Highest buy-order ISK per LP in the loaded rows.">
-            <span class="metric-label">Best ISK/LP (Buy)</span>
-            <strong id="metricBestInstant">-</strong>
-            <span id="metricBestInstantMeta" class="metric-note">waiting for rows</span>
-          </article>
-          <article class="metric-card" data-value-tone="success" title="Highest sell-order ISK per LP in the loaded rows.">
-            <span class="metric-label">Best ISK/LP (Sell)</span>
-            <strong id="metricBestPatient">-</strong>
-            <span id="metricBestPatientMeta" class="metric-note">waiting for rows</span>
-          </article>
-          <article class="metric-card" data-value-tone="info" title="Median displayed ISK per LP across loaded rows.">
-            <span class="metric-label">Median ISK/LP</span>
-            <strong id="metricMedianIskPerLp">-</strong>
-            <span class="metric-note">loaded rows</span>
-          </article>
-          <article class="metric-card" data-value-tone="info" title="Total LP needed by the loaded offers and run settings.">
-            <span class="metric-label">LP Volume</span>
-            <strong id="metricLpVolume">-</strong>
-            <span class="metric-note">loaded run cost</span>
-          </article>
-          <article class="metric-card" data-value-tone="cost" title="Total ISK required by the loaded offers and run settings.">
-            <span class="metric-label">ISK Volume</span>
-            <strong id="metricIskVolume">-</strong>
-            <span id="metricBestIskHour" class="metric-note">LP/hour value</span>
-          </article>
-          <article class="metric-card metric-health" title="Summary of price and quality warnings in the loaded rows.">
-            <span class="metric-label">Price Health</span>
-            <strong id="metricPriceHealth">-</strong>
-            <span id="metricPriceHealthNote" class="metric-note">waiting for rows</span>
-          </article>
+        <div class="results-bar">
+          <p id="resultsSummary" class="results-summary" role="status">Loading offers</p>
+          <details id="columnMenu" class="column-menu">
+            <summary title="Choose which columns the table shows. The choice is remembered in this browser.">Columns</summary>
+            <div class="column-menu-panel">
+              <div class="column-toggles" role="group" aria-label="Table columns">
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="lp" /> LP</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="isk" /> ISK</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="iskPerLp" /> ISK/LP</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="instant" /> Buy ISK/LP</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="patient" /> Sell ISK/LP</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="roi" /> ROI</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="iskHour" /> ISK/hr</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="cargo" /> m3</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="supply" /> Sold/day</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="flags" /> Flags</label>
+              </div>
+              <div class="column-menu-actions">
+                <button id="showAllColumns" type="button" title="Show every column.">Show all</button>
+                <button id="resetColumns" type="button" title="Back to the columns a new visitor sees.">Default</button>
+              </div>
+            </div>
+          </details>
         </div>
 
         <div id="tableWrap" class="table-wrap">
@@ -368,19 +369,19 @@
           <table>
             <thead>
               <tr>
-                <th class="rank-header" title="Leaderboard position after the active filters and sort.">Rank</th>
-                <th class="offer-header" title="LP store offer name.">Offer</th>
-                <th class="corp-header" title="NPC corporation that owns the LP store; non-highsec risk is flagged.">Corp</th>
-                <th data-sort="lp"><button class="sort-header" type="button" title="LP required for one run or the feasible run count.">LP<span class="sort-indicator"></span></button></th>
-                <th data-sort="isk"><button class="sort-header" type="button" title="ISK required by the LP store before market inputs.">ISK<span class="sort-indicator"></span></button></th>
-                <th data-sort="iskPerLp"><button class="sort-header" type="button" title="Displayed ISK per LP for the active ranking basis.">ISK/LP<span class="sort-indicator"></span></button></th>
-                <th data-sort="instant"><button class="sort-header" type="button" title="ISK per LP after selling to buy orders, net of tax.">Buy<span class="sort-indicator"></span></button></th>
-                <th data-sort="patient"><button class="sort-header" type="button" title="ISK per LP from sell-order listings, net of tax and broker fees.">Sell<span class="sort-indicator"></span></button></th>
-                <th data-sort="roi"><button class="sort-header" type="button" title="Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI.">ROI<span class="sort-indicator"></span></button></th>
-                <th data-sort="iskPerHour" class="isk-hour"><button class="sort-header" type="button" title="ISK per hour using the active valuation basis and LP/hour input.">ISK/hr<span class="sort-indicator"></span></button></th>
-                <th class="volume-header" title="Packaged cargo volume for the products.">m3</th>
-                <th data-sort="volume"><button class="sort-header" type="button" title="28-day average daily Jita market volume for the primary output item.">Sold/day<span class="sort-indicator"></span></button></th>
-                <th class="flags-header" title="Liquidity, price-quality, cargo-volume, access-risk, vanity, and stale-data warnings.">Flags</th>
+                <th data-col="rank" class="rank-header" title="Leaderboard position after the active filters and sort.">Rank</th>
+                <th data-col="offer" class="offer-header" title="LP store offer name.">Offer</th>
+                <th data-col="corp" class="corp-header" title="NPC corporation that owns the LP store; non-highsec risk is flagged.">Corp</th>
+                <th data-col="lp" data-sort="lp"><button class="sort-header" type="button" title="LP required for one run or the feasible run count.">LP<span class="sort-indicator"></span></button></th>
+                <th data-col="isk" data-sort="isk"><button class="sort-header" type="button" title="ISK required by the LP store before market inputs.">ISK<span class="sort-indicator"></span></button></th>
+                <th data-col="iskPerLp" data-sort="iskPerLp"><button class="sort-header" type="button" title="Displayed ISK per LP for the active ranking basis.">ISK/LP<span class="sort-indicator"></span></button></th>
+                <th data-col="instant" data-sort="instant"><button class="sort-header" type="button" title="ISK per LP after selling to buy orders, net of tax.">Buy<span class="sort-indicator"></span></button></th>
+                <th data-col="patient" data-sort="patient"><button class="sort-header" type="button" title="ISK per LP from sell-order listings, net of tax and broker fees.">Sell<span class="sort-indicator"></span></button></th>
+                <th data-col="roi" data-sort="roi"><button class="sort-header" type="button" title="Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI.">ROI<span class="sort-indicator"></span></button></th>
+                <th data-col="iskHour" data-sort="iskPerHour" class="isk-hour"><button class="sort-header" type="button" title="ISK per hour using the active valuation basis and LP/hour input.">ISK/hr<span class="sort-indicator"></span></button></th>
+                <th data-col="cargo" class="volume-header" title="Packaged cargo volume for the products.">m3</th>
+                <th data-col="supply" data-sort="volume"><button class="sort-header" type="button" title="28-day average daily Jita market volume for the primary output item.">Sold/day<span class="sort-indicator"></span></button></th>
+                <th data-col="flags" class="flags-header" title="Liquidity, price-quality, cargo-volume, access-risk, vanity, and stale-data warnings.">Flags</th>
               </tr>
             </thead>
             <tbody id="rows"></tbody>

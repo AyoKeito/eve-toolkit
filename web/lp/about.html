@@ -233,14 +233,14 @@ broker_fee_rate = max(
         <section>
           <h2 id="patient-fill-realism">Patient listing realism</h2>
           <p class="about-lead">The sell-order (patient) basis above assumes a listing fills in full at the cheapest ask. In reality a listing joins a queue and waits behind the orders already listed at that price.</p>
-          <p>Every row therefore carries an estimated fill time for the primary output, shown in the detail drawer:</p>
+          <p>Every row therefore carries an estimated fill time for the primary output. The detail drawer states it as a rounded duration, such as "Sells in about 2 days as a sell order", and the tooltip of that line gives the three numbers below:</p>
           <pre><code>queue_ahead  = sell-book units listed at or below the cheapest ask (the listing price)
 sell_rate    = 0.5 * avg_daily_volume_28d
 days_to_fill = (queue_ahead + quantity) / sell_rate</code></pre>
           <p>The <code>SLOW_FILL</code> flag uses this queue-aware estimate for the output leg: warn past 7 days, strong past 28. A product with no price to list at gets no <code>SLOW_FILL</code>.</p>
           <details>
             <summary>Why half of the daily volume, and when there is no estimate</summary>
-            <p>The 0.5 factor exists because ESI daily volume mixes both trade directions and only buyer-initiated trades consume the sell book; with no public split, half is the symmetric prior. Items with no market history get no estimate. A product with no sell order and no contract ask gets none either, because it has no price to list at; the drawer then reads "n/a (no sell orders)".</p>
+            <p>The 0.5 factor exists because ESI daily volume mixes both trade directions and only buyer-initiated trades consume the sell book; with no public split, half is the symmetric prior. Items with no market history get no estimate. A product with no sell order and no contract ask gets none either, because it has no price to list at; the drawer then reads "No sell-order estimate (no sell orders)".</p>
           </details>
           <details>
             <summary>The Realistic patient toggle</summary>

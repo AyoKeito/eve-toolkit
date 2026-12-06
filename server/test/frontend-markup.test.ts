@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { defaultHiddenColumns, optionalColumnKeys, tableColumnKeys } from "../../web/lp/ui-model.js";
 
 const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
 const aboutHtml = fs.readFileSync(path.resolve("web/lp/about.html"), "utf8");
@@ -84,16 +85,9 @@ test("LP pages expose canonical URLs and search result descriptions", () => {
   assert.match(aboutHtml, /<meta property="og:url" content="https:\/\/eve\.ayokei\.to\/lp\/about\.html" \/>/);
 });
 
-test("index page exposes metric strip and compact topbar status hooks", () => {
+test("index page exposes the results line and compact topbar status hooks", () => {
   for (const id of [
-    "metricBestInstant",
-    "metricBestPatient",
-    "metricMedianIskPerLp",
-    "metricLpVolume",
-    "metricIskVolume",
-    "metricPriceHealth",
-    "metricPriceHealthNote",
-    "metricBestIskHour",
+    "resultsSummary",
     "resultsLoadingState",
     "stalePrices",
     "staleLp",
@@ -104,7 +98,10 @@ test("index page exposes metric strip and compact topbar status hooks", () => {
     assert.match(html, new RegExp(`id="${id}"`));
   }
   assert.match(htmlBlock(/<header class="topbar">[\s\S]*?<\/header>/), /id="resultsLoadingState"/);
-  assert.match(html, /Median ISK\/LP/);
+  // The six summary cards over the table are gone: one line says what is listed.
+  assert.doesNotMatch(html, /metric-strip|metric-card|Median ISK\/LP/);
+  assert.match(appJs, /setText\("resultsSummary", resultsSummaryText\(rows\.length, rowLimit\)\);/);
+  assert.match(appJs, /params\.set\("n", String\(rowLimit\)\);/);
   assert.doesNotMatch(html, /Avg ISK\/LP \(Instant\)/);
   assert.doesNotMatch(html, /id="summaryOfferCount"/);
   assert.doesNotMatch(html, /id="totalExtractable"/);
@@ -364,7 +361,7 @@ test("dense filters and status chips expose explanatory hover tooltips", () => {
     "Hide corporations with no normal level 4 or 5 Security agents.",
     "Include faction warfare LP-store offers.",
     "Market prices: hot every 15 minutes, cold hourly.",
-    "Highest buy-order ISK per LP in the loaded rows."
+    "Choose which columns the table shows. The choice is remembered in this browser."
   ]) {
     assert.match(html, new RegExp(`title="${tooltip.replaceAll("/", "\\/")}"`), tooltip);
   }
@@ -697,7 +694,7 @@ test("leaderboard shows skeleton rows and reuses session-cached responses while 
   assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v5:"/);
   assert.match(appJs, /const storage = window\.sessionStorage;/);
   assert.match(appJs, /await loadCachedThenNetwork\(\{\s*cache: rowCache,/);
-  assert.match(appJs, /if \(cachedRows\) showRows\(cachedRows\);\s*else renderLoadingRows\(\);/);
+  assert.match(appJs, /if \(cachedRows\) \{\s*showRows\(cachedRows\);\s*\} else \{\s*renderLoadingRows\(\);/);
 });
 
 test("leaderboard guards offer rows from API with Array.isArray", () => {
@@ -757,10 +754,7 @@ test("leaderboard warns users when the API rate limit is hit", () => {
   assert.match(appJs, /messageCell\.textContent\s*=\s*apiErrorMessage\(error\)/);
 });
 
-test("numeric table and metric values expose semantic tone classes", () => {
-  for (const tone of ["profit", "success", "info", "cost"]) {
-    assert.match(html, new RegExp(`data-value-tone="${tone}"`));
-  }
+test("numeric table values expose semantic tone classes", () => {
   for (const className of ["value-lp", "value-cost", "value-instant", "value-patient", "value-roi", "value-volume"]) {
     assert.match(html, new RegExp(`class="[^"]*\\b${className}\\b`));
   }
@@ -891,9 +885,12 @@ test("realistic patient toggle and Advanced Broker Relations filter are URL-back
   assert.match(controlsArrayMatch[0], /"advBro"/);
 });
 
-test("detail drawer surfaces the estimated patient fill", () => {
+test("detail drawer surfaces the estimated sell-order time", () => {
   assert.match(detailDrawerJs, /function fillEstimateText\(row\)/);
-  assert.match(detailDrawerJs, /Est\. patient fill/);
+  assert.match(detailDrawerJs, /function fillEstimateTitle\(row\)/);
+  assert.match(detailDrawerJs, /`Sells in \$\{fillDurationLabel\(days\)\} as a sell order`/);
+  assert.match(detailDrawerJs, /fillEstimate\.title = fillEstimateTitle\(row\);/);
+  assert.doesNotMatch(detailDrawerJs, /Est\. patient fill/);
   assert.match(detailDrawerJs, /fillEstimate\.className = "fill-estimate"/);
   assert.match(detailDrawerJs, /row\?\.days_to_fill/);
   assert.match(detailDrawerJs, /row\?\.fill_queue_ahead/);
@@ -908,13 +905,96 @@ test("the methodology, the ISK budget tooltip and the drawer value a sell-order 
   assert.match(aboutHtml, /every unit is valued at the cheapest ask/);
   assert.match(aboutHtml, /queue_ahead {2}= sell-book units listed at or below the cheapest ask \(the listing price\)/);
   // No fill estimate for a product with no ask, and the drawer reason it gives.
-  assert.match(aboutHtml, /A product with no sell order and no contract ask gets none either, because it has no price to list at; the drawer then reads "n\/a \(no sell orders\)"\./);
+  assert.match(aboutHtml, /A product with no sell order and no contract ask gets none either, because it has no price to list at; the drawer then reads "No sell-order estimate \(no sell orders\)"\./);
   assert.doesNotMatch(aboutHtml, /volume-weighted list price|walked list price/);
   const budgetTitle = html.match(/<input id="iskBudget"[^>]*title="([^"]*)"/)?.[1] ?? "";
   assert.match(budgetTitle, /buy-order sale, required input or build material needs more than the saved top 50 orders/);
   assert.match(budgetTitle, /A sell-order listing is valued at the cheapest ask and never gets that flag\./);
-  assert.match(detailDrawerJs, /placed at the cheapest ask, to fill/);
+  assert.match(detailDrawerJs, /Estimate for a sell order of the primary output placed at the cheapest ask\./);
   assert.doesNotMatch(detailDrawerJs, /walked list price/);
+});
+
+test("the filter panel keeps four controls in view and folds the rest behind Advanced", () => {
+  const inView = htmlBlock(/<section class="filter-group">\s*<label>\s*Search item[\s\S]*?<\/section>/);
+  for (const id of ["search", "corpSearch", "maxRiskTier", "basis"]) {
+    assert.match(inView, new RegExp(`id="${id}"`), id);
+  }
+  assert.doesNotMatch(inView, /id="level5Missions"/);
+
+  const advanced = htmlBlock(/<details id="advancedFilters" class="advanced-filters">[\s\S]*?<\/details>/);
+  // Closed in the markup: it opens only where this browser left it open.
+  assert.doesNotMatch(advanced, /<details[^>]*\sopen/);
+  for (const id of [
+    "level5Missions",
+    "sortBy",
+    "runs",
+    "maxM3",
+    "lpBudget",
+    "iskBudget",
+    "lpPerHour",
+    "minVolume",
+    "jita44Only",
+    "hideSuspicious",
+    "hideVanity",
+    "hideNoSecurity",
+    "includeFW",
+    "includeSpecial",
+    "showDuplicateStores",
+    "realisticPatient",
+    "bpc",
+    "acc",
+    "bro",
+    "advBro",
+    "factionStand",
+    "corpStand"
+  ]) {
+    assert.match(advanced, new RegExp(`id="${id}"`), id);
+  }
+  for (const id of ["search", "corp", "faction", "maxRiskTier", "basis"]) {
+    assert.doesNotMatch(advanced, new RegExp(`id="${id}"`), id);
+  }
+  // The count of folded controls that are off their defaults, empty until the script fills it.
+  assert.match(advanced, /<span id="advancedChanged" class="advanced-changed" hidden><\/span>/);
+  assert.match(appJs, /if \(!input \|\| !details\.contains\(input\)\) continue;/);
+  assert.match(appJs, /badge\.textContent = changed === 0 \? "" : `\$\{changed\} changed`;/);
+  // Every load refreshes it, with the URL.
+  assert.match(appJs, /updateSortHeaders\(\);\s*syncAdvancedChanged\(\);/);
+  assert.match(appJs, /details\.open = readSetting\(advancedFiltersOpenKey\) === "1";/);
+});
+
+test("the table shows nine columns to a new visitor and the Columns menu offers the rest", () => {
+  // A header and its body cells carry the same key, in table order.
+  const headerKeys = [...htmlBlock(/<thead>[\s\S]*?<\/thead>/).matchAll(/<th data-col="([^"]+)"/g)].map((match) => match[1]);
+  const cellKeys = [...htmlBlock(/<template id="rowTemplate">[\s\S]*?<\/template>/).matchAll(/<td data-cell="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(headerKeys, tableColumnKeys);
+  assert.deepEqual(cellKeys, tableColumnKeys);
+
+  // The markup hides the default columns before the script runs, and the menu has one box
+  // for every column that can be hidden.
+  assert.match(html, new RegExp(`<html lang="en" data-hidden-cols="${defaultHiddenColumns.join(" ")}">`));
+  const toggleKeys = [...html.matchAll(/data-column-toggle="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(toggleKeys, optionalColumnKeys);
+  assert.match(html, /<button id="showAllColumns" type="button"/);
+  assert.match(html, /<button id="resetColumns" type="button"/);
+
+  // One hide rule for each of those columns, on desktop only: a phone card picks its own cells.
+  const styleCss = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
+  const hideRule = styleCss.match(/@media \(min-width: 701px\) \{\s*\[data-hidden-cols[\s\S]*?display: none;\s*\}\s*\}/)?.[0] ?? "";
+  for (const key of optionalColumnKeys) {
+    assert.ok(hideRule.includes(`[data-hidden-cols~="${key}"] :is(th[data-col="${key}"], td[data-cell="${key}"])`), key);
+  }
+  assert.doesNotMatch(mobileCss, /data-hidden-cols/);
+  assert.match(mobileCss, /\.column-menu\s*\{\s*display:\s*none/);
+
+  // A full-width cell spans the columns that are shown, and a skeleton cell carries its
+  // column key so a hidden column has no skeleton bar.
+  assert.match(appJs, /document\.documentElement\.dataset\.hiddenCols = hidden\.join\(" "\);/);
+  assert.match(appJs, /for \(const cell of \$\("rows"\)\.querySelectorAll\("td\[colspan\]"\)\) cell\.colSpan = span;/);
+  assert.match(appJs, /detailRow\.firstElementChild\.colSpan = columnSpan;/);
+  assert.match(appJs, /messageCell\.colSpan = visibleColumnCount\(hiddenColumns\);/);
+  assert.match(appJs, /tableColumnKeys\.map\(\(key, index\) => `<td data-cell="\$\{key\}">/);
+  // The ISK/LP cell's tooltip gives both values while the Buy and Sell columns are hidden.
+  assert.match(appJs, /cells\.iskPerLp\.title = iskPerLpTitle\(row\);/);
 });
 
 test("ISK/hour column blanks contract-priced rows with an explanatory tooltip", () => {

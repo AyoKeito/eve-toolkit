@@ -196,8 +196,7 @@ h1 {
 
 .filters,
 .table-wrap,
-.summary-strip,
-.metric-card {
+.summary-strip {
   border: 1px solid var(--line);
   border-radius: 8px;
   background: linear-gradient(180deg, var(--panel-2), var(--panel));
@@ -329,6 +328,66 @@ h1 {
   line-height: 1;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+/* The controls most visitors never touch fold behind one row (index.html #advancedFilters).
+   The row reads like a section heading; its count says how many folded controls are off
+   their defaults. */
+.advanced-filters {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.advanced-filters > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.advanced-filters > summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-filters > summary::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: -3px 4px 0 auto;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  opacity: 0.7;
+  transform: rotate(45deg);
+}
+
+.advanced-filters[open] > summary::after {
+  margin-top: 3px;
+  transform: rotate(-135deg);
+}
+
+.advanced-filters[open] > summary {
+  margin-bottom: 8px;
+}
+
+.advanced-changed {
+  color: var(--warning);
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* the folded groups are not grid items of .filters, so they space themselves */
+.advanced-filters > .filter-group + .filter-group {
+  margin-top: 8px;
 }
 
 label,
@@ -676,85 +735,110 @@ html.mfg-mode .workstation {
   gap: 12px;
 }
 
-.metric-strip {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 0;
-  overflow: hidden;
+/* The line over the table: what is listed, and the Columns menu. It sits above the table
+   so the open menu covers the first rows. */
+.results-bar {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 30px;
+  padding-left: 12px;
+}
+
+.results-summary {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.column-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.column-menu > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 11px;
   border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.column-menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.column-menu > summary:hover,
+.column-menu[open] > summary {
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.column-menu-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  display: grid;
+  gap: 8px;
+  min-width: 176px;
+  padding: 10px;
+  border: 1px solid var(--line-strong);
   border-radius: 8px;
-  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  background: var(--panel-2);
   box-shadow: var(--shadow);
 }
 
-.metric-card {
-  border: 0;
-  border-right: 1px solid var(--line);
-  border-radius: 0;
-  min-width: 0;
-  padding: 14px 18px;
-  background: transparent;
-  box-shadow: none;
+.column-toggles {
+  display: grid;
+  gap: 1px;
 }
 
-.metric-card:last-child {
-  border-right: 0;
-}
-
-.metric-label,
-.metric-note {
-  display: block;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.metric-label {
-  color: var(--subtle);
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-}
-
-.metric-card strong {
-  display: block;
-  overflow: hidden;
-  margin-top: 5px;
+.column-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
   color: var(--text);
-  font-size: 21px;
-  line-height: 1.1;
-  text-overflow: ellipsis;
+  cursor: pointer;
   white-space: nowrap;
-  font-variant-numeric: tabular-nums;
 }
 
-.metric-card[data-value-tone="profit"] strong {
-  color: var(--profit);
+.column-toggle input {
+  width: 14px;
+  height: 14px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
 }
 
-.metric-card[data-value-tone="success"] strong {
-  color: var(--success);
+.column-menu-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
 }
 
-.metric-card[data-value-tone="info"] strong {
-  color: var(--focus);
+.column-menu-actions button {
+  min-height: 26px;
+  padding: 0 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.metric-card[data-value-tone="cost"] strong {
-  color: var(--warning);
-}
-
-.metric-card[data-tone="good"] strong {
-  color: var(--success);
-}
-
-.metric-card[data-tone="warn"] strong {
-  color: var(--warning);
-}
-
-.metric-card[data-tone="bad"] strong {
-  color: var(--danger);
+.column-menu-actions button:hover {
+  color: var(--text);
 }
 
 .summary-strip {
@@ -975,6 +1059,24 @@ td:nth-child(13) {
 td:nth-child(13) {
   white-space: normal;
   overflow: visible;
+}
+
+/* Columns switched off in the Columns menu: app.js applyHiddenColumns writes their keys to
+   <html data-hidden-cols>, and index.html ships the default list. Desktop only: a phone
+   card lays out its own cells (mobile.css). */
+@media (min-width: 701px) {
+  [data-hidden-cols~="lp"] :is(th[data-col="lp"], td[data-cell="lp"]),
+  [data-hidden-cols~="isk"] :is(th[data-col="isk"], td[data-cell="isk"]),
+  [data-hidden-cols~="iskPerLp"] :is(th[data-col="iskPerLp"], td[data-cell="iskPerLp"]),
+  [data-hidden-cols~="instant"] :is(th[data-col="instant"], td[data-cell="instant"]),
+  [data-hidden-cols~="patient"] :is(th[data-col="patient"], td[data-cell="patient"]),
+  [data-hidden-cols~="roi"] :is(th[data-col="roi"], td[data-cell="roi"]),
+  [data-hidden-cols~="iskHour"] :is(th[data-col="iskHour"], td[data-cell="iskHour"]),
+  [data-hidden-cols~="cargo"] :is(th[data-col="cargo"], td[data-cell="cargo"]),
+  [data-hidden-cols~="supply"] :is(th[data-col="supply"], td[data-cell="supply"]),
+  [data-hidden-cols~="flags"] :is(th[data-col="flags"], td[data-cell="flags"]) {
+    display: none;
+  }
 }
 
 /* anchor targets must clear the sticky topbar (65px tall on the about page, as on the

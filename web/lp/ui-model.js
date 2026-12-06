@@ -21,48 +21,6 @@ export function formatDailyVolume(value) {
   return compactMagnitude(value, (n) => wholeNumberFormat.format(n), "/d");
 }
 
-export function deriveOfferMetrics(rows, lpPerHourValue, basisValue = "best") {
-  const list = Array.isArray(rows) ? rows : [];
-  const basis = normalizeBasis(basisValue);
-  const bestInstant = maxByNumber(list, "isk_per_lp_instant");
-  const bestPatient = maxByNumber(list, "isk_per_lp_patient");
-  // "Best ISK/hr" multiplies an ISK/LP basis by LP/hour, so it may only consider rows that
-  // actually have a sustainable hourly rate. Contract-priced rows deliberately show "—" in the
-  // table (their isk_per_hour is null server-side) because those items sell only a few times a
-  // day game-wide; including them here would fabricate an hourly income the market cannot absorb.
-  const bestBasis = maxByValue(
-    list.filter((row) => !row.contract_priced),
-    (row) => offerIskPerLp(row, basis)
-  );
-  const iskPerLpValues = list
-    .map((row) => offerIskPerLp(row, basis))
-    .filter((value) => typeof value === "number" && Number.isFinite(value));
-  // Same rate the server multiplies the table's isk_per_hour by, so the card and the
-  // ISK/hr column always agree (a 0, blank or negative input means the default).
-  const lpPerHour = effectiveLpPerHour(lpPerHourValue);
-  const bestIskPerHour = bestBasis?.value != null ? round2(bestBasis.value * lpPerHour) : null;
-  // row.lp_cost is already the all-runs total (per-run cost * runs server-side),
-  // so no runs multiplier here; mirrors totalIskVolume below.
-  const totalLpVolume = sumBy(list, (row) => row.lp_cost);
-  // A null capital_required is unknown (a cost leg has no sell orders): leave it out of the
-  // total rather than substituting the LP-store ISK fee.
-  const totalIskVolume = sumBy(list, (row) => (row.capital_required === undefined ? row.isk_cost : row.capital_required));
-  const flaggedRows = list.filter((row) => Array.isArray(row.flags) && row.flags.length > 0);
-  const strongRows = flaggedRows.filter((row) => row.flags.some((flag) => flag.severity === "strong"));
-
-  return {
-    offerCount: list.length,
-    bestInstant,
-    bestPatient,
-    bestIskPerHour,
-    medianIskPerLp: medianNumber(iskPerLpValues),
-    totalOffers: list.length,
-    totalLpVolume: list.length ? totalLpVolume : null,
-    totalIskVolume: list.length ? totalIskVolume : null,
-    priceHealth: classifyPriceHealth(list.length, flaggedRows.length, strongRows.length)
-  };
-}
-
 export function offerIskPerLp(row, basisValue = "best") {
   if (!row) return null;
   const basis = normalizeBasis(basisValue);
@@ -501,13 +459,54 @@ export function offerRowKey(row) {
 
 // Which row is expanded when a list is rendered. `userKey` records what the user did since
 // the current load started: undefined (no click), null (they closed the open row) or the
-// offer key of the row they opened. Their row stays open if it is still listed, a closed
-// row stays closed, and otherwise the first row opens.
+// offer key of the row they opened. Their row stays open if it is still listed. No row
+// opens by itself: a drawer is shown only for a row the user selected.
 export function initiallyExpandedKey(rows, userKey) {
   const list = Array.isArray(rows) ? rows : [];
-  if (userKey === null) return null;
-  if (userKey !== undefined && list.some((row) => offerRowKey(row) === userKey)) return userKey;
-  return list.length > 0 ? offerRowKey(list[0]) : null;
+  if (userKey === null || userKey === undefined) return null;
+  return list.some((row) => offerRowKey(row) === userKey) ? userKey : null;
+}
+
+// The leaderboard's columns in table order: the data-cell of a body cell and the data-col of
+// its header (index.html).
+export const tableColumnKeys = ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "flags"];
+
+// Rank, offer and corporation say which row it is and always show. The Columns menu offers
+// the rest.
+export const optionalColumnKeys = tableColumnKeys.slice(3);
+
+// Hidden until the visitor ticks them in the Columns menu: the buy-order and sell-order
+// ISK/LP (the ISK/LP column already shows the one the Valuation switch picks), ROI and cargo
+// volume. Must equal the data-hidden-cols attribute of <html> in index.html, which hides
+// them before this script runs.
+export const defaultHiddenColumns = ["instant", "patient", "roi", "cargo"];
+
+// The hidden columns a browser saved (a JSON array of column keys), in table order. Null
+// for anything else, a list naming a column the menu does not offer included: the caller
+// then uses the defaults.
+export function parseHiddenColumns(stored) {
+  if (typeof stored !== "string") return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(stored);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || !parsed.every((key) => optionalColumnKeys.includes(key))) return null;
+  return optionalColumnKeys.filter((key) => parsed.includes(key));
+}
+
+// How many columns the table shows with these hidden: the colspan of a full-width cell.
+export function visibleColumnCount(hiddenColumns) {
+  return tableColumnKeys.length - hiddenColumns.length;
+}
+
+// The line over the table. `limit` is the most rows the page asks for: a full answer is
+// the top of a longer list.
+export function resultsSummaryText(count, limit) {
+  if (!(count > 0)) return "No offers match the current filters.";
+  const offers = count >= limit ? `Top ${limit} offers` : `${count} ${plural(count, "offer")}`;
+  return `${offers}. Select a row to see its breakdown.`;
 }
 
 // The header health state from /api/health visitor_status, which counts data problems only (a
@@ -606,41 +605,6 @@ export function healthRefreshAction({ hidden, inFlight, nowMs, lastAttemptMs, in
   return "rerender";
 }
 
-function classifyPriceHealth(rowCount, flaggedCount, strongCount) {
-  if (!rowCount) return { label: "No data", tone: "muted", note: "waiting for rows" };
-  if (strongCount > 0) return { label: "Risk", tone: "bad", note: `${strongCount} strong ${plural(strongCount, "flag")}` };
-  if (flaggedCount > 0) return { label: "Watch", tone: "warn", note: `${flaggedCount} flagged ${plural(flaggedCount, "row")}` };
-  return { label: "Healthy", tone: "good", note: "no active flags" };
-}
-
-function maxByNumber(rows, key) {
-  let best = null;
-  for (const row of rows) {
-    const value = row?.[key];
-    if (typeof value !== "number" || Number.isNaN(value)) continue;
-    if (!best || value > best[key]) best = row;
-  }
-  return best;
-}
-
-function maxByValue(rows, getValue) {
-  let best = null;
-  for (const row of rows) {
-    const value = getValue(row);
-    if (typeof value !== "number" || Number.isNaN(value)) continue;
-    if (!best || value > best.value) best = { row, value };
-  }
-  return best;
-}
-
-function medianNumber(values) {
-  if (!values.length) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const middle = Math.floor(sorted.length / 2);
-  const value = sorted.length % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
-  return round2(value);
-}
-
 function cappedItems(items, limit, normalize = normalizeLine) {
   const mapped = items.map((item) => normalize(item));
   // An unpriced line makes the total unknown; the drawer says "unknown" only then and
@@ -694,10 +658,6 @@ function sumBy(rows, getValue) {
     total += value;
   }
   return hasValue ? total : null;
-}
-
-function round2(value) {
-  return Math.round(value * 100) / 100;
 }
 
 function plural(count, word) {

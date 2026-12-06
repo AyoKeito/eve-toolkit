@@ -15,7 +15,7 @@ import {
   classifyHealth,
   cargoFlag,
   DEFAULT_LP_PER_HOUR as CLIENT_DEFAULT_LP_PER_HOUR,
-  deriveOfferMetrics,
+  defaultHiddenColumns,
   duplicateStoresDisabledReason,
   effectiveLpPerHour,
   formatDailyVolume,
@@ -26,11 +26,16 @@ import {
   offerIskPerLp,
   offerRoi,
   offerRowKey,
+  optionalColumnKeys,
   ownerSearchStatus,
+  parseHiddenColumns,
   resolveCorpOption,
   resolveLinkedCorp,
+  resultsSummaryText,
   selectLatestFetcherStatus,
-  summarizeDetailDrawer
+  summarizeDetailDrawer,
+  tableColumnKeys,
+  visibleColumnCount
 } from "../../web/lp/ui-model.js";
 import { createRowCache, loadCachedThenNetwork, type RowCacheStorage } from "../../web/lp/row-cache.js";
 import { applyOwnerViewSwitch, initializeOwnerView, ownerViewStorageKey } from "../../web/lp/owner-view.js";
@@ -54,92 +59,6 @@ export async function resolve(specifier, context, next) {
 function importWebModule(relativePath: string): Promise<Record<string, unknown>> {
   return import(pathToFileURL(path.resolve(relativePath)).href) as Promise<Record<string, unknown>>;
 }
-
-const rows = [
-  {
-    offer_id: 101,
-    corp_name: "Nugoeihuvi Corporation",
-    offer_name: "Agency 'Hardshell' TB5 Dose III",
-    isk_per_lp_instant: 2732.41,
-    isk_per_lp_patient: 3842.18,
-    roi_instant: 0.406,
-    lp_cost: 150000,
-    isk_cost: 409860000,
-    capital_required: 500000000,
-    runs: 1,
-    cargo_m3: 0.01,
-    days_of_supply: 2.3,
-    risk_tier: "HIGHSEC",
-    flags: [{ code: "LOW_VOLUME", severity: "warn" }]
-  },
-  {
-    offer_id: 102,
-    corp_name: "Blood Raiders",
-    offer_name: "Covenant Module",
-    isk_per_lp_instant: 2415.77,
-    isk_per_lp_patient: 4128.77,
-    roi_instant: 0.71,
-    lp_cost: 180000,
-    isk_cost: 434840000,
-    capital_required: 700000000,
-    runs: 2,
-    cargo_m3: 1.4,
-    days_of_supply: 1.2,
-    risk_tier: "LOWSEC",
-    flags: []
-  }
-];
-
-test("deriveOfferMetrics returns desktop metric-strip values from loaded rows", () => {
-  const metrics = deriveOfferMetrics(rows, "30000");
-
-  assert.equal(metrics.offerCount, 2);
-  assert.equal(metrics.bestInstant?.corp_name, "Nugoeihuvi Corporation");
-  assert.equal(metrics.bestInstant?.isk_per_lp_instant, 2732.41);
-  assert.equal(metrics.bestPatient?.corp_name, "Blood Raiders");
-  assert.equal(metrics.bestPatient?.isk_per_lp_patient, 4128.77);
-  assert.equal(metrics.bestIskPerHour, 123863100);
-  assert.equal(metrics.medianIskPerLp, 3985.48);
-  // lp_cost rows arrive from the API as all-runs totals (the runs: 2 row's 180000 already
-  // covers both runs), so LP volume is a plain sum, not 150000 + 180000 * 2.
-  assert.equal(metrics.totalLpVolume, 330000);
-  assert.equal(metrics.totalIskVolume, 1200000000);
-  assert.deepEqual(metrics.priceHealth, { label: "Watch", tone: "warn", note: "1 flagged row" });
-});
-
-test("deriveOfferMetrics summarizes displayed ISK/LP instead of instant-only liquidation", () => {
-  const metrics = deriveOfferMetrics(
-    [
-      { isk_per_lp_instant: -50000, isk_per_lp_patient: 270700 },
-      { isk_per_lp_instant: 1200, isk_per_lp_patient: 1500 },
-      { isk_per_lp_instant: -1000, isk_per_lp_patient: 4000 }
-    ],
-    "30000"
-  );
-
-  assert.equal(metrics.medianIskPerLp, 4000);
-});
-
-test("deriveOfferMetrics scales ISK/hour from the active valuation basis", () => {
-  const row = { isk_per_lp_instant: -12958.28, isk_per_lp_patient: 26447.11 };
-
-  assert.equal(deriveOfferMetrics([row], "30000", "instantSell").bestIskPerHour, -388748400);
-  assert.equal(deriveOfferMetrics([row], "30000", "patientSell").bestIskPerHour, 793413300);
-  assert.equal(deriveOfferMetrics([row], "30000", "best").bestIskPerHour, 793413300);
-});
-
-test("deriveOfferMetrics handles empty rows without fake values", () => {
-  const metrics = deriveOfferMetrics([], "30000");
-
-  assert.equal(metrics.offerCount, 0);
-  assert.equal(metrics.bestInstant, null);
-  assert.equal(metrics.bestPatient, null);
-  assert.equal(metrics.bestIskPerHour, null);
-  assert.equal(metrics.medianIskPerLp, null);
-  assert.equal(metrics.totalLpVolume, null);
-  assert.equal(metrics.totalIskVolume, null);
-  assert.deepEqual(metrics.priceHealth, { label: "No data", tone: "muted", note: "waiting for rows" });
-});
 
 test("offerIskPerLp uses explicit API value before display fallback", () => {
   assert.equal(offerIskPerLp({ isk_per_lp: 3910, isk_per_lp_instant: 2732.41, isk_per_lp_patient: 3842.18 }), 3910);
@@ -395,8 +314,9 @@ test("app.js touches localStorage and sessionStorage only inside a try block", (
     .map((line, index) => ({ line, index }))
     // `localStorage.getItem(...)`, `window.sessionStorage;`: the object used, not the word in a message.
     .filter(({ line }) => !line.trim().startsWith("//") && /(^|[^\w"'`])(window\.)?(localStorage|sessionStorage)(\.\w|;\s*$)/.test(line));
-  // filtersCollapsed read and write, the manufacturing ribbon read and write, the row cache.
-  assert.equal(accesses.length, 5, `storage accesses found on lines: ${accesses.map(({ index }) => index + 1).join(", ")}`);
+  // filtersCollapsed read and write, the manufacturing ribbon read and write, the display
+  // settings read and write (the Advanced fold, the Columns menu), the row cache.
+  assert.equal(accesses.length, 7, `storage accesses found on lines: ${accesses.map(({ index }) => index + 1).join(", ")}`);
   for (const { line, index } of accesses) {
     assert.match(lines[index - 1] ?? "", /\btry \{\s*$/, `app.js line ${index + 1} reads or writes storage outside a try block: ${line.trim()}`);
   }
@@ -652,7 +572,7 @@ test("the drawer writes one unit in the singular", async () => {
   const drawer = await importWebModule("web/lp/detail-drawer.js");
   const unitsLabel = drawer.unitsLabel as (quantity: number) => string;
   const requiredLineHtml = drawer.requiredLineHtml as (item: unknown) => string;
-  const fillEstimateText = drawer.fillEstimateText as (row: unknown) => string;
+  const fillEstimateTitle = drawer.fillEstimateTitle as (row: unknown) => string;
   assert.equal(unitsLabel(1), "1 unit");
   assert.equal(unitsLabel(2), "2 units");
   assert.equal(unitsLabel(0), "0 units");
@@ -668,8 +588,8 @@ test("the drawer writes one unit in the singular", async () => {
 
   // 'Pluto' Ice Harvesting Drone (live row): one unit is listed ahead of the seller.
   assert.match(
-    fillEstimateText({ days_to_fill: 5.42, fill_queue_ahead: 1, avg_daily_volume_28d: 1.85, product_value_patient: 1_424_500_000 }),
-    /^Est\. patient fill: ~5[.,]42 days, queue 1 unit ahead, ~1\/day sell-side$/
+    fillEstimateTitle({ days_to_fill: 5.42, fill_queue_ahead: 1, avg_daily_volume_28d: 1.85, product_value_patient: 1_424_500_000 }),
+    / 1 unit is already listed at or below that price and sells first\. /
   );
 });
 
@@ -1006,22 +926,22 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
   // Republic Fleet 220mm Autocannon: 12 days of history at 3.8 a day, but not one sell order.
   assert.equal(
     fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: 3.82142857142857, product_value_patient: null }),
-    "Est. patient fill: n/a (no sell orders)"
+    "No sell-order estimate (no sell orders)"
   );
   // Vehement Blueprint (manufacture): the built hull has an ask but no 28-day volume.
   assert.equal(
     fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: null, product_value_patient: 22_695_000_000 }),
-    "Est. patient fill: n/a (no market history)"
+    "No sell-order estimate (no market history)"
   );
   // Gratuity for Warden Connection Harmonic: neither.
   assert.equal(
     fillEstimateText({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: null, product_value_patient: null }),
-    "Est. patient fill: n/a (no sell orders, no market history)"
+    "No sell-order estimate (no sell orders, no market history)"
   );
-  // A row with an estimate is unchanged: Zainou 'Gypsy' SA-705 at runs=10.
+  // A row with an estimate says how long: Zainou 'Gypsy' SA-705 at runs=10, 52 days.
   assert.equal(
     fillEstimateText({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5, product_value_patient: 1_320_000_000 }),
-    "Est. patient fill: ~52 days, queue 3 units ahead, ~0/day sell-side"
+    "Sells in about 7 weeks as a sell order"
   );
 
   // Several outputs (a variant: no live offer has two products today). product_value_patient is
@@ -1037,16 +957,16 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
   });
   // The primary output (the hull) has an ask but no history; the second output has no ask. Before:
   // "no sell orders, no market history".
-  assert.equal(fillEstimateText(twoOutputs([vehementLine, autocannonLine])), "Est. patient fill: n/a (no market history)");
+  assert.equal(fillEstimateText(twoOutputs([vehementLine, autocannonLine])), "No sell-order estimate (no market history)");
   // The primary output's own line has no ask: both causes.
-  assert.equal(fillEstimateText(twoOutputs([autocannonLine, vehementLine])), "Est. patient fill: n/a (no sell orders, no market history)");
+  assert.equal(fillEstimateText(twoOutputs([autocannonLine, vehementLine])), "No sell-order estimate (no sell orders, no market history)");
   // The buy-order basis lists buy-order sales, which carry no ask: only the missing history is known.
   const instantLines = [vehementLine, { ...autocannonLine, unpriced: undefined }];
-  assert.equal(fillEstimateText(twoOutputs(instantLines)), "Est. patient fill: n/a (no market history)");
+  assert.equal(fillEstimateText(twoOutputs(instantLines)), "No sell-order estimate (no market history)");
   // With history, a missing estimate can only be the primary output's missing ask.
   assert.equal(
     fillEstimateText({ ...twoOutputs([vehementLine, autocannonLine]), avg_daily_volume_28d: 3.82142857142857 }),
-    "Est. patient fill: n/a (no sell orders)"
+    "No sell-order estimate (no sell orders)"
   );
   // A full row (/api/offers/:id) carries the walks: the primary listing's ask decides.
   const fullRow = (primaryAsk: null | { price: number }) => ({
@@ -1055,8 +975,8 @@ test("the drawer says why a row has no fill estimate: no ask to list at, no mark
     product_value_patient: null,
     sales_targets: [{ walk: { ask: primaryAsk } }, { walk: { ask: null } }]
   });
-  assert.equal(fillEstimateText(fullRow({ price: 22_695_000_000 })), "Est. patient fill: n/a (no market history)");
-  assert.equal(fillEstimateText(fullRow(null)), "Est. patient fill: n/a (no sell orders, no market history)");
+  assert.equal(fillEstimateText(fullRow({ price: 22_695_000_000 })), "No sell-order estimate (no market history)");
+  assert.equal(fillEstimateText(fullRow(null)), "No sell-order estimate (no sell orders, no market history)");
 });
 
 test("the no-ask chip on a product is the NO_SELL_ORDERS row flag and opens its own row of the flag table, like a cost leg's UNPRICED_INPUT chip", async () => {
@@ -1268,18 +1188,6 @@ test("summarizeDetailDrawer keeps an absent cost absent, not unknown, when no le
   assert.equal(summary.buildMaterials.unpriced, undefined);
 });
 
-test("deriveOfferMetrics leaves rows with unknown capital out of the ISK total", () => {
-  const metrics = deriveOfferMetrics(
-    [
-      { offer_id: 1, lp_cost: 1000, isk_cost: 1000000, capital_required: 3000000, isk_per_lp_instant: 900, isk_per_lp_patient: 1000 },
-      { offer_id: 2, lp_cost: 1000, isk_cost: 1000000, capital_required: null, isk_per_lp_instant: null, isk_per_lp_patient: null }
-    ],
-    "30000"
-  );
-  // Before: the unpriced row fell back to its 1M LP-store fee, a total of 4M.
-  assert.equal(metrics.totalIskVolume, 3000000);
-});
-
 // ---------------------------------------------------------------------------
 // Real rows from the recomputed reference database (sortBy=roi and default bodies).
 // ---------------------------------------------------------------------------
@@ -1418,7 +1326,7 @@ test("the ROI cell shows the value the server sorts sortBy=roi by, for zero-LP a
 
 test("ROI header tooltip describes the active valuation basis, not buy orders only", () => {
   const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
-  const header = html.match(/<th data-sort="roi">[\s\S]*?<\/th>/)?.[0] ?? "";
+  const header = html.match(/<th[^>]*data-sort="roi"[^>]*>[\s\S]*?<\/th>/)?.[0] ?? "";
   assert.match(header, /title="Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI\."/);
   assert.doesNotMatch(header, /Buy-order profit/);
 });
@@ -1433,13 +1341,6 @@ test("LP/hour follows one rule on the client and the server: blank, zero, negati
     assert.equal(effectiveLpPerHour(raw), server, JSON.stringify(raw));
   }
   assert.equal(effectiveLpPerHour(undefined), parseOfferQuery({ query: {} } as never).lpPerHour);
-
-  // The metric strip's Best ISK/hr equals the table's ISK/hr (served at 30000 LP/hour) for
-  // every input the server replaces with the default. Before: '-' for all of these.
-  for (const raw of ["0", "", "-5000", "abc"]) {
-    assert.equal(deriveOfferMetrics([surgicalWarpDisruptProbe], raw).bestIskPerHour, surgicalWarpDisruptProbe.isk_per_hour, JSON.stringify(raw));
-  }
-  assert.equal(deriveOfferMetrics([surgicalWarpDisruptProbe], "45000").bestIskPerHour, 22026 * 45000);
 });
 
 test("LP/hour input and URL use the effective rate", () => {
@@ -2006,17 +1907,86 @@ test("the row the user opened during a load stays open when the network rows rep
   const networkRows = [surgicalWarpDisruptProbe, antipharmakonThureo];
   assert.equal(offerRowKey(antipharmakonThureo), "1000130016186");
 
-  // No click during the load: the first row opens.
-  assert.equal(initiallyExpandedKey(cachedRows, undefined), "1000130016217");
-  assert.equal(initiallyExpandedKey(networkRows, undefined), "1000144016106");
+  // No click during the load: no row opens by itself.
+  assert.equal(initiallyExpandedKey(cachedRows, undefined), null);
+  assert.equal(initiallyExpandedKey(networkRows, undefined), null);
   // The user opened Thureo on the cached rows: it is still open after the network render.
   assert.equal(initiallyExpandedKey(networkRows, offerRowKey(antipharmakonThureo)), "1000130016186");
   // The user closed the open row: nothing reopens.
   assert.equal(initiallyExpandedKey(networkRows, null), null);
-  // The user's row is not in the network rows: back to the first row.
-  assert.equal(initiallyExpandedKey(networkRows, offerRowKey(antipharmakonToxot)), "1000144016106");
+  // The user's row is not in the network rows: no row is open.
+  assert.equal(initiallyExpandedKey(networkRows, offerRowKey(antipharmakonToxot)), null);
   assert.equal(initiallyExpandedKey([], undefined), null);
   assert.equal(initiallyExpandedKey([], offerRowKey(antipharmakonThureo)), null);
+});
+
+test("the Columns menu's saved choice is a list of optional column keys; anything else means the defaults", () => {
+  assert.deepEqual(tableColumnKeys, ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "flags"]);
+  // Rank, offer and corporation always show.
+  assert.deepEqual(optionalColumnKeys, tableColumnKeys.slice(3));
+  assert.deepEqual(defaultHiddenColumns, ["instant", "patient", "roi", "cargo"]);
+  assert.ok(defaultHiddenColumns.every((key) => optionalColumnKeys.includes(key)));
+  // A new visitor sees nine columns; "Show all" gives the thirteen.
+  assert.equal(visibleColumnCount(defaultHiddenColumns), 9);
+  assert.equal(visibleColumnCount([]), 13);
+
+  // The saved list comes back in table order, without repeats.
+  assert.deepEqual(parseHiddenColumns('["roi","instant"]'), ["instant", "roi"]);
+  assert.deepEqual(parseHiddenColumns('["roi","roi"]'), ["roi"]);
+  assert.deepEqual(parseHiddenColumns("[]"), []);
+  // Nothing saved, not JSON, not a list, a column that always shows, an unknown column.
+  for (const bad of [null, undefined, "", "roi", "{", '{"roi":true}', '["rank"]', '["roi","nope"]', "[1]"]) {
+    assert.equal(parseHiddenColumns(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("the line over the table counts the offers and says when they are the top of a longer list", () => {
+  assert.equal(resultsSummaryText(100, 100), "Top 100 offers. Select a row to see its breakdown.");
+  assert.equal(resultsSummaryText(37, 100), "37 offers. Select a row to see its breakdown.");
+  assert.equal(resultsSummaryText(1, 100), "1 offer. Select a row to see its breakdown.");
+  assert.equal(resultsSummaryText(0, 100), "No offers match the current filters.");
+});
+
+test("the drawer states the sell-order time as a rounded duration and keeps the numbers in the tooltip", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const fillDurationLabel = drawer.fillDurationLabel as (days: number) => string;
+  const fillEstimateText = drawer.fillEstimateText as (row: unknown) => string;
+  const fillEstimateTitle = drawer.fillEstimateTitle as (row: unknown) => string;
+
+  const durations: Array<[number, string]> = [
+    [0.2, "under a day"],
+    [0.99, "under a day"],
+    [1, "about 1 day"],
+    [1.4, "about 1 day"],
+    [1.93, "about 2 days"],
+    [13.4, "about 13 days"],
+    [13.5, "about 2 weeks"],
+    [52, "about 7 weeks"],
+    [59.4, "about 8 weeks"],
+    [59.5, "about 2 months"],
+    [400, "about 13 months"],
+    [699, "about 23 months"],
+    [700, "about 2 years"],
+    [3650, "about 10 years"]
+  ];
+  for (const [days, label] of durations) assert.equal(fillDurationLabel(days), label, String(days));
+
+  // Surgical Warp Disrupt Probe (live row, 2026-12-06), the line a visitor quoted as
+  // "Est. patient fill: ~1.93 days, queue 321 units ahead, ~218/day sell-side".
+  const probe = { days_to_fill: 1.93, fill_queue_ahead: 321, avg_daily_volume_28d: 436.4, product_value_patient: 19_010_000 };
+  assert.equal(fillEstimateText(probe), "Sells in about 2 days as a sell order");
+  assert.match(
+    fillEstimateTitle(probe),
+    /^Estimate for a sell order of the primary output placed at the cheapest ask\. 321 units are already listed at or below that price and sell first\. About 218 a day are bought from sell orders \(half the 28-day average daily volume\)\. That gives 1[.,]93 days for those and your own units\.$/
+  );
+  // A slow item: the daily rate keeps its decimals instead of rounding to 0.
+  assert.match(fillEstimateTitle({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5 }), /About 0[.,]25 a day are bought from sell orders/);
+  assert.match(fillEstimateTitle({ days_to_fill: 52, fill_queue_ahead: 3, avg_daily_volume_28d: 0.5 }), /That gives 52 days for those and your own units\.$/);
+  // No estimate: the tooltip says what one needs.
+  assert.equal(
+    fillEstimateTitle({ days_to_fill: null, fill_queue_ahead: 0, avg_daily_volume_28d: null, product_value_patient: null }),
+    "Estimate for a sell order of the primary output placed at the cheapest ask. It needs a sell order to price against and 28 days of market history."
+  );
 });
 
 test("health refresh timer: skip while hidden or busy, fetch when due, otherwise re-render", () => {
@@ -2525,7 +2495,7 @@ test("a load shows cached rows at once and does not re-render an identical netwo
   // First visit: nothing cached, the network rows render once and are cached.
   assert.equal(await page.load(query, async () => body), "network");
   assert.deepEqual(page.renders, [
-    { source: "network", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" }
+    { source: "network", offers: [1000130016217, 1000130016186, 1000144016106], expanded: null }
   ]);
   assert.equal(cache.read(query), body);
 
@@ -2539,7 +2509,7 @@ test("a load shows cached rows at once and does not re-render an identical netwo
   });
   assert.equal(outcome, "unchanged");
   assert.deepEqual(page.renders, [
-    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" }
+    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: null }
   ]);
   assert.equal(cache.read(query), body);
 });
@@ -2559,18 +2529,19 @@ test("a changed network body replaces the cached rows and keeps the row the user
   });
   assert.equal(outcome, "network");
   assert.deepEqual(page.renders, [
-    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: "1000130016217" },
+    { source: "cache", offers: [1000130016217, 1000130016186, 1000144016106], expanded: null },
     { source: "network", offers: [1000144016106, 1000130016186], expanded: "1000130016186" }
   ]);
   assert.equal(cache.read(query), newBody);
 
-  // The user closed the open row during the next load: the new rows render with none open.
+  // A new load forgets the earlier click, so the cached rows render with none open; the
+  // user then closes a row during the load and the network rows render with none open too.
   page.renders.length = 0;
   await page.load(query, async () => {
     page.click(null);
     return oldBody;
   });
-  assert.deepEqual(page.renders.map((render) => render.expanded), ["1000144016106", null]);
+  assert.deepEqual(page.renders.map((render) => render.expanded), [null, null]);
 });
 
 test("a superseded load shows and caches nothing, and only the current load's error is thrown", async () => {
@@ -2610,7 +2581,7 @@ test("a cached body that is not JSON is skipped with a warning and replaced from
   const body = JSON.stringify({ rows: [surgicalWarpDisruptProbe] });
   assert.equal(await page.load("n=100", async () => body), "network");
   assert.deepEqual(page.warnings, ["row cache entry is not valid JSON; loading from the network"]);
-  assert.deepEqual(page.renders, [{ source: "network", offers: [1000144016106], expanded: "1000144016106" }]);
+  assert.deepEqual(page.renders, [{ source: "network", offers: [1000144016106], expanded: null }]);
   assert.equal(cache.read("n=100"), body);
 
   // Without usable storage the page still loads from the network.

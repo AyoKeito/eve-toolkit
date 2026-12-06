@@ -2,7 +2,7 @@ import {
   cargoFlag,
   corpListFromResponse,
   DEFAULT_LP_PER_HOUR,
-  deriveOfferMetrics,
+  defaultHiddenColumns,
   duplicateStoresDisabledReason,
   effectiveLpPerHour,
   factionOptionLabel,
@@ -13,13 +13,18 @@ import {
   offerIskPerLp,
   offerRoi,
   offerRowKey,
+  optionalColumnKeys,
   ownerPickerEntries,
   ownerSearchStatus,
-  resolveLinkedOwner
+  parseHiddenColumns,
+  resolveLinkedOwner,
+  resultsSummaryText,
+  tableColumnKeys,
+  visibleColumnCount
 } from "./ui-model.js";
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { debounce } from "/shared/utils.js";
-import { compact, isk, pctFormat, ratio } from "./format.js";
+import { isk, pctFormat, ratio } from "./format.js";
 import { renderFlags, riskFlag, vanityFlag } from "./flags.js";
 import { detailBlock } from "./detail-drawer.js";
 import { initializeFloatingScrollbar, initializeFloatingTableHeader, scheduleTableChrome } from "./floating-table.js";
@@ -84,6 +89,12 @@ const rowsCachePrefix = "eve-lp-offers:v5:";
 const rowsCacheMaxEntries = 6;
 const rowsCacheMaxSize = 2_000_000;
 const filtersCollapsedKey = "filtersCollapsed";
+const advancedFiltersOpenKey = "lp:advancedFiltersOpen";
+const hiddenColumnsKey = "lp:hiddenColumns";
+// The most rows the page asks the server for: the `n` of every offers request.
+const rowLimit = 100;
+// The columns the Columns menu has switched off (applyHiddenColumns).
+let hiddenColumns = [...defaultHiddenColumns];
 let corpOptions = [];
 let corpById = new Map();
 // The /api/corps factions: [] until /api/corps answers (and after a failed load), null when
@@ -180,6 +191,94 @@ function controlDefaultValue(input) {
   return input.dataset.defaultValue ?? input.defaultValue ?? "";
 }
 
+// A display choice remembered in this browser: the Advanced fold and the Columns menu. A
+// browser that blocks site storage throws on any localStorage access; the choice then lasts
+// for this page view only.
+function readSetting(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (error) {
+    console.warn(`LP setting ${key}: the saved value could not be read from localStorage; using the default`, error);
+    return null;
+  }
+}
+
+function writeSetting(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (error) {
+    console.warn(`LP setting ${key}: the value could not be saved to localStorage`, error);
+  }
+}
+
+// The Advanced fold starts closed and reopens the way this browser left it.
+function setInitialAdvancedFilters() {
+  const details = $("advancedFilters");
+  if (!details) return;
+  details.open = readSetting(advancedFiltersOpenKey) === "1";
+  details.addEventListener("toggle", () => {
+    writeSetting(advancedFiltersOpenKey, details.open ? "1" : "0");
+  });
+}
+
+// How many of the folded controls differ from their defaults. Shown beside "Advanced", so a
+// filter set by a link or on an earlier visit is not out of sight with the fold closed.
+function advancedChangedCount() {
+  const details = $("advancedFilters");
+  if (!details) return 0;
+  let changed = 0;
+  for (const id of controls) {
+    const input = $(id);
+    if (!input || !details.contains(input)) continue;
+    if (input.type === "checkbox") {
+      if (input.checked !== input.defaultChecked) changed += 1;
+    } else if (id === "lpPerHour") {
+      if (effectiveLpPerHour(input.value) !== DEFAULT_LP_PER_HOUR) changed += 1;
+    } else if (id === "sortBy") {
+      if (input.value !== "iskPerLp") changed += 1;
+    } else if (input.value !== "" && input.value !== controlDefaultValue(input)) {
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
+function syncAdvancedChanged() {
+  const badge = $("advancedChanged");
+  if (!badge) return;
+  const changed = advancedChangedCount();
+  badge.hidden = changed === 0;
+  badge.textContent = changed === 0 ? "" : `${changed} changed`;
+}
+
+// The hidden columns this browser saved, or the defaults (a first visit, storage blocked, a
+// saved value that is not a list of known columns).
+function readHiddenColumns() {
+  const stored = readSetting(hiddenColumnsKey);
+  if (stored === null) return [...defaultHiddenColumns];
+  const parsed = parseHiddenColumns(stored);
+  if (parsed === null) {
+    console.warn(`LP column choice: the saved value is not a list of known columns; using the defaults: ${stored}`);
+    return [...defaultHiddenColumns];
+  }
+  return parsed;
+}
+
+// Hide the columns in `hidden`: style.css keys on <html data-hidden-cols>. The menu's boxes
+// are ticked to match, and every full-width cell (a drawer, the empty and error messages)
+// gets the colspan of the columns still shown.
+function applyHiddenColumns(hidden, { persist = false } = {}) {
+  hiddenColumns = hidden;
+  document.documentElement.dataset.hiddenCols = hidden.join(" ");
+  for (const box of document.querySelectorAll("[data-column-toggle]")) {
+    box.checked = !hidden.includes(box.dataset.columnToggle);
+  }
+  const span = visibleColumnCount(hidden);
+  for (const cell of $("rows").querySelectorAll("td[colspan]")) cell.colSpan = span;
+  if (persist) writeSetting(hiddenColumnsKey, JSON.stringify(hidden));
+  scheduleTableChrome();
+}
+
 function readParams() {
   const params = new URLSearchParams(window.location.search);
   for (const id of controls) {
@@ -204,7 +303,7 @@ function readParams() {
   syncCorpSearchFromId();
 }
 
-// Show the LP/hour the table and the metric strip actually use: a committed value of 0,
+// Show the LP/hour the table's ISK/hr column actually uses: a committed value of 0,
 // a negative number or a blank box becomes the 30000 default (effectiveLpPerHour, the
 // same rule the server applies). Runs on load and on "change", not while typing.
 function normalizeLpPerHourInput() {
@@ -521,7 +620,7 @@ function buildParams() {
     }
     if (input.value !== "" && input.value !== controlDefaultValue(input)) params.set(id, input.value);
   }
-  params.set("n", "100");
+  params.set("n", String(rowLimit));
   return params;
 }
 
@@ -530,6 +629,7 @@ function updateUrl() {
   history.replaceState(null, "", `${window.location.pathname}?${params.toString()}`);
   $("exportCsv").href = `/lp/api/offers/top.csv?${params.toString()}`;
   updateSortHeaders();
+  syncAdvancedChanged();
 }
 
 async function copyPermalink() {
@@ -582,21 +682,11 @@ function setText(id, value) {
   if (element) element.textContent = value;
 }
 
-function renderMetricStrip(rows) {
-  const metrics = deriveOfferMetrics(rows, $("lpPerHour")?.value, $("basis")?.value);
-
-  setText("metricBestInstant", ratio(metrics.bestInstant?.isk_per_lp_instant));
-  setText("metricBestInstantMeta", metrics.bestInstant?.corp_name || "no matching rows");
-  setText("metricBestPatient", ratio(metrics.bestPatient?.isk_per_lp_patient));
-  setText("metricBestPatientMeta", metrics.bestPatient?.corp_name || "no matching rows");
-  setText("metricMedianIskPerLp", ratio(metrics.medianIskPerLp));
-  setText("metricLpVolume", compact(metrics.totalLpVolume));
-  setText("metricIskVolume", compact(metrics.totalIskVolume));
-  setText("metricBestIskHour", `${compact(metrics.bestIskPerHour)} ISK/hr`);
-  setText("metricPriceHealth", metrics.priceHealth.label);
-  setText("metricPriceHealthNote", metrics.priceHealth.note);
-  const healthCard = $("metricPriceHealth")?.closest(".metric-card");
-  if (healthCard) healthCard.dataset.tone = metrics.priceHealth.tone;
+// Both ISK/LP values of a row, as the tooltip of its ISK/LP cell: the Buy and Sell columns
+// are hidden until the visitor asks for them in the Columns menu.
+function iskPerLpTitle(row) {
+  const part = (label, value) => `${label}: ${isNoValue(value) ? "no value" : `${ratio(value)} ISK/LP`}`;
+  return `${part("As a sell order", row.isk_per_lp_patient)}. ${part("Into buy orders", row.isk_per_lp_instant)}.`;
 }
 
 function cellText(text, title = text) {
@@ -639,12 +729,13 @@ function renderRows(rows) {
   const template = $("rowTemplate");
 
   if (rows.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="13" class="muted-state">No offers match the current filters.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="${visibleColumnCount(hiddenColumns)}" class="muted-state">No offers match the current filters.</td></tr>`;
     scheduleTableChrome();
     return;
   }
 
   const expandedKey = initiallyExpandedKey(rows, userExpandedRowKey);
+  const columnSpan = visibleColumnCount(hiddenColumns);
   rows.forEach((row) => {
     const fragment = template.content.cloneNode(true);
     const dataRow = fragment.querySelector(".data-row");
@@ -657,6 +748,7 @@ function renderRows(rows) {
     cells.lp.textContent = isk(row.lp_cost);
     cells.isk.textContent = isk(row.isk_cost);
     cells.iskPerLp.textContent = ratio(offerIskPerLp(row, $("basis")?.value));
+    cells.iskPerLp.title = iskPerLpTitle(row);
     cells.instant.textContent = ratio(row.isk_per_lp_instant);
     cells.patient.textContent = ratio(row.isk_per_lp_patient);
     const roiValue = offerRoi(row, $("basis")?.value);
@@ -676,6 +768,7 @@ function renderRows(rows) {
     // The drawer (about 75 elements) is built the first time its row opens, not for every
     // row up front: a render builds one drawer instead of 100.
     const detailCell = detailRow.querySelector(".detail");
+    detailRow.firstElementChild.colSpan = columnSpan;
     let detailBuilt = false;
     const ensureDetail = () => {
       if (detailBuilt) return;
@@ -709,7 +802,7 @@ function renderRows(rows) {
 
 function renderLoadingRows() {
   const tbody = $("rows");
-  const cells = Array.from({ length: 13 }, (_, index) => `<td><span class="skeleton-bar skeleton-bar-${index + 1}"></span></td>`);
+  const cells = tableColumnKeys.map((key, index) => `<td data-cell="${key}"><span class="skeleton-bar skeleton-bar-${index + 1}"></span></td>`);
   tbody.innerHTML = Array.from({ length: 8 }, () => `<tr class="skeleton-row">${cells.join("")}</tr>`).join("");
   scheduleTableChrome();
 }
@@ -744,7 +837,7 @@ async function fetchRowsBody(queryString) {
 
 function showRows(rows) {
   renderRows(rows);
-  renderMetricStrip(rows);
+  setText("resultsSummary", resultsSummaryText(rows.length, rowLimit));
 }
 
 // Cached rows first, then the network rows; an identical network body is not rendered a
@@ -764,8 +857,12 @@ async function loadRows() {
       parse: rowsFromBody,
       showCached: (cachedRows) => {
         setRowsLoading(true, { cached: Boolean(cachedRows) });
-        if (cachedRows) showRows(cachedRows);
-        else renderLoadingRows();
+        if (cachedRows) {
+          showRows(cachedRows);
+        } else {
+          renderLoadingRows();
+          setText("resultsSummary", "Loading offers");
+        }
       },
       showNetwork: showRows,
       isCurrent,
@@ -781,16 +878,19 @@ function renderLoadError(error) {
   tbody.textContent = "";
   const row = document.createElement("tr");
   const messageCell = document.createElement("td");
-  messageCell.colSpan = 13;
+  messageCell.colSpan = visibleColumnCount(hiddenColumns);
   messageCell.className = "error";
   messageCell.textContent = apiErrorMessage(error);
   row.append(messageCell);
   tbody.append(row);
+  setText("resultsSummary", "Offers could not be loaded.");
   scheduleTableChrome();
 }
 
 readParams();
 setInitialFilterPanel();
+setInitialAdvancedFilters();
+applyHiddenColumns(readHiddenColumns());
 initializeFloatingScrollbar();
 initializeFloatingTableHeader();
 
@@ -830,6 +930,34 @@ $("toggleFilters")?.addEventListener("click", () => {
 });
 
 $("resetFilters")?.addEventListener("click", resetFilters);
+
+for (const box of document.querySelectorAll("[data-column-toggle]")) {
+  box.addEventListener("change", () => {
+    const hidden = optionalColumnKeys.filter((key) => !document.querySelector(`[data-column-toggle="${key}"]`)?.checked);
+    applyHiddenColumns(hidden, { persist: true });
+  });
+}
+
+$("showAllColumns")?.addEventListener("click", () => {
+  applyHiddenColumns([], { persist: true });
+});
+
+$("resetColumns")?.addEventListener("click", () => {
+  applyHiddenColumns([...defaultHiddenColumns], { persist: true });
+});
+
+// The Columns menu closes on a click outside it and on Escape, like a menu.
+document.addEventListener("click", (event) => {
+  const menu = $("columnMenu");
+  if (menu?.open && !menu.contains(event.target)) menu.open = false;
+});
+
+document.addEventListener("keydown", (event) => {
+  const menu = $("columnMenu");
+  if (event.key !== "Escape" || !menu?.open) return;
+  menu.open = false;
+  menu.querySelector("summary")?.focus();
+});
 
 $("toggleMfgMode")?.addEventListener("click", () => {
   setMfgMode($("mode")?.value !== "manufacturer");
