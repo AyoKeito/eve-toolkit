@@ -479,3 +479,19 @@ test("agents page: the two layouts share one breakpoint between the script and t
   // Crossing the breakpoint draws the list again for the other layout.
   assert.match(appJs, /stacked\.addEventListener\("change", \(\) => \{\n\s*if \(view\.ready\) renderHubs\(\);/);
 });
+
+test("agents page: both API paths it loads are in the Cloudflare cache rule", () => {
+  // Before: /api/agents/corps sent the 24 h edge cache header, but the rule listed only /api/agents,
+  // so Cloudflare answered DYNAMIC and every visit fetched the corporation list from the origin.
+  const loaded = [...new Set([...`${appJs}\n${utilJs}`.matchAll(/["`](\/api\/agents(?:\/[a-z]+)?)[?"`]/g)].map((match) => match[1]))].sort();
+  assert.deepEqual(loaded, ["/api/agents", "/api/agents/corps"]);
+
+  const ruleset = JSON.parse(fs.readFileSync(path.resolve("infra/cf-cache-ruleset.json"), "utf8")) as { rules: Array<{ description: string; expression: string }> };
+  const rule = ruleset.rules.find((entry) => entry.description.includes("canonical LP API"));
+  assert.ok(rule, "infra/cf-cache-ruleset.json has no API cache rule");
+  const runbook = fs.readFileSync(path.resolve("docs/CLOUDFLARE.md"), "utf8");
+  for (const apiPath of loaded) {
+    assert.ok(rule.expression.includes(`"${apiPath}"`), `${apiPath} is not in the API cache rule`);
+    assert.ok(runbook.includes(`"${apiPath}"`), `docs/CLOUDFLARE.md does not list ${apiPath} in the rule`);
+  }
+});

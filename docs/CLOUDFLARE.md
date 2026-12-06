@@ -20,6 +20,7 @@ matching rules override earlier ones, which is why the cache rules carry an expl
     (http.request.uri.path in {"/lp/api/offers/top" "/lp/api/offers/top.csv"
                                "/lp/api/corps" "/lp/api/movers"
                                "/api/missions" "/api/arcs" "/api/agents"
+                               "/api/agents/corps"
                                "/api/contract-prices" "/api/burners"}
      or http.request.uri.path wildcard r"/api/missions/*"
      or http.request.uri.path wildcard r"/api/arcs/*")
@@ -63,7 +64,7 @@ data source actually changes, not cargo-culted:
 | --- | --- | --- |
 | `/lp/api/*` (offers/corps/movers) | 900 s (15 min) | Purged after every compute cycle anyway; the TTL is just a backstop. |
 | `/api/contract-prices` | 1800 s (30 min) | One contract fetch cycle; nothing purges this path, so the TTL *is* the freshness bound. |
-| `/api/missions`, `/api/arcs`, `/api/agents` (+ `/api/missions/*`, `/api/arcs/*`) | 86400 s (24 h) | No dynamic data: it changes only on a deploy or an `import-missions`/`import-sde`, **both of which purge the `/api/` prefix**. Invalidation is purge-driven; the 24 h TTL is only a backstop that self-heals a missed purge or a lost tiered-cache re-seed race within a day. (Not made effectively-infinite like one might expect: a lost-race survivor here is stale data, low-severity, but a 24 h self-heal floor is cheap insurance. Static assets get a tighter 1 h bound because a lost-race stale JS module is a *broken page*.) |
+| `/api/missions`, `/api/arcs`, `/api/agents`, `/api/agents/corps` (+ `/api/missions/*`, `/api/arcs/*`) | 86400 s (24 h) | No dynamic data: it changes only on a deploy or an `import-missions`/`import-sde`, **both of which purge the `/api/` prefix**. Invalidation is purge-driven; the 24 h TTL is only a backstop that self-heals a missed purge or a lost tiered-cache re-seed race within a day. (Not made effectively-infinite like one might expect: a lost-race survivor here is stale data, low-severity, but a 24 h self-heal floor is cheap insurance. Static assets get a tighter 1 h bound because a lost-race stale JS module is a *broken page*.) |
 | `/api/burners` | 86400 s (24 h) | Static editorial JSON seed baked into the docker image: it changes only on a deploy, which zone-purges (`purge_everything`). Same purge-driven-with-24h-backstop policy as the missions/agents group above. |
 | HTML shells (`/`, `/lp/`, `/lp/about.html`, `/missions/…`, `/agents/`), set in `static-cache.ts`, not `api-cache-headers.ts` | 86400 s (24 h) | No dynamic data: the navigated app entrypoints change only on a deploy (`purge_everything`). Caching them turns the `DYNAMIC` origin round trip that gated every navigation's TTFB into an edge HIT. Browser stays `max-age=0, must-revalidate` (ETag) so a deploy's new shell is picked up on the next navigation. Requires the `eve-html-shell-cache` rule. A stale shell is low-severity (it references stable, purge-on-deploy asset URLs), so no tighter bound is needed. |
 

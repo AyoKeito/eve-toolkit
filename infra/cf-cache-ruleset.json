@@ -32,7 +32,7 @@
       },
       "description": "Cache canonical LP API reads using origin cache headers",
       "enabled": true,
-      "expression": "(http.host eq \"eve.ayokei.to\" and http.request.method in {\"GET\" \"HEAD\"} and (http.request.uri.path in {\"/lp/api/offers/top\" \"/lp/api/offers/top.csv\" \"/lp/api/corps\" \"/lp/api/movers\" \"/api/missions\" \"/api/arcs\" \"/api/agents\" \"/api/contract-prices\" \"/api/burners\"} or http.request.uri.path wildcard r\"/api/missions/*\" or http.request.uri.path wildcard r\"/api/arcs/*\") and http.request.uri.path ne \"/api/missions/health\")",
+      "expression": "(http.host eq \"eve.ayokei.to\" and http.request.method in {\"GET\" \"HEAD\"} and (http.request.uri.path in {\"/lp/api/offers/top\" \"/lp/api/offers/top.csv\" \"/lp/api/corps\" \"/lp/api/movers\" \"/api/missions\" \"/api/arcs\" \"/api/agents\" \"/api/agents/corps\" \"/api/contract-prices\" \"/api/burners\"} or http.request.uri.path wildcard r\"/api/missions/*\" or http.request.uri.path wildcard r\"/api/arcs/*\") and http.request.uri.path ne \"/api/missions/health\")",
       "id": "599e0f247efe4ac5ab30e6e9a67ab9b8",
       "last_updated": "2026-06-11T04:32:14.367719Z",
       "ref": "599e0f247efe4ac5ab30e6e9a67ab9b8",
