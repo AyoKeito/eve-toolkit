@@ -6,26 +6,42 @@ import vm from "node:vm";
 import { load as loadHtml } from "cheerio";
 import {
   AGENT_TYPE_IDS,
+  DEFAULT_SORT,
   RANK_PAGE,
+  SORT_KEYS,
+  activeFilterNames,
   agentBucket,
   agentsRequestUrl,
-  barLevels,
   compareNames,
+  countOf,
+  defaultView,
+  dotlanUrl,
+  emptyReason,
   filterAgents,
+  formatCount,
+  heatStep,
   keptSelection,
+  largestCell,
+  levelSummary,
   matchingName,
   nextShown,
+  pageQuery,
+  parsePageQuery,
   rankGroups,
   resolveCorpOption,
   roundedSec,
   secColor,
   secLabel,
+  shownThrough,
   sortedForDetail,
   stackedQuery,
+  stationParts,
   systemExtras,
   withMinimum,
   type Agent,
-  type AgentFilters
+  type AgentFilters,
+  type PageView,
+  type SortKey
 } from "../../web/agents/agents-util.js";
 import { resolveCorpOption as lpResolveCorpOption } from "../../web/lp/ui-model.js";
 
@@ -34,9 +50,9 @@ import { resolveCorpOption as lpResolveCorpOption } from "../../web/lp/ui-model.
  * logic (agents-util.js) and the stylesheet (style.css).
  *
  * The page is built in the browser, so nothing here renders it. These tests pin the logic the
- * rendering leans on (filters, ranking, paging, selection, corporation matching), the request the
- * page head starts before the script arrives, and the markup and style rules the script and the
- * two layouts need.
+ * rendering leans on (filters, ranking, paging, selection, the view in the page address,
+ * corporation matching), the request the page head starts before the script arrives, and the
+ * markup and style rules the script and the two layouts need.
  */
 
 const appJs = fs.readFileSync(path.resolve("web/agents/app.js"), "utf8");
@@ -103,7 +119,7 @@ function cssBlock(css: string, opening: string): string {
 
 /** The source of a top-level function of app.js, up to the closing brace in column 0. */
 function appFunction(name: string): string {
-  const found = new RegExp(`\\nfunction ${name}\\([^)]*\\) \\{\\n[\\s\\S]*?\\n\\}\\n`).exec(appJs);
+  const found = new RegExp(`\\n(?:async )?function ${name}\\([^)]*\\) \\{\\n[\\s\\S]*?\\n\\}\\n`).exec(appJs);
   assert.ok(found, `app.js has no function ${name}`);
   return found[0];
 }
@@ -240,25 +256,227 @@ test("agents util: the minimum-agents gate and the name filter", () => {
   assert.deepEqual(matchingName(groups, "jita"), []);
 });
 
-test("agents util: a hub row's bars are its agents' levels, highest first, twelve at most", () => {
-  assert.deepEqual(barLevels([0, 0, 0, 3, 0, 2]), [5, 5, 3, 3, 3]);
-  assert.deepEqual(barLevels([0, 20, 0, 0, 0, 0]), Array(12).fill(1));
-  assert.deepEqual(barLevels([0, 5, 5, 5, 5, 5]), [5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 3, 3]);
-  assert.deepEqual(barLevels([0, 0, 0, 0, 0, 0]), []);
+test("agents util: a click on a level heading ranks the hubs by that level, 'All' by their size", () => {
+  const agents = [
+    ...systemAgents(1, "One Five", [5, 1]),
+    ...systemAgents(2, "Four Fours", [4, 4, 4, 4]),
+    ...systemAgents(3, "Three Threes", [3, 3, 3, 4]),
+    ...systemAgents(4, "Many Ones", [1, 1, 1, 1, 1, 1, 2]),
+    ...systemAgents(5, "Two Twos", [2, 2])
+  ];
+  const order = (sortBy?: SortKey): string[] => rankGroups(agents, "system", sortBy).map((group) => group.label);
 
-  // Before: every row copied its agents, sorted the copy by level and kept the first twelve.
-  // The counts give the same bars. A fixed sequence stands in for random hubs.
-  let seed = 12345;
-  const random = (limit: number): number => {
-    seed = (seed * 1103515245 + 12345) % 2147483648;
-    return seed % limit;
-  };
-  for (let round = 0; round < 200; round += 1) {
-    const levels = Array.from({ length: random(30) + 1 }, () => random(5) + 1);
-    const [group] = rankGroups(systemAgents(1, "Hub", levels), "system");
-    const before = levels.slice().sort((a, b) => b - a).slice(0, 12);
-    assert.deepEqual(barLevels(group.counts), before);
+  assert.equal(DEFAULT_SORT, "5");
+  assert.deepEqual(SORT_KEYS, ["5", "4", "3", "2", "1", "all"]);
+  // No argument is the order the page opens with, which is also what the L5 heading gives.
+  assert.deepEqual(order(), ["One Five", "Four Fours", "Three Threes", "Many Ones", "Two Twos"]);
+  assert.deepEqual(order("5"), order());
+  assert.deepEqual(order("4"), ["Four Fours", "Three Threes", "One Five", "Many Ones", "Two Twos"]);
+  assert.deepEqual(order("3"), ["Three Threes", "One Five", "Four Fours", "Many Ones", "Two Twos"]);
+  // Hubs without an agent of the level follow in the default order.
+  assert.deepEqual(order("2"), ["Two Twos", "Many Ones", "One Five", "Four Fours", "Three Threes"]);
+  assert.deepEqual(order("1"), ["Many Ones", "One Five", "Four Fours", "Three Threes", "Two Twos"]);
+  assert.deepEqual(order("all"), ["Many Ones", "Four Fours", "Three Threes", "One Five", "Two Twos"]);
+  // A ranking the page does not have is a mistake in the caller, not a reason to guess.
+  assert.throws(() => rankGroups(agents, "system", "7" as SortKey), /"7" is not something the hub list can be ranked by/);
+
+  // The ranking the page asks for is the one the pressed heading names.
+  assert.match(appJs, /view\.allGroups = rankGroups\(view\.agents, state\.group, state\.sort\);/);
+  assert.match(appJs, /wireSegment\("sortFilter", "sort"\);/);
+});
+
+test("agents util: a level cell is tinted by its share of the largest cell in the list", () => {
+  const groups = rankGroups([...systemAgents(1, "Big", [1, 1, 1, 1, 1, 1, 1, 1, 1, 4]), ...systemAgents(2, "Small", [5, 4, 4])], "system");
+  assert.equal(largestCell(groups), 9);
+  assert.equal(largestCell([]), 0);
+
+  assert.equal(heatStep(0, 19), 0, "an empty cell has no tint");
+  // The steps the 1,612 systems of the game get, where the largest cell holds 19 agents.
+  assert.deepEqual([1, 2, 4, 5, 10, 11, 18, 19].map((count) => heatStep(count, 19)), [1, 2, 2, 3, 3, 4, 4, 5]);
+  // The largest cell is always the strongest, however small it is.
+  assert.equal(heatStep(1, 1), 5);
+  assert.equal(heatStep(3, 3), 5);
+  assert.equal(heatStep(281, 281), 5);
+  // Never outside the five steps the stylesheet has, and never weaker for more agents.
+  for (const largest of [1, 2, 7, 19, 132, 281]) {
+    let before = 0;
+    for (let count = 1; count <= largest; count += 1) {
+      const step = heatStep(count, largest);
+      assert.ok(step >= 1 && step <= 5 && step >= before, `${count} of ${largest} gives step ${step} after ${before}`);
+      before = step;
+    }
   }
+  for (const step of [2, 3, 4, 5]) assert.match(styleCss, new RegExp(`\\n\\.lc\\.h${step} \\{ --heat: \\d+%; \\}`));
+  assert.match(appJs, /`<span class="lc l\$\{level\} h\$\{heatStep\(count, view\.largest\)\}">\$\{count\}<\/span>`/);
+  assert.match(appJs, /view\.largest = largestCell\(view\.allGroups\);/);
+});
+
+test("agents util: numbers and counts are written the same way everywhere", () => {
+  assert.equal(formatCount(0), "0");
+  assert.equal(formatCount(999), "999");
+  assert.equal(formatCount(1000), "1,000");
+  assert.equal(formatCount(9484), "9,484");
+  assert.equal(formatCount(1234567), "1,234,567");
+  assert.equal(countOf(1, "agent", "agents"), "1 agent");
+  assert.equal(countOf(0, "agent", "agents"), "0 agents");
+  assert.equal(countOf(1612, "system", "systems"), "1,612 systems");
+
+  // What a screen reader says for the five cells of a row.
+  assert.equal(levelSummary([0, 11, 11, 6, 9, 1]), "1 level 5, 9 level 4, 6 level 3, 11 level 2, 11 level 1");
+  assert.equal(levelSummary([0, 0, 0, 2, 0, 0]), "2 level 3");
+  assert.equal(levelSummary([0, 0, 0, 0, 0, 0]), "");
+  // A row is a button, so it needs a name that is not a string of bare numbers.
+  assert.match(appJs, /title="\$\{label\}" aria-label="\$\{said\}">/);
+});
+
+test("agents util: a station name splits into where it orbits and what it is", () => {
+  assert.deepEqual(stationParts("Auga X - Moon 3 - Brutor Tribe Bureau"), { orbit: "Auga X - Moon 3", facility: "Brutor Tribe Bureau" });
+  assert.deepEqual(stationParts("Jovainnon VI - Federal Freight Storage"), { orbit: "Jovainnon VI", facility: "Federal Freight Storage" });
+  assert.deepEqual(stationParts("Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Kor-Azor Family Bureau"), { orbit: "Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum", facility: "Kor-Azor Family Bureau" });
+  // Under a heading that names the system, the orbit drops the system.
+  assert.deepEqual(stationParts("Auga X - Moon 3 - Brutor Tribe Bureau", "Auga"), { orbit: "X - Moon 3", facility: "Brutor Tribe Bureau" });
+  assert.deepEqual(stationParts("Kor-Azor Prime IV (Eclipticum) - Moon Griklaeum - Kor-Azor Family Bureau", "Kor-Azor Prime").orbit, "IV (Eclipticum) - Moon Griklaeum");
+  // Only a whole leading name is dropped: "Aug" is not the system of "Auga X".
+  assert.equal(stationParts("Auga X - Moon 3 - Brutor Tribe Bureau", "Aug").orbit, "Auga X - Moon 3");
+  // A name of another shape is all facility, and nothing is lost: the parts always give the name back.
+  assert.deepEqual(stationParts("In space"), { orbit: "", facility: "In space" });
+  assert.deepEqual(stationParts(null), { orbit: "", facility: "" });
+  for (const name of ["Auga X - Moon 3 - Brutor Tribe Bureau", "Jovainnon VI - Federal Freight Storage", "In space", "A - B - C - D"]) {
+    const { orbit, facility } = stationParts(name);
+    assert.equal(orbit ? `${orbit} - ${facility}` : facility, name);
+  }
+});
+
+test("agents util: a hub links to its system or its region on Dotlan", () => {
+  const jita = rankGroups([agent()], "system")[0];
+  assert.equal(dotlanUrl(jita, "system"), "https://evemaps.dotlan.net/system/Jita");
+  assert.equal(dotlanUrl(rankGroups([agent()], "station")[0], "station"), "https://evemaps.dotlan.net/system/Jita");
+  assert.equal(dotlanUrl(rankGroups([agent()], "region")[0], "region"), "https://evemaps.dotlan.net/map/The_Forge");
+  // Dotlan answers 200 for any name after a region, so a constellation links to its region's map.
+  assert.equal(dotlanUrl(rankGroups([agent()], "constellation")[0], "constellation"), "https://evemaps.dotlan.net/map/The_Forge");
+  // Spaces become underscores; anything else that is not safe in an address is encoded.
+  const prime = rankGroups([agent({ system_name: "Kor-Azor Prime", region_name: "Kor-Azor" })], "system")[0];
+  assert.equal(dotlanUrl(prime, "system"), "https://evemaps.dotlan.net/system/Kor-Azor_Prime");
+  assert.equal(dotlanUrl(rankGroups([agent({ system_name: "A/B C?" })], "system")[0], "system"), "https://evemaps.dotlan.net/system/A%2FB_C%3F");
+  // Without the name there is no link, which the page then leaves out.
+  assert.equal(dotlanUrl(rankGroups([agent({ system_name: null })], "system")[0], "system"), null);
+  assert.equal(dotlanUrl(rankGroups([agent({ region_name: null })], "region")[0], "region"), null);
+  assert.equal(dotlanUrl({ agents: [] }, "system"), null);
+  // The link leaves the site: a new tab, and no handle on this page for the other one.
+  assert.match(appJs, /<a class="maplink" href="\$\{escapeHtml\(mapUrl\)\}" target="_blank" rel="noopener noreferrer"/);
+});
+
+/** Every view the buttons of the page can produce for the given values, as the address would carry it. */
+function viewWith(fields: Partial<PageView>): PageView {
+  return { ...defaultView(), ...fields };
+}
+
+test("agents util: the page address carries the view and gives it back", () => {
+  assert.deepEqual(defaultView(), { corp: "", group: "system", type: "all", sec: "all", level: "all", division: "all", locator: "all", min: "1", sort: "5", hub: null });
+  // The plain address is the default view, and the default view is the plain address.
+  assert.deepEqual(parsePageQuery(""), defaultView());
+  assert.equal(pageQuery(defaultView()), "");
+
+  const full = viewWith({ corp: "1000035", group: "station", type: "basic", sec: "HIGHSEC", level: "4", division: "24", locator: "1", min: "3", sort: "all", hub: 60003760 });
+  assert.equal(pageQuery(full), "corp=1000035&group=station&type=basic&sec=high&level=4&div=security&locator=1&min=3&sort=all&hub=60003760");
+  assert.deepEqual(parsePageQuery(`?${pageQuery(full)}`), full);
+
+  // Every value of every row of buttons survives the trip through the address, alone and combined.
+  const values: { [K in keyof PageView]: PageView[K][] } = {
+    corp: ["", "1000125"],
+    group: ["system", "station", "constellation", "region"],
+    type: ["all", "basic", "story", "epic"],
+    sec: ["all", "HIGHSEC", "LOWSEC", "NULLSEC"],
+    level: ["all", "1", "2", "3", "4", "5"],
+    division: ["all", "22", "23", "24"],
+    locator: ["all", "1"],
+    min: ["1", "2", "3", "4", "5"],
+    sort: ["5", "4", "3", "2", "1", "all"],
+    hub: [null, 30000142, 60003760, "s3008416", "c30000142"]
+  };
+  let trips = 0;
+  for (const [key, options] of Object.entries(values)) {
+    for (const option of options) {
+      const view = viewWith({ [key]: option } as Partial<PageView>);
+      assert.deepEqual(parsePageQuery(pageQuery(view)), view, `${key}=${String(option)} does not come back`);
+      trips += 1;
+    }
+  }
+  let seed = 7;
+  const pick = <T>(options: T[]): T => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return options[seed % options.length];
+  };
+  for (let round = 0; round < 300; round += 1) {
+    const view = Object.fromEntries(Object.entries(values).map(([key, options]) => [key, pick(options as unknown[])])) as unknown as PageView;
+    assert.deepEqual(parsePageQuery(`?${pageQuery(view)}`), view);
+    trips += 1;
+  }
+  assert.ok(trips > 330);
+
+  // The buttons of the page carry exactly these values, and start on the default view.
+  const buttonValues = (id: string): string[] => page(`#${id} button`).map((_, button) => page(button).attr("data-value") ?? "").get();
+  const pressed = (id: string): string[] => page(`#${id} button[aria-pressed="true"]`).map((_, button) => page(button).attr("data-value") ?? "").get();
+  const rows: Array<[string, keyof PageView]> = [["groupFilter", "group"], ["typeFilter", "type"], ["secFilter", "sec"], ["levelFilter", "level"], ["divisionFilter", "division"], ["locatorFilter", "locator"], ["minFilter", "min"], ["sortFilter", "sort"]];
+  for (const [id, key] of rows) {
+    assert.deepEqual(buttonValues(id).sort(), (values[key] as string[]).slice().sort(), `#${id} offers other values than the address understands`);
+    assert.deepEqual(pressed(id), [defaultView()[key]], `#${id} does not start on the default`);
+  }
+
+  // What the address does not understand keeps its default, so an old or mistyped link still opens.
+  assert.deepEqual(parsePageQuery("?corp=12abc&group=galaxy&type=rare&sec=HIGHSEC&level=9&div=24&locator=yes&min=1&sort=7&hub=abc"), defaultView());
+  assert.deepEqual(parsePageQuery("?corp=&level=&hub="), defaultView());
+  assert.deepEqual(parsePageQuery("?utm_source=forum&level=4"), viewWith({ level: "4" }));
+  // The first value counts when a name is given twice, as URLSearchParams.get reads it.
+  assert.equal(parsePageQuery("?corp=7&corp=8").corp, "7");
+  // A hub key is an id, or one of the two lettered stand-ins for a missing id.
+  assert.equal(parsePageQuery("?hub=30000142").hub, 30000142);
+  assert.equal(parsePageQuery("?hub=s3008416").hub, "s3008416");
+  assert.equal(parsePageQuery("?hub=x12").hub, null);
+  assert.equal(parsePageQuery("?hub=-5").hub, null);
+
+  // app.js reads the address once, writes it only when it changed, and not more often than Safari
+  // allows (100 changes in 30 seconds): arrow keys held down change the open hub far faster.
+  assert.match(appJs, /const initial = parsePageQuery\(window\.location\.search\);\n\$\("corp"\)\.value = initial\.corp;/);
+  assert.equal([...appJs.matchAll(/history\.(?:replaceState|pushState)\(/g)].length, 1);
+  assert.match(appFunction("writeUrl"), /const query = pageQuery\(currentView\(\)\);\n\s*if \(query === writtenQuery\) return;\n\s*writtenQuery = query;\n\s*history\.replaceState\(/);
+  assert.match(appJs, /const scheduleUrl = debounce\(writeUrl, 400\);/);
+  // Only a hub the visitor chose goes into the address, not the first hub the wide layout shows by itself.
+  assert.match(appFunction("currentView"), /hub: state\.picked \? state\.selectedKey : null/);
+});
+
+test("agents util: the filters that are on are counted, named and reset together", () => {
+  const off = { type: "all", sec: "all", level: "all", division: "all", locator: "all", min: "1" };
+  assert.deepEqual(activeFilterNames(off), []);
+  assert.deepEqual(activeFilterNames({ ...off, level: "4" }), ["L4"]);
+  assert.deepEqual(activeFilterNames({ type: "basic", sec: "HIGHSEC", level: "4", division: "24", locator: "1", min: "3" }), ["Basic", "L4", "Security", "Highsec", "Locators", "3+ agents"]);
+  assert.deepEqual(activeFilterNames({ ...off, type: "epic", sec: "NULLSEC", division: "22" }), ["Epic arc", "Distribution", "Nullsec"]);
+  assert.deepEqual(activeFilterNames({ ...off, type: "story", sec: "LOWSEC", division: "23" }), ["Storyline", "Mining", "Lowsec"]);
+
+  // "Reset filters" switches off exactly the filters that are counted: the six of the default view.
+  const view = defaultView();
+  const resetTo = /const FILTER_OFF = \{ type: "(\w+)", level: "(\w+)", division: "(\w+)", sec: "(\w+)", locator: "(\w+)", min: "(\w+)" \};/.exec(appJs);
+  assert.ok(resetTo, "app.js no longer says what a reset sets the filters to");
+  assert.deepEqual(resetTo.slice(1), [view.type, view.level, view.division, view.sec, view.locator, view.min]);
+  assert.deepEqual(activeFilterNames({ type: resetTo[1], level: resetTo[2], division: resetTo[3], sec: resetTo[4], locator: resetTo[5], min: resetTo[6] }), []);
+  // Grouping and ranking are not filters: a reset leaves them alone.
+  assert.doesNotMatch(appFunction("resetFilters"), /group|sort/);
+});
+
+test("agents util: an empty list says why, so the page can offer the one step back", () => {
+  assert.equal(emptyReason({ matchingAgents: 0, hubs: 0, hubsWithMinimum: 0 }), "filters");
+  assert.equal(emptyReason({ matchingAgents: 12, hubs: 9, hubsWithMinimum: 0 }), "minimum");
+  assert.equal(emptyReason({ matchingAgents: 12, hubs: 9, hubsWithMinimum: 3 }), "name");
+  // Each reason has its own sentence and its own button.
+  const noMatch = appFunction("noMatchHtml");
+  assert.match(noMatch, /if \(reason === "name"\) return noteHtml\(`No \$\{groupNoun\(1\)\} name contains "\$\{state\.hubQuery\.trim\(\)\}"\.`, "clear-name", "Clear the name"\);/);
+  assert.match(noMatch, /if \(reason === "minimum"\) return noteHtml\(`No \$\{groupNoun\(1\)\} has \$\{state\.min\} or more of these agents\.`, "reset", "Reset filters"\);/);
+  assert.match(noMatch, /return noteHtml\("No agents match these filters\.", "reset", "Reset filters"\);/);
+  // The message and the label go through escapeHtml: the typed name is the visitor's own text.
+  assert.match(appFunction("noteHtml"), /<p>\$\{escapeHtml\(message\)\}<\/p>/);
+  // A request that failed offers to ask again.
+  assert.match(appJs, /renderMessage\(loadFailureMessage\(error\), "retry", "Try again"\);/);
+  for (const action of ["reset", "clear-name", "retry"]) assert.match(appJs, new RegExp(`if \\(action === "${action}"\\) \\{`), `no handler for the "${action}" button`);
 });
 
 test("agents util: the list grows a page at a time and never past the end", () => {
@@ -268,6 +486,15 @@ test("agents util: the list grows a page at a time and never past the end", () =
   assert.equal(nextShown(1612, 1612), 1612);
   assert.equal(nextShown(0, 37), 37);
   assert.equal(nextShown(10, 100, 25), 35);
+
+  // A hub named by the page address may lie beyond the first page: the list is drawn as far as it.
+  assert.equal(shownThrough(0, 1612), 100);
+  assert.equal(shownThrough(99, 1612), 100);
+  assert.equal(shownThrough(100, 1612), 200);
+  assert.equal(shownThrough(250, 1612), 300);
+  assert.equal(shownThrough(1605, 1612), 1612);
+  assert.equal(shownThrough(3, 37), 37);
+  assert.equal(shownThrough(30, 100, 25), 50);
 });
 
 test("agents util: a selection stays while its hub is shown; otherwise the first hub wide, none stacked", () => {
@@ -380,11 +607,11 @@ test("agents page: the head starts the request app.js is going to ask for", () =
   assert.equal(agentsRequestUrl(""), "/api/agents?type=2,6,7,10");
   assert.equal(agentsRequestUrl("1000125"), "/api/agents?corp=1000125&type=2,6,7,10");
 
-  // app.js reads the corporation from the address the same way: the first "corp", digits only.
-  assert.match(appJs, /const initialCorp = initialParams\.get\("corp"\);\nif \(initialCorp && \/\^\\d\+\$\/\.test\(initialCorp\)\) \$\("corp"\)\.value = initialCorp;/);
-  for (const search of ["", "?corp=1000125", "?corp=1000125&group=station", "?group=station&min=3&corp=1000035", "?corp=12abc", "?corp=", "?xcorp=5", "?corp=7&corp=8", "?type=epic"]) {
-    const corp = new URLSearchParams(search).get("corp");
-    const wanted = agentsRequestUrl(corp && /^\d+$/.test(corp) ? corp : "");
+  // app.js takes the corporation from parsePageQuery, and asks for the agents of that one.
+  assert.match(appJs, /const initial = parsePageQuery\(window\.location\.search\);\n\$\("corp"\)\.value = initial\.corp;/);
+  assert.match(appFunction("loadAgents"), /const corpId = \$\("corp"\)\.value;\n[\s\S]*const url = agentsRequestUrl\(corpId\);/);
+  for (const search of ["", "?corp=1000125", "?corp=1000125&group=station", "?group=station&min=3&corp=1000035", "?corp=12abc", "?corp=", "?xcorp=5", "?corp=7&corp=8", "?type=epic", "?hub=30000142&level=4&corp=1000035&sort=all"]) {
+    const wanted = agentsRequestUrl(parsePageQuery(search).corp);
     const { url, early } = runEarlyRequest(search, null);
     assert.equal(url, wanted, `"${search}" starts the wrong request`);
     assert.equal(early.url, wanted);
@@ -410,16 +637,52 @@ test("agents page: the head starts the request app.js is going to ask for", () =
 
 test("agents page: the markup holds every element app.js looks up", () => {
   const ids = [...new Set([...appJs.matchAll(/\$\("([A-Za-z]+)"\)/g)].map((match) => match[1]))];
-  assert.ok(ids.length >= 15, "the lookups were not found in app.js");
+  assert.ok(ids.length >= 20, "the lookups were not found in app.js");
   // The "Show more" footer is drawn by app.js itself.
   const drawn = ["rankMore", "rankMoreButton", "rankMoreNote"];
   for (const id of drawn) assert.match(appJs, new RegExp(`id="${id}"`), `app.js looks up #${id} but never draws it`);
   for (const id of ids.filter((name) => !drawn.includes(name))) assert.equal(page(`#${id}`).length, 1, `index.html needs exactly one #${id}`);
-  for (const id of ["agentsTopbar", "detailHome", "rankRows", "detail", "hubSearch"]) assert.ok(ids.includes(id), `app.js no longer uses #${id}`);
+  for (const id of ["agentsTopbar", "filterbar", "rankList", "rankScroll", "rankRows", "detailHome", "detail", "hubSearch", "filterToggle", "filterReset", "copyStatus"]) assert.ok(ids.includes(id), `app.js no longer uses #${id}`);
+  // The rows of buttons are looked up through a list of ids: each of those exists too.
+  const segments = [...appJs.matchAll(/\["([a-z]+Filter)", "[a-z]+"\]/g)].map((match) => match[1]);
+  assert.deepEqual(segments.sort(), ["divisionFilter", "groupFilter", "levelFilter", "locatorFilter", "minFilter", "secFilter", "sortFilter", "typeFilter"]);
+  for (const id of segments) assert.equal(page(`#${id}[role="group"]`).length, 1, `index.html needs one group #${id}`);
 
+  // Every reference from one element to another points at something.
+  for (const attribute of ["aria-controls", "aria-labelledby", "for"]) {
+    page(`[${attribute}]`).each((_, element) => {
+      const target = page(element).attr(attribute);
+      assert.equal(page(`#${target}`).length, 1, `${attribute}="${target}" points at nothing`);
+    });
+  }
+  // (#detail is what an open row controls in the stacked layout; app.js writes that attribute.)
+  assert.match(appJs, /aria-controls="detail"/);
+
+  // The order of the page: the filter card, the hub list, the agent table. The filters come
+  // first because they decide what both of the others show.
+  const order = page("main.agents-shell").children().map((_, element) => page(element).attr("id")).get();
+  assert.deepEqual(order, ["filterbar", "rankList", "detailHome"]);
   // The agent table starts in the right column, which is where app.js puts it back.
   assert.equal(page("#detailHome > #detail").length, 1);
   assert.equal(page("header#agentsTopbar.agents-topbar").length, 1);
+  // What the list groups by sits on the list; the six filters fold away together on a phone.
+  assert.equal(page("#rankList > #groupFilter").length, 1);
+  assert.equal(page("#filterGroups > .fg").length, 6);
+  assert.equal(page("#filterbar > #filterGroups").length, 1);
+  assert.equal(page("#filterbar > .corp-field").length, 1, "the corporation box stays outside the fold");
+  assert.equal(page("#filterToggle").attr("aria-controls"), "filterGroups");
+  assert.equal(page("#filterToggle").attr("aria-expanded"), "false");
+  assert.equal(page("#filterReset[hidden]").length, 1, "no filter is on at first, so there is nothing to reset");
+  // The name filter and the level headings share the scrolling box with the rows they head.
+  assert.equal(page("#rankScroll > .rankhead > #hubSearch").length, 1);
+  assert.equal(page("#rankScroll > .rankhead > #sortFilter > button").length, 6);
+  assert.equal(page("#rankScroll > #rankRows").length, 1);
+  page("#sortFilter button").each((_, button) => {
+    assert.match(page(button).attr("title") ?? "", /^Rank by /, "a level heading says what a click on it does");
+  });
+  // What was copied is announced, from outside the table that is redrawn on every hub.
+  assert.equal(page('#copyStatus[role="status"]').length, 1);
+  assert.equal(page("#detail #copyStatus").length, 0);
   // A missing element fails with its name, not later on a null.
   assert.match(appJs, /throw new Error\(`agents\/app\.js: #\$\{id\} is missing from index\.html`\)/);
 });
@@ -427,17 +690,21 @@ test("agents page: the markup holds every element app.js looks up", () => {
 test("agents page: a click on a hub changes the highlight and the agent table, not the list", () => {
   // Before: every click on a hub ran render(), which filtered 9,484 agents again, ranked them and
   // rebuilt all 300 rows (about 4,700 elements).
-  for (const name of ["onRowClick", "setSelection", "showDetail", "markRow", "showMore"]) {
+  for (const name of ["onRowClick", "moveTo", "setSelection", "showDetail", "markRow", "showMore"]) {
     assert.doesNotMatch(appFunction(name), /\brender(?:Hubs)?\(|replaceRows\(|rankGroups\(view|filterAgents\(/, `${name} rebuilds the list`);
   }
-  // One listener on the list instead of one per row, so rows can be written as one HTML string.
-  assert.equal([...appJs.matchAll(/addEventListener\("click"/g)].length, 3, "the hub list, the filter buttons and the corporation options");
+  // One listener on the list instead of one per row, so rows can be written as one HTML string;
+  // the same goes for the buttons and links inside the agent table.
   assert.match(appJs, /\$\("rankRows"\)\.addEventListener\("click", \(event\) => \{\n\s*if \(event\.target\.closest\("#rankMoreButton"\)\) \{\n\s*showMore\(\);/);
-  assert.match(appFunction("replaceRows"), /parkDetail\(\);\n[\s\S]*rankRows\.innerHTML = html;/, "the agent table leaves the list before the rows are replaced");
+  assert.match(appJs, /\$\("detail"\)\.addEventListener\("click", \(event\) => \{\n\s*const copy = event\.target\.closest\("\[data-copy\]"\);/);
+  assert.doesNotMatch(appFunction("rowsHtml") + appFunction("agentRowsHtml") + appFunction("agentTableHtml"), /addEventListener|onclick/);
+  assert.match(appFunction("replaceRows"), /parkDetail\(\);\n\s*\$\("rankRows"\)\.innerHTML = html;\n\s*\$\("rankScroll"\)\.scrollTop = 0;/, "the agent table leaves the list before the rows are replaced");
+  // A click on the button that is already pressed changes nothing, so it does not redraw the list.
+  assert.match(appFunction("wireSegment"), /if \(!button \|\| !button\.dataset\.value \|\| state\[key\] === button\.dataset\.value\) return;/);
 
   // The name filter reuses the ranked hubs; only a filter button or new data ranks them again.
   assert.match(appFunction("renderHubs"), /view\.groups = matchingName\(view\.minGroups, state\.hubQuery\);\n\s*view\.shown = Math\.min\(view\.groups\.length, RANK_PAGE\);/);
-  assert.equal([...appJs.matchAll(/rankGroups\(view\.agents, state\.group\)/g)].length, 1);
+  assert.equal([...appJs.matchAll(/rankGroups\(view\.agents, /g)].length, 1);
   assert.match(appJs, /const renderHubFilter = debounce\(\(\) => \{\n\s*if \(view\.ready\) renderHubs\(\);\n\}, 80\);/);
 
   // "Show more" adds rows under the ones that are there.
@@ -451,23 +718,60 @@ test("agents page: the two layouts share one breakpoint between the script and t
   const wide = styleCss.slice(0, styleCss.indexOf(`@media ${stackedQuery}`));
   const narrow = cssBlock(styleCss, `@media ${stackedQuery}`);
 
-  // Wide: the list sticks under the top bar, is no taller than the window, and scrolls inside.
-  assert.match(wide, /\n\.ranklist \{\n\s*position: sticky;\n\s*top: calc\(var\(--agents-topbar, 75px\) \+ 18px\);\n\s*display: flex;\n\s*flex-direction: column;\n\s*max-height: calc\(100vh - var\(--agents-topbar, 75px\) - 36px\);/);
-  assert.match(wide, /\n#rankRows \{[^}]*min-height: 0;\s*overflow-y: auto;/);
+  // Wide: the filter card lies across both columns, with its groups open and no fold button.
+  assert.match(wide, /\n\.agents-shell \{[^}]*grid-template-columns: clamp\(340px, 31vw, 400px\) minmax\(0, 1fr\);/);
+  assert.match(wide, /\n\.filterbar \{\s*grid-column: 1 \/ -1;/);
+  assert.match(wide, /\n\.filter-groups \{\s*display: contents;/);
+  assert.match(wide, /\n\.filter-fold \{\s*display: none;/);
+
+  // Wide: the list sticks under the top bar, ends 18px above the bottom of the window, and
+  // scrolls inside. Its height hangs on its own top edge, which app.js measures: under the filter
+  // card at first, under the top bar once the page has scrolled the card away.
+  assert.match(wide, /\n\.ranklist \{[^}]*position: sticky;\s*top: calc\(var\(--agents-topbar, 75px\) \+ 18px\);\s*display: flex;\s*flex-direction: column;\s*max-height: calc\(100vh - var\(--agents-list-top, calc\(var\(--agents-topbar, 75px\) \+ 18px\)\) - 18px\);\s*max-height: calc\(100dvh - var\(--agents-list-top, calc\(var\(--agents-topbar, 75px\) \+ 18px\)\) - 18px\);/);
+  // The same 18px under the page, so a short agent table leaves nothing to scroll.
+  assert.match(wide, /\n\.agents-shell \{[^}]*margin: 18px auto;/);
+  assert.match(wide, /\n\.rankscroll \{[^}]*min-height: 0;\s*overflow-y: auto;/);
+  assert.match(appFunction("fitList"), /if \(stacked\.matches\) return;\n\s*const top = Math\.round\(\$\("rankList"\)\.getBoundingClientRect\(\)\.top\);\n\s*if \(top === listTop\) return;\n[\s\S]*setProperty\("--agents-list-top", `\$\{top\}px`\);/);
+  assert.match(appJs, /window\.addEventListener\("scroll", fitList, \{ passive: true \}\);/);
   assert.match(appJs, /style\.setProperty\("--agents-topbar", `\$\{Math\.round\(\$\("agentsTopbar"\)\.getBoundingClientRect\(\)\.height\)\}px`\)/);
+  // Fitting the list can add or remove the page's scroll bar and so resize what is being watched:
+  // the work waits for the next frame, or the browser reports a resize observer loop.
+  assert.match(appJs, /new ResizeObserver\(\(\) => \{\n\s*if \(fitQueued\) return;\n\s*fitQueued = true;\n\s*requestAnimationFrame\(/);
+  // A hub opened by a link is scrolled to inside the list's box, never by scrolling the page.
+  // The top bar is measured again first: the reveal can run before the size watcher has reported.
+  assert.match(appFunction("revealSelectedRow"), /fitToChrome\(\);\n\s*if \(stacked\.matches\) \{\n\s*row\.scrollIntoView\(\{ block: "start" \}\);\n\s*return;\n\s*\}\n[\s\S]*scroller\.scrollTop \+= place\.top - box\.top - \(box\.height - place\.height\) \/ 2;/);
+  assert.match(appFunction("fitToChrome"), /setProperty\("--agents-topbar", [^\n]*\);\n\s*fitList\(\);/);
+  assert.equal([...appJs.matchAll(/scrollIntoView\(/g)].length, 3, "the stacked reveal, the agent table's top, the corporation list");
+  assert.match(wide, /\nhtml \{\s*scrollbar-gutter: stable;/);
+
+  // The headings are inside the scrolling box and share one grid with the cells of every row, so
+  // a heading is over its column whatever the scroll bar takes.
+  assert.match(wide, /\n\.rankhead \{\s*position: sticky;\s*top: 0;/);
+  assert.match(wide, /\n\.rankcols,\n\.cells \{[^}]*grid-template-columns: repeat\(5, var\(--cellw\)\) var\(--allw\);/);
+  // A constellation or a region holds hundreds of agents: its cells are wider.
+  assert.match(wide, /\n\.ranklist\[data-group="constellation"\],\n\.ranklist\[data-group="region"\] \{\s*--cellw: 29px;/);
+  assert.match(appJs, /\$\("rankList"\)\.dataset\.group = state\.group;/);
+  // Rows off screen are not laid out. Without this a filter click took 99 ms instead of 60 ms on
+  // a processor slowed four times, against 70 ms for the simpler rows the page had before.
+  assert.match(wide, /\n\.rankitem \{\s*content-visibility: auto;\s*contain-intrinsic-size: auto 51px;/);
   assert.match(wide, /\n\.detail \{[^}]*scroll-margin-top: calc\(var\(--agents-topbar, 75px\) \+ 18px\);/);
-  assert.match(wide, /\n\.detail\[hidden\] \{\s*display: none;/);
+  assert.match(wide, /\n\[hidden\] \{\s*display: none !important;/);
   assert.match(wide, /\n\.rankrow \.chev \{\s*display: none;/);
 
   // Stacked: the list is part of the page, and every card is as wide as the screen allows.
   assert.match(narrow, /\.agents-shell \{[^}]*flex-direction: column;[^}]*align-items: stretch;/);
   assert.match(narrow, /\.ranklist \{\s*position: static;\s*display: block;\s*max-height: none;[^}]*overflow: clip;/);
-  assert.match(narrow, /#rankRows \{\s*overflow: visible;/);
+  assert.match(narrow, /\.rankscroll \{\s*overflow: visible;/);
+  assert.match(narrow, /\.rankhead \{\s*position: static;/);
   assert.match(narrow, /\.seg \{\s*display: flex;\s*flex-wrap: wrap;/);
+  // The six filter groups took the whole first screen of a phone: they fold away behind a button.
+  assert.match(narrow, /\.filter-fold \{\s*display: flex;/);
+  assert.match(narrow, /\n\s*\.filter-groups \{\s*display: none;/);
+  assert.match(narrow, /\.filterbar\.is-open \.filter-groups \{\s*display: flex;/);
+  assert.match(appJs, /const open = \$\("filterbar"\)\.classList\.toggle\("is-open"\);\n\s*\$\("filterToggle"\)\.setAttribute\("aria-expanded", String\(open\)\);/);
   // An agent is two wrapped lines, not four table columns that were wider than a phone.
-  assert.match(narrow, /\.detail table,\s*\.detail tbody \{\s*display: block;/);
-  assert.match(narrow, /\.detail tr \{\s*display: flex;\s*flex-wrap: wrap;/);
-  assert.doesNotMatch(narrow, /white-space: nowrap/);
+  assert.match(narrow, /\.agtable,\s*\.agtable tbody \{\s*display: block;/);
+  assert.match(narrow, /\.agtable tr \{\s*display: flex;\s*flex-wrap: wrap;/);
   // The open hub's row sticks under the top bar for as long as its table is on screen.
   assert.match(narrow, /\.rankrow\.sel \{\s*position: sticky;\s*top: var\(--agents-topbar, 75px\);/);
   assert.match(appJs, /'<div class="rankitem">' \+/);
@@ -478,6 +782,38 @@ test("agents page: the two layouts share one breakpoint between the script and t
   assert.match(appFunction("onRowClick"), /const before = row\.getBoundingClientRect\(\)\.top;\n[\s\S]*window\.scrollBy\(0, row\.parentElement\.getBoundingClientRect\(\)\.top - before\);/);
   // Crossing the breakpoint draws the list again for the other layout.
   assert.match(appJs, /stacked\.addEventListener\("change", \(\) => \{\n\s*if \(view\.ready\) renderHubs\(\);/);
+});
+
+test("agents page: the agents of a hub are listed by station, and the keyboard moves through the hubs", () => {
+  // One table body for each station, the best station first; under a heading, one line an agent.
+  const table = appFunction("agentTableHtml");
+  assert.match(table, /const \{ orbit, facility \} = stationParts\(station\.label, station\.system\);/);
+  assert.match(table, /bodies \+= `<tbody>\$\{heading\}\$\{agentRowsHtml\(station\.agents, showCorp\)\}<\/tbody>`;/);
+  assert.match(appFunction("detailHtml"), /const stations = rankGroups\(group\.agents, "station"\);/);
+  assert.match(appFunction("detailHtml"), /agentTableHtml\(rankGroups\(system\.agents, "station"\), true\)/);
+  // A single station is already named by the title above its table.
+  assert.match(appFunction("detailHtml"), /agentTableHtml\(stations, mode === "system"\)/);
+  // The columns are named for a screen reader and fixed for the eye.
+  assert.match(table, /<thead class="vh"><tr><th scope="col">Level<\/th><th scope="col">Agent<\/th>/);
+  assert.match(styleCss, /\n\.agtable \{[^}]*table-layout: fixed;/);
+  // The corporation column exists only while several corporations are on the page.
+  assert.match(table, /const showCorp = state\.scope === "all";/);
+
+  // Copy buttons appear only where the browser can copy, and say when it refused.
+  assert.match(appJs, /const canCopy = typeof navigator\.clipboard\?\.writeText === "function";/);
+  assert.match(appFunction("copyButtonHtml"), /if \(!canCopy\) return "";/);
+  assert.match(appFunction("copyName"), /await navigator\.clipboard\.writeText\(name\);\n\s*flashCopy\(button, "is-done", `Copied \$\{name\}`\);\n\s*\} catch \{\n[\s\S]*flashCopy\(button, "is-failed",/);
+  // A corporation's name is a real link, so it opens in a new tab the usual way; a plain click
+  // narrows the page in place.
+  assert.match(appFunction("agentRowsHtml"), /<a class="corplink" href="\/agents\/\?corp=\$\{encodeURIComponent\(agent\.corp_id\)\}\$\{corpLinkRest\}" data-corp="\$\{escapeHtml\(agent\.corp_id\)\}"/);
+  assert.match(appJs, /if \(!corp \|\| event\.button !== 0 \|\| event\.altKey \|\| event\.ctrlKey \|\| event\.metaKey \|\| event\.shiftKey\) return;\n\s*event\.preventDefault\(\);\n\s*selectCorp\(/);
+
+  // Up and Down move through the hubs; in the wide layout the hub under the focus shows its agents.
+  assert.match(appJs, /if \(event\.key === "ArrowDown"\) next = index \+ 1;\n\s*else if \(event\.key === "ArrowUp"\) next = index - 1;\n\s*else if \(event\.key === "Home"\) next = 0;\n\s*else if \(event\.key === "End"\) next = view\.shown - 1;\n\s*else return;\n\s*event\.preventDefault\(\);/);
+  assert.match(appJs, /if \(next >= view\.shown\) showMore\(\);\n\s*moveTo\(next\);/);
+  assert.match(appFunction("moveTo"), /rowAt\(index\)\.focus\(\);\n\s*if \(stacked\.matches\) return;/);
+  // A row brought into view by the keyboard stops below the stuck headings.
+  assert.match(styleCss, /\n\.rankscroll \{[^}]*scroll-padding-top: 42px;/);
 });
 
 test("agents page: both API paths it loads are in the Cloudflare cache rule", () => {

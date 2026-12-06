@@ -1,6 +1,7 @@
-/* Agent finder. Wide: a ranked hub list that scrolls inside its own box, beside the filter card
-   and the agent table of the selected hub. At or below 860px: one column, and a hub's agent table
-   opens under its row (app.js moves #detail there and gives it .is-inline).
+/* Agent finder. Wide: a filter card across the top, under it a ranked hub list that scrolls
+   inside its own box, beside the agent table of the selected hub. At or below 860px: one column,
+   the filter groups fold away behind a button, and a hub's agent table opens under its row
+   (app.js moves #detail there and gives it .is-inline).
    Design tokens come from /lp/theme.css; .diagnostic-chip comes from /shared/base.css. */
 
 :root {
@@ -16,6 +17,17 @@
   box-sizing: border-box;
 }
 
+/* Several elements here set their own display, which would beat the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
+/* Room for the page's scroll bar is kept whether or not it shows: a hub with a long agent table
+   brings the bar and a short one takes it away, and the page must not shift sideways each time. */
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   margin: 0;
   background: var(--bg);
@@ -27,6 +39,25 @@ a {
   color: var(--accent);
   text-decoration: none;
 }
+
+/* Read out by a screen reader, not drawn. */
+.vh {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Whatever shows an agent level takes its color from one of these: filter buttons, the headings
+   and cells of the hub list, level pills and count chips. */
+.l1 { --c: var(--l1); }
+.l2 { --c: var(--l2); }
+.l3 { --c: var(--l3); }
+.l4 { --c: var(--l4); }
+.l5 { --c: var(--l5); }
 
 .agents-topbar {
   position: sticky;
@@ -54,42 +85,45 @@ a {
   font-size: 12px;
 }
 
-.agents-actions {
-  display: flex;
-  gap: 8px;
-}
-
-.button.ghost {
-  padding: 7px 14px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  color: var(--muted);
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
-.button.ghost:hover {
-  border-color: var(--line-strong);
-  color: var(--text);
+/* The bottom margin equals the gap the hub list keeps to the bottom of the window, so a page
+   with a short agent table has nothing to scroll. */
+.agents-shell {
+  max-width: 1280px;
+  margin: 18px auto;
+  padding: 0 22px;
+  display: grid;
+  grid-template-columns: clamp(340px, 31vw, 400px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
 }
 
 /* -- Filter card: labeled field groups with segmented selectors (LP pattern) -- */
 
 .filterbar {
+  grid-column: 1 / -1;
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
-  padding: 14px 16px;
+  padding: 12px 16px;
   display: flex;
   flex-wrap: wrap;
-  gap: 12px 22px;
+  gap: 10px 22px;
   align-items: flex-end;
+}
+
+/* Wide: the groups are laid out by the card itself and the fold button is not needed. */
+.filter-groups {
+  display: contents;
+}
+
+.filter-fold {
+  display: none;
 }
 
 .fg {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
 }
 
 .flabel {
@@ -101,17 +135,19 @@ a {
 }
 
 .filterbar input[type="search"] {
-  width: 240px;
-  min-height: 32px;
+  width: 272px;
+  min-height: 30px;
   padding: 0 12px;
   background: var(--panel-2);
   border: 1px solid var(--line-strong);
   border-radius: 8px;
   color: var(--text);
+  font: inherit;
   font-size: 13.5px;
 }
 
-.filterbar input[type="search"]:focus-visible {
+.filterbar input[type="search"]:focus-visible,
+.rankhead input:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
 }
@@ -127,7 +163,7 @@ a {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 32px;
+  min-height: 30px;
   padding: 0 12px;
   border: 1px solid var(--line-strong);
   border-radius: 8px;
@@ -182,17 +218,42 @@ a {
 .sec-seg-high { --c: #71e754; }
 .sec-seg-low { --c: #dc6c06; }
 .sec-seg-null { --c: #b04a85; }
-.lv-seg-1 { --c: var(--l1); }
-.lv-seg-2 { --c: var(--l2); }
-.lv-seg-3 { --c: var(--l3); }
-.lv-seg-4 { --c: var(--l4); }
-.lv-seg-5 { --c: var(--l5); }
 
 /* Agent type segment: basic = accent, storyline = violet, epic arc = amber-orange.
    The same violet/orange identify storyline/epic across markers, badges, and the arc chip. */
 .ty-seg-basic { --c: var(--accent); }
 .ty-seg-story { --c: #c084fc; }
 .ty-seg-epic { --c: #fb923c; }
+
+/* Shown while a filter is on; sits at the end of the card's last line. */
+.resetbtn {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.resetbtn:hover {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.resetbtn:focus-visible,
+.foldbtn:focus-visible,
+.copybtn:focus-visible,
+.maplink:focus-visible,
+.corplink:focus-visible,
+.rank-empty button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
 
 .corp-combobox {
   position: relative;
@@ -245,117 +306,153 @@ a {
   box-shadow: inset 0 1px 0 var(--line);
 }
 
-.agents-shell {
-  max-width: 1180px;
-  margin: 18px auto 60px;
-  padding: 0 22px;
-  display: grid;
-  grid-template-columns: 360px minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
-}
+/* -- Hub list -- */
 
 .rightcol {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
   min-width: 0;
 }
 
-/* The list sticks under the top bar and is never taller than the rest of the window, so its rows
-   scroll inside it and the agent table beside it stays on screen. app.js keeps --agents-topbar at
-   the top bar's real height; 75px is its height on one line, used until the script has run. */
+/* The list sticks under the top bar and ends 18px above the bottom of the window, so its rows
+   scroll inside it and the agent table beside it stays on screen. app.js keeps --agents-topbar
+   at the top bar's height and --agents-list-top at the list's own top edge, which lies lower
+   while the filter card above it is still on screen. Until the script has run the list takes
+   the stuck position: 75px is the top bar's height on one line.
+   --cellw and --allw are the widths of a level column and of the "All" column. */
 .ranklist {
+  --cellw: 23px;
+  --allw: 30px;
   position: sticky;
   top: calc(var(--agents-topbar, 75px) + 18px);
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - var(--agents-topbar, 75px) - 36px);
-  max-height: calc(100dvh - var(--agents-topbar, 75px) - 36px);
+  max-height: calc(100vh - var(--agents-list-top, calc(var(--agents-topbar, 75px) + 18px)) - 18px);
+  max-height: calc(100dvh - var(--agents-list-top, calc(var(--agents-topbar, 75px) + 18px)) - 18px);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   overflow: hidden;
 }
 
-.ranklist h2,
-.rankfilter {
-  flex: 0 0 auto;
+/* A constellation or a region holds hundreds of agents: three digits to a cell. */
+.ranklist[data-group="constellation"],
+.ranklist[data-group="region"] {
+  --cellw: 29px;
+  --allw: 34px;
 }
 
-#rankRows {
+/* What the list groups by. It names the list, so the list has no other title. */
+.ranktabs {
+  flex: 0 0 auto;
+  display: flex;
+  padding: 8px 10px;
+  background: var(--panel-2);
+}
+
+.ranktabs button {
+  flex: 1 1 auto;
+  min-height: 28px;
+  padding: 0 6px;
+}
+
+.rankscroll {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--line-strong) transparent;
+  /* a row scrolled into view by the keyboard stops below the headings, not under them */
+  scroll-padding-top: 42px;
 }
 
-.ranklist h2 {
-  margin: 0;
-  padding: 11px 14px;
-  font-size: 11px;
-  color: var(--subtle);
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  background: var(--panel-2);
+/* The headings of the list: the name filter over the names, a button over each level column.
+   Inside the scrolling box so the buttons line up with the columns whatever the scroll bar
+   takes, and stuck to its top. */
+.rankhead {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-}
-
-.legend {
-  display: flex;
-  gap: 5px;
-  letter-spacing: normal;
-}
-
-.legend i {
-  font-style: normal;
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.legend .lg1 { color: var(--l1); }
-.legend .lg2 { color: var(--l2); }
-.legend .lg3 { color: var(--l3); }
-.legend .lg4 { color: var(--l4); }
-.legend .lg5 { color: var(--l5); }
-
-/* Live name filter pinned above the ranked hub rows. */
-.rankfilter {
-  padding: 8px 10px;
+  padding: 6px 12px 6px 10px;
+  background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
 
-.rankfilter input {
-  width: 100%;
-  min-height: 30px;
+.rankhead input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
   padding: 0 10px;
   background: var(--panel-2);
   border: 1px solid var(--line-strong);
   border-radius: 8px;
   color: var(--text);
   font: inherit;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
-.rankfilter input:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 1px;
-}
-
-.rankrow {
-  display: flex;
+/* One grid for the headings and for the cells of every row. */
+.rankcols,
+.cells {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(5, var(--cellw)) var(--allw);
+  column-gap: 2px;
   align-items: center;
-  gap: 9px;
+}
+
+.rankcols button {
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: color-mix(in srgb, var(--c, var(--muted)) 82%, var(--text));
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.rankcols button:hover {
+  background: color-mix(in srgb, var(--c, var(--muted)) 12%, transparent);
+}
+
+/* The column the list is ranked by. */
+.rankcols button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--c, var(--muted)) 20%, transparent);
+  box-shadow: inset 0 -2px 0 var(--c, var(--muted));
+}
+
+.rankcols button:focus-visible,
+.rankrow:focus-visible,
+.rankmore button:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* Of the hundred hubs drawn, about a dozen are on screen. The browser lays out and paints only
+   those and takes the others to be as tall as a row, which is what they are. */
+.rankitem {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 51px;
+}
+
+/* A hub: its place in the ranking, its name, a count for each level and for all agents; under
+   the name what locates it (security, region, or a station's facility). */
+.rankrow {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) max-content;
+  column-gap: 8px;
+  row-gap: 1px;
+  align-items: center;
   width: 100%;
-  padding: 9px 14px;
+  padding: 6px 12px 6px 14px;
   background: none;
   border: 0;
-  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
   color: var(--text);
   font: inherit;
   cursor: pointer;
@@ -366,10 +463,79 @@ a {
   background: var(--panel-2);
 }
 
-.rankrow:focus-visible,
-.rankmore button:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: -2px;
+.rankrow.sel {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.rankrow .rk {
+  color: var(--subtle);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rankrow .name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rankrow .meta {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--subtle);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+
+.rankrow .meta .where {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rankrow .meta .secbadge {
+  padding: 0 5px;
+  font-size: 10.5px;
+  line-height: 15px;
+}
+
+/* A level cell: the number of agents of one level in the level's color, on a tint that grows
+   with the number (app.js picks the step, .h1 to .h5). An empty cell is a faint dot. */
+.lc {
+  height: 20px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--c) var(--heat, 9%), transparent);
+  color: color-mix(in srgb, var(--c) 80%, var(--text));
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+  text-align: center;
+}
+
+.lc.h2 { --heat: 16%; }
+.lc.h3 { --heat: 24%; }
+.lc.h4 { --heat: 34%; }
+.lc.h5 { --heat: 46%; }
+
+.lc.z {
+  background: none;
+  color: var(--line-strong);
+  font-weight: 400;
+}
+
+.cells .tot {
+  padding-right: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 /* The mark that a row opens and closes; only the stacked layout shows it. */
@@ -383,12 +549,12 @@ a {
   align-items: center;
   gap: 12px;
   padding: 10px 14px;
-  border-top: 1px solid var(--line);
   color: var(--subtle);
   font-size: 11.5px;
 }
 
-.rankmore button {
+.rankmore button,
+.rank-empty button {
   min-height: 30px;
   padding: 0 12px;
   border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
@@ -402,75 +568,61 @@ a {
   cursor: pointer;
 }
 
-.rankmore button:hover {
+.rankmore button:hover,
+.rank-empty button:hover {
   background: color-mix(in srgb, var(--accent) 17%, transparent);
 }
 
-.rankrow.sel {
-  background: color-mix(in srgb, var(--accent) 8%, transparent);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-
-.rankrow .num {
-  color: var(--subtle);
-  font-size: 11.5px;
-  min-width: 20px;
-}
-
-.rankrow .name {
-  font-weight: 600;
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.syscount {
-  padding: 1px 7px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
+/* What the list says instead of hubs: nothing matches, or the agents could not be loaded. */
+.rank-empty {
+  padding: 18px 14px 20px;
   color: var(--muted);
-  background: var(--panel-3);
-  white-space: nowrap;
+  font-size: 13px;
 }
+
+.rank-empty p {
+  margin: 0 0 12px;
+}
+
+/* Cross-type markers on a Basic-view hub row: the system also hosts a storyline (★)
+   and/or epic-arc (◆) agent. */
+.sysmarks {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+
+.sysmark {
+  font-size: 10.5px;
+  line-height: 1;
+  font-weight: 700;
+}
+
+.sysmark.story { color: #c084fc; }
+.sysmark.epic { color: #fb923c; }
 
 /* Badge takes the exact in-game security color via --c; the text is lightened toward the
    page foreground so dark palette entries (0.1-0.2 deep reds) stay readable. */
 .secbadge {
+  flex: 0 0 auto;
   padding: 1px 7px;
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--c, var(--panel-3)) 24%, transparent);
   color: color-mix(in srgb, var(--c, var(--muted)) 72%, var(--text));
 }
 
-.bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-}
-
-.bars i {
-  width: 7px;
-  border-radius: 2px;
-  background: var(--panel-3);
-  display: block;
-}
+/* -- Agent table of one hub -- */
 
 .detail {
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
   overflow: hidden;
-  min-height: 220px;
   /* where app.js scrolls it to when a hub is picked from far down a long table */
   scroll-margin-top: calc(var(--agents-topbar, 75px) + 18px);
-}
-
-.detail[hidden] {
-  display: none;
 }
 
 .detail .empty-state {
@@ -481,57 +633,114 @@ a {
 }
 
 .dethead {
-  padding: 14px 18px;
+  display: grid;
+  gap: 8px;
+  padding: 14px 18px 12px;
   background: var(--panel-2);
+}
+
+.dettitle,
+.detsum,
+.syshead {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 6px 10px;
 }
 
-.dethead .sysname {
-  font-size: 17px;
+.sysname {
+  margin: 0;
+  font-size: 18px;
   font-weight: 650;
+  line-height: 1.25;
 }
 
-.dethead .region {
+.where {
   color: var(--subtle);
   font-size: 12.5px;
 }
 
-.dethead .countwrap {
+.detlinks {
+  display: flex;
+  gap: 6px;
   margin-left: auto;
+}
+
+.detsum {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.countwrap {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  margin-left: auto;
 }
 
-/* Sub-header for each system inside a constellation/region detail view. */
+.copybtn,
+.maplink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.copybtn:hover,
+.maplink:hover {
+  color: var(--text);
+  border-color: var(--subtle);
+}
+
+.copybtn svg {
+  width: 13px;
+  height: 13px;
+  flex: 0 0 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* The copy button of a station heading: the icon alone, next to the name it copies. */
+.copybtn.icon {
+  min-height: 22px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-color: transparent;
+  vertical-align: middle;
+}
+
+.copybtn.is-done {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+}
+
+.copybtn.is-failed {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
+}
+
+/* Heading of each system inside a constellation or region. */
 .syshead {
   padding: 10px 18px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
   border-top: 1px solid var(--line);
   background: color-mix(in srgb, var(--panel-2) 55%, transparent);
 }
 
 .syshead .sysname {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-}
-
-.syshead .region {
-  color: var(--subtle);
-  font-size: 12px;
-}
-
-.syshead .countwrap {
-  margin-left: auto;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .countchip {
@@ -556,37 +765,79 @@ a {
   color: var(--c);
 }
 
-.detail table {
+/* One table per system, one tbody per station: a station heading, then its agents on one line
+   each. The columns are fixed so every station of the system lines up. */
+.agtable {
   width: 100%;
   border-collapse: collapse;
+  table-layout: fixed;
 }
 
-.detail td {
-  padding: 9px 18px;
-  border-top: 1px solid var(--line);
+.agtable .c-lvl { width: 62px; }
+.agtable .c-corp { width: 36%; }
+.agtable .c-div { width: 124px; }
+
+/* One corporation is picked, so there is no corporation column: the division moves next to
+   the names instead of staying at the far edge. */
+.agtable.no-corp .c-agent { width: 46%; }
+.agtable.no-corp .c-div { width: auto; }
+
+.agtable td {
+  padding: 7px 12px 7px 0;
+  border-top: 1px solid color-mix(in srgb, var(--line) 62%, transparent);
   font-size: 13px;
   vertical-align: top;
+  overflow-wrap: anywhere;
 }
 
-.detail td.lvl {
-  width: 50px;
+.agtable td.lvl {
+  padding-left: 18px;
 }
 
-.detail td.div {
+.agtable td.corp,
+.agtable td.div {
   color: var(--muted);
-  width: 130px;
 }
 
-.detail td.station {
-  color: var(--subtle);
+.agtable td.corp {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-/* Owning corp under an agent's name, shown only in the all-corporations view. */
-.corpline {
-  display: block;
-  margin-top: 2px;
-  color: var(--subtle);
-  font-size: 11.5px;
+.agtable td.div {
+  padding-right: 18px;
+}
+
+/* A click narrows the page to the agent's corporation. */
+.corplink {
+  color: inherit;
+}
+
+.corplink:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.strow th {
+  padding: 9px 18px 7px;
+  border-top: 1px solid var(--line);
+  background: color-mix(in srgb, var(--panel-2) 38%, transparent);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 400;
+  text-align: left;
+}
+
+/* Under a system heading the station headings step back: one tinted band per system is enough. */
+.syshead + .agtable .strow th {
+  background: none;
+}
+
+.strow .storbit {
+  margin-right: 10px;
+  color: var(--text);
+  font-weight: 600;
 }
 
 .lvlpill {
@@ -609,6 +860,7 @@ a {
   border-radius: 999px;
   font-size: 10.5px;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 /* Storyline / mid-arc epic agent badges (mirror the .locator outline pill). */
@@ -619,7 +871,9 @@ a {
   border-radius: 999px;
   font-size: 10.5px;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
+
 .tbadge.story { color: #c084fc; border-color: color-mix(in srgb, #c084fc 60%, transparent); }
 .tbadge.epic { color: #fb923c; border-color: color-mix(in srgb, #fb923c 60%, transparent); }
 
@@ -637,39 +891,20 @@ a {
   color: #fb923c;
   background: color-mix(in srgb, #fb923c 12%, transparent);
   border: 1px solid color-mix(in srgb, #fb923c 40%, transparent);
+  white-space: nowrap;
 }
+
 .arclink:hover { background: color-mix(in srgb, #fb923c 20%, transparent); color: #fdba74; }
 .arclink .arrow { font-size: 12px; line-height: 1; }
 
-/* Cross-type markers on a Basic-view hub row: the system also hosts a storyline (★)
-   and/or epic-arc (◆) agent. */
-.sysmarks { display: inline-flex; gap: 4px; align-items: center; }
-.sysmark {
-  width: 18px;
-  height: 18px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  font-size: 11px;
-  line-height: 1;
-  font-weight: 700;
-}
-.sysmark.story { color: #c084fc; background: color-mix(in srgb, #c084fc 16%, transparent); }
-.sysmark.epic { color: #fb923c; background: color-mix(in srgb, #fb923c 18%, transparent); }
-
-/* Roomier agent cell so name + inline arc chip share one line. */
-.detail td.agent { width: 300px; }
-
 @media (max-width: 860px) {
-  /* Single column: the filter card jumps above the hub list (rightcol dissolves
-     into the shell flow so its children can be reordered). */
   .agents-shell {
     display: flex;
     flex-direction: column;
     /* every card as wide as the screen allows, whatever is inside it: with the grid's "start" a
        card took the width of its widest content and could push the page wider than the screen */
     align-items: stretch;
+    margin-bottom: 40px;
     padding: 0 12px;
   }
 
@@ -677,20 +912,6 @@ a {
   .ranklist,
   .detail {
     min-width: 0;
-  }
-
-  /* a row of filter buttons wraps instead of sticking out of the card on a narrow phone */
-  .seg {
-    display: flex;
-    flex-wrap: wrap;
-  }
-
-  .rightcol {
-    display: contents;
-  }
-
-  .filterbar {
-    order: -1;
   }
 
   .agents-topbar {
@@ -702,8 +923,122 @@ a {
     display: none;
   }
 
+  /* The filter card keeps the corporation box and one line: the button that opens the filter
+     groups, the names of the filters that are on, and "Reset filters". Eight open groups took
+     550px, the whole first screen of a phone. */
+  .filterbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px 12px;
+    padding: 12px;
+  }
+
+  .corp-field,
+  .filter-groups {
+    grid-column: 1 / -1;
+  }
+
+  /* second line: the fold button with the names of the filters, and "Reset filters" at its end */
+  .filter-fold,
+  .resetbtn {
+    grid-row: 2;
+  }
+
+  .resetbtn {
+    grid-column: 2;
+  }
+
   .filterbar input[type="search"] {
-    width: min(240px, 86vw);
+    width: 100%;
+    min-height: 36px;
+  }
+
+  .filter-fold {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .foldbtn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 36px;
+    padding: 0 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--panel-3) 68%, transparent);
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .foldcount {
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--bg);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 18px;
+    text-align: center;
+  }
+
+  .foldbtn .chev {
+    width: 7px;
+    height: 7px;
+    margin-bottom: 3px;
+    border-right: 1.5px solid var(--muted);
+    border-bottom: 1.5px solid var(--muted);
+    transform: rotate(45deg);
+  }
+
+  .foldbtn[aria-expanded="true"] .chev {
+    margin-bottom: -3px;
+    transform: rotate(-135deg);
+  }
+
+  .foldsummary {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .filter-groups {
+    display: none;
+  }
+
+  .filterbar.is-open .filter-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding-top: 2px;
+  }
+
+  .resetbtn {
+    margin: 0;
+    min-height: 36px;
+  }
+
+  /* a row of filter buttons wraps instead of sticking out of the card on a narrow phone, and
+     the buttons are tall enough for a thumb */
+  .seg {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .seg button {
+    min-height: 36px;
+    font-size: 12.5px;
   }
 
   /* The list is part of the page again: no box of its own, no scrolling inside it. */
@@ -715,16 +1050,51 @@ a {
     overflow: clip;
   }
 
-  #rankRows {
+  .rankscroll {
     overflow: visible;
+  }
+
+  /* The headings scroll away with the page; their right edge leaves room for the row's mark. */
+  .rankhead {
+    position: static;
+    padding-right: 32px;
+  }
+
+  .rankhead input {
+    height: 34px;
+  }
+
+  .rankcols button {
+    height: 34px;
+  }
+
+  .rankitem {
+    contain-intrinsic-size: auto 55px;
+  }
+
+  /* No ranking number on a phone: the name needs the width. */
+  .rankrow {
+    grid-template-columns: minmax(0, 1fr) max-content 12px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+    /* a hub opened by a link is scrolled to just under the top bar */
+    scroll-margin-top: var(--agents-topbar, 75px);
+  }
+
+  .rankrow .rk {
+    display: none;
+  }
+
+  .rankrow .meta {
+    grid-column: 1 / -1;
   }
 
   .rankrow .chev {
     display: block;
-    flex: 0 0 7px;
+    justify-self: center;
     width: 7px;
     height: 7px;
-    margin: 0 2px 3px 0;
+    margin-bottom: 3px;
     border-right: 1.5px solid var(--subtle);
     border-bottom: 1.5px solid var(--subtle);
     transform: rotate(45deg);
@@ -747,29 +1117,24 @@ a {
   }
 
   /* The agent table of the open hub, between the rows. The row above it already shows the hub's
-     name and security, so the table's header keeps only the region and the level counts. */
+     name and security, so the table's heading keeps the place names, the buttons and the level
+     counts. */
   .detail.is-inline {
-    min-height: 0;
     border: 0;
-    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
     border-radius: 0;
     background: color-mix(in srgb, var(--panel-2) 45%, var(--panel));
     box-shadow: inset 2px 0 0 var(--accent);
   }
 
   .detail.is-inline .dethead {
-    padding: 9px 14px;
+    padding: 10px 14px;
     background: none;
-    gap: 8px;
   }
 
-  .detail.is-inline .dethead .sysname,
-  .detail.is-inline .dethead > .secbadge {
+  .detail.is-inline .dettitle .sysname,
+  .detail.is-inline .dettitle > .secbadge {
     display: none;
-  }
-
-  .detail.is-inline .dethead .countwrap {
-    margin-left: 0;
   }
 
   .dethead,
@@ -778,45 +1143,69 @@ a {
     padding-right: 14px;
   }
 
-  /* An agent takes two lines instead of four columns: level and name, then division and station.
-     Four columns were wider than a phone screen and made the browser shrink the whole page. */
-  .detail table,
-  .detail tbody {
+  .detlinks,
+  .countwrap {
+    margin-left: 0;
+  }
+
+  /* An agent takes two lines instead of four columns: level and name, then corporation and
+     division. Four columns were wider than a phone screen and made the browser shrink the page. */
+  .agtable,
+  .agtable tbody {
     display: block;
   }
 
-  .detail tr {
+  .agtable colgroup {
+    display: none;
+  }
+
+  .agtable tr {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
-    gap: 2px 10px;
-    padding: 9px 14px;
-    border-top: 1px solid var(--line);
+    gap: 1px 10px;
+    padding: 8px 14px;
+    border-top: 1px solid color-mix(in srgb, var(--line) 62%, transparent);
   }
 
-  .detail td {
+  .agtable tr.strow {
+    display: block;
     padding: 0;
     border-top: 0;
   }
 
-  .detail td.lvl {
-    flex: 0 0 34px;
-    width: auto;
+  .agtable .strow th {
+    display: block;
+    padding: 9px 14px 7px;
   }
 
-  .detail td.agent {
+  .agtable td,
+  .agtable td.lvl,
+  .agtable td.div {
+    padding: 0;
+    border-top: 0;
+  }
+
+  .agtable td.lvl {
+    flex: 0 0 34px;
+  }
+
+  .agtable td.agent {
     flex: 1 1 calc(100% - 44px);
-    width: auto;
     min-width: 0;
   }
 
-  .detail td.div {
-    width: auto;
+  .agtable td.corp {
+    flex: 0 1 auto;
+    min-width: 0;
     margin-left: 44px;
   }
 
-  .detail td.station {
-    flex: 1 1 0;
-    min-width: 0;
+  .agtable td.div {
+    flex: 0 0 auto;
+  }
+
+  .agtable.no-corp td.div {
+    margin-left: 44px;
   }
 }

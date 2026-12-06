@@ -62,27 +62,23 @@
     </header>
 
     <main class="agents-shell">
-      <aside class="ranklist" aria-label="Hub systems ranked by agent density">
-        <h2>
-          <span id="rankTitle">Hub systems</span>
-          <span class="legend" aria-hidden="true"><i class="lg5">L5</i><i class="lg4">L4</i><i class="lg3">L3</i><i class="lg2">L2</i><i class="lg1">L1</i></span>
-        </h2>
-        <div class="rankfilter">
-          <input id="hubSearch" type="search" placeholder="Filter by name…" autocomplete="off" aria-label="Filter hub list by name" />
-        </div>
-        <div id="rankRows"></div>
-      </aside>
-      <div class="rightcol" id="detailHome">
-        <section class="filterbar" aria-label="Corporation and filters">
-          <div class="fg corp-field">
-            <label class="flabel" for="corpSearch">Corporation</label>
-            <div class="corp-combobox">
-              <input id="corpSearch" type="search" placeholder="All corporations (type to pick one)" autocomplete="off"
-                     role="combobox" aria-expanded="false" aria-controls="corpList" aria-autocomplete="list" />
-              <div id="corpList" class="corp-dropdown" role="listbox" aria-label="Matching corporations" hidden></div>
-            </div>
-            <input id="corp" type="hidden" />
+      <section class="filterbar" id="filterbar" aria-label="Corporation and filters">
+        <div class="fg corp-field">
+          <label class="flabel" for="corpSearch">Corporation</label>
+          <div class="corp-combobox">
+            <input id="corpSearch" type="search" placeholder="All corporations (type to pick one)" autocomplete="off"
+                   role="combobox" aria-expanded="false" aria-controls="corpList" aria-autocomplete="list" />
+            <div id="corpList" class="corp-dropdown" role="listbox" aria-label="Matching corporations" hidden></div>
           </div>
+          <input id="corp" type="hidden" />
+        </div>
+        <!-- At 860px and below the filter groups fold away behind this button; the stylesheet
+             hides it on a wide screen, where the groups are always open. -->
+        <div class="filter-fold">
+          <button type="button" class="foldbtn" id="filterToggle" aria-expanded="false" aria-controls="filterGroups">Filters<span class="foldcount" id="filterCount" hidden></span><span class="chev" aria-hidden="true"></span></button>
+          <span class="foldsummary" id="filterSummary"></span>
+        </div>
+        <div class="filter-groups" id="filterGroups">
           <div class="fg">
             <span class="flabel" id="typeLabel">Type</span>
             <div class="seg" id="typeFilter" role="group" aria-labelledby="typeLabel">
@@ -93,32 +89,14 @@
             </div>
           </div>
           <div class="fg">
-            <span class="flabel" id="groupLabel">Group by</span>
-            <div class="seg" id="groupFilter" role="group" aria-labelledby="groupLabel">
-              <button type="button" data-value="system" aria-pressed="true">Systems</button>
-              <button type="button" data-value="station" aria-pressed="false">Stations</button>
-              <button type="button" data-value="constellation" aria-pressed="false">Constellations</button>
-              <button type="button" data-value="region" aria-pressed="false">Regions</button>
-            </div>
-          </div>
-          <div class="fg">
-            <span class="flabel" id="secLabel">Security</span>
-            <div class="seg" id="secFilter" role="group" aria-labelledby="secLabel">
-              <button type="button" data-value="all" aria-pressed="true">All</button>
-              <button type="button" data-value="HIGHSEC" class="sec-seg-high" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>High</button>
-              <button type="button" data-value="LOWSEC" class="sec-seg-low" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>Low</button>
-              <button type="button" data-value="NULLSEC" class="sec-seg-null" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>Null</button>
-            </div>
-          </div>
-          <div class="fg">
             <span class="flabel" id="levelLabel">Agent level</span>
             <div class="seg" id="levelFilter" role="group" aria-labelledby="levelLabel">
               <button type="button" data-value="all" aria-pressed="true">All</button>
-              <button type="button" data-value="1" class="lv-seg-1" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L1</button>
-              <button type="button" data-value="2" class="lv-seg-2" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L2</button>
-              <button type="button" data-value="3" class="lv-seg-3" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L3</button>
-              <button type="button" data-value="4" class="lv-seg-4" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L4</button>
-              <button type="button" data-value="5" class="lv-seg-5" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L5</button>
+              <button type="button" data-value="1" class="l1" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L1</button>
+              <button type="button" data-value="2" class="l2" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L2</button>
+              <button type="button" data-value="3" class="l3" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L3</button>
+              <button type="button" data-value="4" class="l4" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L4</button>
+              <button type="button" data-value="5" class="l5" aria-pressed="false"><i class="lvdot" aria-hidden="true"></i>L5</button>
             </div>
           </div>
           <div class="fg">
@@ -128,6 +106,15 @@
               <button type="button" data-value="22" aria-pressed="false">Distribution</button>
               <button type="button" data-value="23" aria-pressed="false">Mining</button>
               <button type="button" data-value="24" aria-pressed="false">Security</button>
+            </div>
+          </div>
+          <div class="fg">
+            <span class="flabel" id="secLabel">Security</span>
+            <div class="seg" id="secFilter" role="group" aria-labelledby="secLabel">
+              <button type="button" data-value="all" aria-pressed="true">All</button>
+              <button type="button" data-value="HIGHSEC" class="sec-seg-high" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>High</button>
+              <button type="button" data-value="LOWSEC" class="sec-seg-low" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>Low</button>
+              <button type="button" data-value="NULLSEC" class="sec-seg-null" aria-pressed="false"><svg class="tier-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z"/></svg>Null</button>
             </div>
           </div>
           <div class="fg">
@@ -147,14 +134,44 @@
               <button type="button" data-value="5" aria-pressed="false">5+</button>
             </div>
           </div>
-        </section>
-        <section class="detail" id="detail" aria-label="Agents in the selected hub">
+        </div>
+        <button type="button" class="resetbtn" id="filterReset" hidden>Reset filters</button>
+      </section>
+
+      <aside class="ranklist" id="rankList" data-group="system" aria-label="Mission hubs, ranked by their agents">
+        <div class="seg ranktabs" id="groupFilter" role="group" aria-label="Group the hubs by">
+          <button type="button" data-value="system" aria-pressed="true">Systems</button>
+          <button type="button" data-value="station" aria-pressed="false">Stations</button>
+          <button type="button" data-value="constellation" aria-pressed="false">Constellations</button>
+          <button type="button" data-value="region" aria-pressed="false">Regions</button>
+        </div>
+        <div class="rankscroll" id="rankScroll">
+          <!-- The name filter sits over the names and the level headings over their columns; a
+               click on a heading ranks the list by that column. -->
+          <div class="rankhead">
+            <input id="hubSearch" type="search" placeholder="Filter by name" autocomplete="off" aria-label="Filter the hub list by name" />
+            <div class="rankcols" id="sortFilter" role="group" aria-label="Rank the hubs by">
+              <button type="button" data-value="5" class="l5" aria-pressed="true" title="Rank by level 5 agents">L5</button>
+              <button type="button" data-value="4" class="l4" aria-pressed="false" title="Rank by level 4 agents">L4</button>
+              <button type="button" data-value="3" class="l3" aria-pressed="false" title="Rank by level 3 agents">L3</button>
+              <button type="button" data-value="2" class="l2" aria-pressed="false" title="Rank by level 2 agents">L2</button>
+              <button type="button" data-value="1" class="l1" aria-pressed="false" title="Rank by level 1 agents">L1</button>
+              <button type="button" data-value="all" class="tot" aria-pressed="false" title="Rank by number of agents">All</button>
+            </div>
+          </div>
+          <div id="rankRows"></div>
+        </div>
+      </aside>
+
+      <div class="rightcol" id="detailHome">
+        <section class="detail" id="detail" aria-label="Agents of the selected hub">
           <p class="empty-state">Mission agents across every corporation, grouped by solar system and
-          ranked so the densest, highest-level hubs come first. Pick a corporation above to narrow it,
-          or set a minimum to find places with several agents at once.</p>
+          ranked so the hubs with the most high-level agents come first. Pick a corporation to
+          narrow the list, or set a minimum to find places with several agents at once.</p>
         </section>
       </div>
     </main>
+    <p class="vh" id="copyStatus" role="status"></p>
 
     <script src="/agents/app.js" type="module"></script>
   </body>

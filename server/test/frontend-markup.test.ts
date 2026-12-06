@@ -791,7 +791,13 @@ test("agents app escapes quotes in values it interpolates into title attributes"
   assert.match(agentsAppJs, /import \{[^}]*\bescapeHtml\b[^}]*\} from "\/shared\/utils\.js"/);
   assert.doesNotMatch(agentsAppJs, /function escapeText/);
   assert.doesNotMatch(agentsAppJs, /\.textContent = value/);
-  assert.match(agentsAppJs, /title="\$\{escapeHtml\(agent\.station_name \?\? ""\)\}"/);
+  // A hub's name goes into the title and the spoken label of its row, a station's name into the
+  // button that copies it: each is escaped before it is interpolated.
+  assert.match(agentsAppJs, /const label = escapeHtml\(group\.label\);/);
+  assert.match(agentsAppJs, /title="\$\{label\}" aria-label="\$\{said\}"/);
+  assert.match(agentsAppJs, /data-copy="\$\{escapeHtml\(name\)\}"/);
+  assert.match(agentsAppJs, /aria-label="\$\{escapeHtml\(`Copy the name \$\{name\}`\)\}"/);
+  assert.match(agentsAppJs, /title="\$\{escapeHtml\(mapTitle\)\}"/);
   assert.match(sharedUtilsJs, /replaceAll\('"',\s*"&quot;"\)/);
   assert.match(sharedUtilsJs, /replaceAll\("'",\s*"&#39;"\)/);
 });

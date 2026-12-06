@@ -96,10 +96,25 @@ agent finder (NPC mission agents grouped by solar system and ranked by hub densi
 
 The agent finder is one page (`web/agents/app.js`, with its logic in `web/agents/agents-util.js`).
 It loads every mission agent in one request, which the page head starts before the scripts arrive,
-and filters, groups and ranks the agents in the browser. The hub list draws 100 hubs at a time and
-a click on a hub redraws only its highlight and its agent table. On a wide screen the list scrolls
-inside its own box beside the agent table; at 860px and below the page is one column and a hub's
-agent table opens under its row.
+and filters, groups and ranks the agents in the browser.
+
+- **Filters.** One card across the top: corporation, type, level, division, security, locator and
+  a minimum number of agents per hub. "Reset filters" shows while one of them is on. At 860px and
+  below the groups fold away behind a "Filters" button that counts and names the ones that are on.
+- **Hub list.** Tabs choose what a hub is (system, station, constellation or region). A row shows
+  the number of agents of each level in five columns, tinted stronger for bigger numbers, and the
+  total. A click on a column heading ranks the list by that column; it opens ranked by level 5.
+  The list draws 100 hubs at a time. Up, Down, Home and End move through it.
+- **Agent table.** The agents of the open hub, grouped by station with the best station first,
+  because agents of one station can be worked without undocking. A button copies the hub's or a
+  station's name for pasting into the game, a link opens the system on Dotlan, and a corporation's
+  name narrows the page to that corporation.
+- **Layout.** On a wide screen the list scrolls inside its own box beside the agent table; at
+  860px and below the page is one column and a hub's agent table opens under its row. A click on a
+  hub redraws only its highlight and its agent table.
+- **Address.** The filters, the grouping, the ranking and the open hub are kept in the page
+  address (`?corp=1000035&level=4&div=security&sec=high&sort=all&hub=30000142`), so a reload or a
+  shared link shows the same view.
 
 The burners guide is one page built from `data/missions/burners.json` (`web/missions/burners.js`).
 A mission card shows your ship against the burner and the fits to choose from, then the fit under
