@@ -60,6 +60,22 @@ export function effectiveLpPerHour(value) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_LP_PER_HOUR;
 }
 
+// Why a row's ISK/hr cell reads as it does at `lpPerHour`, the rate the rows were asked for:
+//   "contract"  sells through public contracts: no hourly rate.
+//   "noVolume"  the primary output has no 28-day market volume: no hourly rate.
+//   "none"      no ISK/LP to scale.
+//   "capped"    one hour of LP is more than the row's market takes in a day
+//               (sellable_lp_per_day), so the figure is what that day of sales pays.
+//   "full"      ISK/LP times the rate.
+// The server computes the figure (iskPerHour in server/src/calc/offer-types.ts); this names the
+// case for the cell's text, tooltip and colour. A row from before the server sent
+// sellable_lp_per_day has none and is not called capped.
+export function iskPerHourState(row, lpPerHour) {
+  if (row?.contract_priced) return "contract";
+  if (isNoValue(row?.isk_per_hour)) return isNoValue(row?.isk_per_lp) ? "none" : "noVolume";
+  return !isNoValue(row.sellable_lp_per_day) && row.sellable_lp_per_day < lpPerHour ? "capped" : "full";
+}
+
 const accessTierLabels = {
   HIGHSEC: "Highsec",
   LOWSEC: "Lowsec",

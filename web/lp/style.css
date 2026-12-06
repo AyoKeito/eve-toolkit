@@ -1914,6 +1914,14 @@ th:nth-child(3) .sort-header {
   color: var(--muted);
 }
 
+/* An ISK/hr figure cut to what the row's market takes in a day (ui-model.js iskPerHourState):
+   grey beside the full figures, with the reason in its tooltip. */
+.isk-hour.is-capped {
+  color: var(--muted);
+  font-weight: 500;
+  cursor: help;
+}
+
 .data-row {
   cursor: pointer;
 }

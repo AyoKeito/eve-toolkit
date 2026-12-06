@@ -27,6 +27,7 @@ import { leastRiskTier, normalizeRiskTier, type RiskTier } from "./risk.js";
 import { isVanityType, type VanityTypeInput } from "./vanity.js";
 import {
   iskPerHour,
+  sellableLpPerDay,
   ratioForBasis,
   storeOption,
   valuationBasis,
@@ -1158,6 +1159,7 @@ export function calculateOffer(
 
   const cargo = targets.reduce((sum, target) => sum + getPackagedVolume(db, target.type_id, memo) * target.quantity, 0);
   const daysOfSupply = primaryTarget && avgDailyVolume && avgDailyVolume > 0 ? primaryTarget.quantity / avgDailyVolume : null;
+  const lpPerDay = sellableLpPerDay(lpCost, daysOfSupply);
   const instantRatio = lpCost > 0 && netInstant !== null ? netInstant / lpCost : null;
   const patientRatio = lpCost > 0 && netPatient !== null ? netPatient / lpCost : null;
   const selectedRatio = ratioForBasis(instantRatio, patientRatio, valuationBasis(query));
@@ -1231,8 +1233,10 @@ export function calculateOffer(
     // Contract-priced rows: isk_per_lp is a real marginal rate, but no hourly
     // rate exists — demand caps at a handful of contracts per day, not LP/hour.
     // No rate on this path (persist/compute) yields null, matching the old
-    // `query.lpPerHour &&` truthiness (undefined/0 rate → null).
-    isk_per_hour: iskPerHour(selectedRatio, query.lpPerHour ?? 0, contractPricedRow),
+    // `query.lpPerHour &&` truthiness (undefined/0 rate → null). The other rows count at
+    // most the LP a day whose output the market takes (lpPerDay).
+    sellable_lp_per_day: lpPerDay,
+    isk_per_hour: iskPerHour(selectedRatio, query.lpPerHour ?? 0, contractPricedRow, lpPerDay),
     fees,
     patient_fees: patientFees,
     flags,

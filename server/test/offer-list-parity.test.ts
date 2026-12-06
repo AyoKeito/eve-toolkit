@@ -145,7 +145,7 @@ test("cached and live listings order rows identically for every sort, basis and 
   for (const sortBy of sorts) {
     for (const basis of bases) {
       for (const bpc of ["none", "sell", "all"] as const) {
-        for (const lpPerHour of [undefined, 45_000]) {
+        for (const lpPerHour of [undefined, 100, 45_000]) {
           assertSameListing(db, { sortBy, basis, bpc, lpPerHour, hideVanity: false }, `${sortBy}/${basis}/${bpc}/${lpPerHour}`);
         }
       }
@@ -158,13 +158,33 @@ test("cached and live listings order rows identically for every sort, basis and 
   const extender = byLp.findIndex((name) => name.startsWith("Federation Navy Medium Shield Extender"));
   const sellRow = byLp.findIndex((name) => name.startsWith("Caldari Navy Co-Processor Blueprint (sell)"));
   assert.ok(extender >= 0 && sellRow > extender, byLp.join("\n"));
-  // Without an LP/hour rate the ISK/hour sort still follows the basis ratio, (sell) row last.
-  const byHour = listing(db, { sortBy: "iskPerHour", bpc: "sell", hideVanity: false });
-  assert.match(byHour.at(-1) ?? "", /\(sell\)/);
-  assert.deepEqual(
-    byHour.slice(0, -1),
-    listing(db, { sortBy: "iskPerLp", bpc: "sell", hideVanity: false }).filter((name) => !name.includes("(sell)"))
-  );
+  // By ISK/hour a row counts at most the LP a day its market takes (LP cost x half the daily
+  // volume). The dress shirt has the highest ratio and trades once a day, 500 LP a day, so the
+  // webifier (450,000) and a crystal (80,000) pass it at the default 30,000 LP/hour. The railgun
+  // has no volume history and the (sell) row is contract-priced: no hourly rate, listed last.
+  const offerNames = (rows: string[]): string[] => rows.map((name) => name.split(" #")[0] ?? name);
+  const byRatio = offerNames(listing(db, { sortBy: "iskPerLp", bpc: "sell", hideVanity: false }));
+  const byHour = offerNames(listing(db, { sortBy: "iskPerHour", bpc: "sell", hideVanity: false }));
+  assert.equal(byRatio[0], "Men's 'Sterling' Dress Shirt (gold leather)");
+  assert.deepEqual(byHour, [
+    "Federation Navy Stasis Webifier",
+    "Mid-grade Crystal Beta",
+    "Men's 'Sterling' Dress Shirt (gold leather)",
+    "Mid-grade Crystal Alpha",
+    "Shaqil's Modified Gyrostabilizer",
+    "Federation Navy Medium Shield Extender",
+    "Caldari Navy 250mm Railgun",
+    "Caldari Navy Co-Processor Blueprint (sell)"
+  ]);
+  // Without a rate the list is ordered at that default.
+  assert.deepEqual(byHour, offerNames(listing(db, { sortBy: "iskPerHour", bpc: "sell", hideVanity: false, lpPerHour: 30_000 })));
+  // At 100 LP/hour no market is too small: the ratio order, the two rows without a rate last.
+  const hasRate = (name: string): boolean => !/Railgun|\(sell\)/.test(name);
+  assert.deepEqual(offerNames(listing(db, { sortBy: "iskPerHour", bpc: "sell", hideVanity: false, lpPerHour: 100 })), [
+    ...byRatio.filter(hasRate),
+    "Caldari Navy 250mm Railgun",
+    "Caldari Navy Co-Processor Blueprint (sell)"
+  ]);
   // The crystals list once each, with both stores.
   assert.ok(byLp.some((name) => name.startsWith("Mid-grade Crystal Alpha") && name.endsWith("x2")));
   // The (sell) row sits at its own offer id, past every base offer id.
@@ -464,7 +484,7 @@ test("a faction list groups its corporations' identical offers, and with duplica
             const label = `faction ${faction} ${sortBy}/${basis}/${bpc}/${"runs" in path ? "live" : "cached"}`;
             const merged = corpIds
               .flatMap((corp) => listOfferCalcs(db, { ...query, corp }))
-              .sort((a, b) => compareOfferRows(a, b, sortBy, basis))
+              .sort((a, b) => compareOfferRows(a, b, sortBy, basis, 30_000))
               .map((row, index) => ({ ...row, rank: index + 1 }));
             assert.ok(merged.length > 0, label);
             const everyStore = listOfferCalcs(db, { ...query, faction, showDuplicateStores: true });

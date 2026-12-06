@@ -35,7 +35,7 @@ function int(value: string | undefined): number | undefined {
   return parsed === undefined ? undefined : Math.floor(parsed);
 }
 
-// LP/hour drives the isk_per_hour rewrite (selectedRatio * rate). A non-positive or
+// LP/hour drives the isk_per_hour rewrite (offer-types iskPerHour). A non-positive or
 // unparseable rate is meaningless: applyLpPerHour() no-ops on rate <= 0, which would still
 // pin the canonical 30000-rate body under a personalized edge key (e.g. ?lpPerHour=0). Clamp
 // anything that isn't a positive number to the default so only real rates reach the cache path.
@@ -244,6 +244,8 @@ function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
  * | iskBudget, minVolume          | floored at 0                                                          |
  * | minLp                         | 0 or less dropped (lp_cost is never negative)                         |
  * | sortBy                        | offer-sort canonicalSortBy (basis default, rank = instant, ...)       |
+ * | lpPerHour                     | kept as parsed; responseCacheKey reads it under sortBy=iskPerHour     |
+ * |                               | only, the one order that depends on it                                |
  * | search                        | canonicalSearch                                                       |
  * | corp, faction, corpSearch     | one owner filter at a time, as offer-list applies them: corp wins     |
  * |                               | over faction, faction over corpSearch; the losers are dropped         |

@@ -37,6 +37,10 @@ export interface OfferRow {
   net_profit_instant?: number | null;
   net_profit_patient?: number | null;
   isk_per_hour?: number | null;
+  /** LP a day whose primary output the market takes; null without 28-day volume. Absent on a
+   * body from before the server sent it. */
+  sellable_lp_per_day?: number | null;
+  contract_priced?: boolean;
   cargo_m3?: number;
   days_of_supply?: number;
   days_to_fill?: number | null;
@@ -245,6 +249,8 @@ export interface HealthRefreshInput {
 
 export const DEFAULT_LP_PER_HOUR: number;
 export function effectiveLpPerHour(value: string | number | null | undefined): number;
+export type IskPerHourState = "contract" | "noVolume" | "none" | "capped" | "full";
+export function iskPerHourState(row: OfferRow | null | undefined, lpPerHour: number): IskPerHourState;
 export function accessTierLabel(tier: string | null | undefined): "Highsec" | "Lowsec" | "Nullsec" | "Unknown";
 export function matchOwnerSearch(
   corps: CorpOption[] | null | undefined,

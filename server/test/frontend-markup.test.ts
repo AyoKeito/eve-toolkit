@@ -304,7 +304,7 @@ test("leaderboard table columns expose explanatory hover tooltips", () => {
     ["instant", "ISK per LP after selling to buy orders, net of tax."],
     ["patient", "ISK per LP from sell-order listings, net of tax and broker fees."],
     ["roi", "Net profit divided by required capital on the active valuation basis; Highest uses the higher of the buy-order and sell-order ROI."],
-    ["iskPerHour", "ISK per hour using the active valuation basis and LP/hour input."],
+    ["iskPerHour", "ISK per hour at your LP/hour on the active valuation basis. A row counts at most what its market takes in a day."],
     [
       "volume",
       "28-day average daily Jita market volume for the primary output item."
@@ -997,9 +997,20 @@ test("the table shows nine columns to a new visitor and the Columns menu offers 
   assert.match(appJs, /cells\.iskPerLp\.title = iskPerLpTitle\(row\);/);
 });
 
-test("ISK/hour column blanks contract-priced rows with an explanatory tooltip", () => {
-  assert.match(appJs, /row\.contract_priced/);
+test("ISK/hour column blanks rows without an hourly rate and marks capped figures, each with a tooltip", () => {
+  // The case comes from the model at the LP/hour rate in the box (ui-model.js iskPerHourState).
+  assert.match(appJs, /const lpPerHour = effectiveLpPerHour\(\$\("lpPerHour"\)\?\.value\);/);
+  assert.match(appJs, /const hourState = iskPerHourState\(row, lpPerHour\);/);
+  assert.match(appJs, /cells\.iskHour\.textContent = hourState === "contract" \|\| hourState === "noVolume" \? "—" : isk\(row\.isk_per_hour\);/);
+  assert.match(appJs, /cells\.iskHour\.title = iskPerHourTitle\(row, hourState, lpPerHour\);/);
   assert.match(appJs, /no sustainable hourly rate exists/i);
+  assert.match(appJs, /No hourly rate: the output has no market volume in the last 28 days\./);
+  assert.match(appJs, /Capped by sales\. The market takes the output of about \$\{isk\(row\.sellable_lp_per_day\)\} LP a day/);
+  // A capped figure is grey on the desktop table and labelled on a phone card, which has no tooltip.
+  assert.match(appJs, /if \(hourState === "capped"\) \{\s*cells\.iskHour\.classList\.add\("is-capped"\);[\s\S]{0,120}cells\.iskHour\.dataset\.label = "ISK\/hr \(sales cap\)";/);
+  const style = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
+  assert.match(style, /\.isk-hour\.is-capped\s*\{[^}]*color:\s*var\(--muted\);/);
+  assert.match(html, /<td data-cell="iskHour" data-label="ISK\/hr" class="isk-hour value-instant"><\/td>/);
 });
 
 test("flag codes stay in sync across calc, frontend labels, and methodology", () => {

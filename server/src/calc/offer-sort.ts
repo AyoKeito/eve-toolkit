@@ -1,4 +1,13 @@
-import type { Basis, OfferCalc, SortBy } from "./offer-types.js";
+import { fillTheta } from "./fill.js";
+import {
+  DEFAULT_LP_PER_HOUR,
+  iskPerHour,
+  sellableLpPerDay,
+  type Basis,
+  type OfferCalc,
+  type OfferQuery,
+  type SortBy
+} from "./offer-types.js";
 
 // ---------------------------------------------------------------------------
 // Single source of truth for offer ordering.
@@ -78,14 +87,32 @@ export function sortExpr(sortBy: SortBy, basis: Basis): string {
     case "roi":
       return roiSortExpr(basis);
     case "iskPerHour":
-      // Contract-priced rows have no hourly rate (isk_per_hour is null); NULL sorts
+      // offer-types iskPerHour in SQL: the basis ratio times the lower of the LP/hour rate
+      // (@lpPerHour, bound with sortBindings) and the LP a day the market takes
+      // (sellableLpPerDay; MIN is NULL when days_of_supply is). A contract-priced row, a row
+      // without the ratio and a row without volume history have no hourly rate; NULL sorts
       // them last via the `(expr) IS NULL ASC` prefix in the ORDER BY.
-      return `CASE WHEN calc.contract_priced=1 THEN NULL ELSE (${basisSortExpr(basis)}) END`;
+      return `CASE WHEN calc.contract_priced=1 THEN NULL ELSE (${basisSortExpr(basis)}) * MIN(@lpPerHour, o.lp_cost * ${fillTheta} / calc.days_of_supply) END`;
     case "volume":
       return "calc.avg_daily_volume_28d";
     case "daysOfSupply":
       return "calc.days_of_supply";
   }
+}
+
+/** The LP/hour rate the ISK/hour sort orders at: the request's, or the default when it names none. */
+export function sortLpPerHour(query: Pick<OfferQuery, "lpPerHour">): number {
+  const rate = query.lpPerHour;
+  return rate !== undefined && Number.isFinite(rate) && rate > 0 ? rate : DEFAULT_LP_PER_HOUR;
+}
+
+/**
+ * The named parameters `sortExpr` reads for `sortBy`, to pass to the statement after its
+ * positional ones: the ISK/hour sort reads the LP/hour rate, the other sorts read none. A
+ * statement ordered by ISK/hour and run without them throws ("Missing named parameter").
+ */
+export function sortBindings(sortBy: SortBy, lpPerHour: number): Array<{ lpPerHour: number }> {
+  return sortBy === "iskPerHour" ? [{ lpPerHour }] : [];
 }
 
 /** The sort a list uses when the request names none: the ratio of the valuation basis. */
@@ -117,7 +144,8 @@ export function canonicalSortBy(sortBy: SortBy | undefined, basis: Basis): SortB
  * The complete SQL ORDER BY body for the offer list: the sort value descending with
  * NULLs last, then the instant ratio descending with NULLs last, then offer_id
  * ascending. `compareOfferRows` is its JS twin; both define one total order, so the
- * live and cached paths can only differ if the persisted values differ.
+ * live and cached paths can only differ if the persisted values differ. Run the statement
+ * with `sortBindings`.
  */
 export function offerOrderBySql(sortBy: SortBy, basis: Basis): string {
   const expr = sortExpr(sortBy, basis);
@@ -132,9 +160,10 @@ export type SortValue = number | null;
 /**
  * Row-level JS mirror of `sortExpr`: the value used to order a fully-computed
  * OfferCalc in the live path. Every branch here matches the corresponding SQL
- * branch above (roi best = higher of instant/patient; volume = bare column).
+ * branch above (roi best = higher of instant/patient; volume = bare column). `lpPerHour` is
+ * the rate the ISK/hour sort orders at (sortLpPerHour).
  */
-export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis): SortValue {
+export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis, lpPerHour: number): SortValue {
   switch (sortBy) {
     case "lp":
       return row.lp_cost;
@@ -154,10 +183,9 @@ export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis): SortVal
       }
       return row.roi_instant;
     case "iskPerHour":
-      // isk_per_hour is the basis ratio times a positive LP/hour rate, so it orders
-      // exactly like the ratio; reading the ratio keeps the order independent of
-      // whether the caller supplied a rate (the SQL side never sees one).
-      return row.contract_priced ? null : row.isk_per_lp;
+      // Computed at the rate the list is ordered at, not read from row.isk_per_hour: that is
+      // null on a row computed without a rate, and the SQL side always has one (sortBindings).
+      return iskPerHour(row.isk_per_lp, lpPerHour, row.contract_priced, sellableLpPerDay(row.lp_cost, row.days_of_supply));
     case "volume":
       return row.avg_daily_volume_28d;
     case "daysOfSupply":
@@ -175,10 +203,10 @@ function compareDescNullsLast(a: number | null, b: number | null): number {
   return a === b ? 0 : a > b ? -1 : 1;
 }
 
-/** JS twin of `offerOrderBySql` for the live path. */
-export function compareOfferRows(a: OfferCalc, b: OfferCalc, sortBy: SortBy, basis: Basis): number {
+/** JS twin of `offerOrderBySql` for the live path, at the rate `sortBindings` binds. */
+export function compareOfferRows(a: OfferCalc, b: OfferCalc, sortBy: SortBy, basis: Basis, lpPerHour: number): number {
   return (
-    compareDescNullsLast(sortValue(a, sortBy, basis), sortValue(b, sortBy, basis)) ||
+    compareDescNullsLast(sortValue(a, sortBy, basis, lpPerHour), sortValue(b, sortBy, basis, lpPerHour)) ||
     compareDescNullsLast(a.isk_per_lp_instant, b.isk_per_lp_instant) ||
     a.offer_id - b.offer_id
   );

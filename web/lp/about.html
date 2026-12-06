@@ -189,8 +189,12 @@ roi = selected net_profit / capital_required</code></pre>
           </details>
           <details>
             <summary>The ISK/hour column</summary>
-            <p>The ISK/hour display multiplies the selected ISK/LP basis by the URL-backed <code>lpPerHour</code> value. A blank, zero, negative or non-numeric LP/hour means the 30000 default, for the ISK/hr column, the Best ISK/hr figure and the API alike; the box is reset to 30000 and the URL leaves the value out.</p>
-            <p>Contract-priced rows show a dash instead: their ISK/LP is a real one-off conversion rate, but public contracts for such items sell at most a few times per day game-wide, so extrapolating by LP/hour would invent income the market cannot absorb. These rows also sort last when the leaderboard is sorted by ISK/hour.</p>
+            <p>ISK/hour is the selected ISK/LP times the LP an hour of play can sell. That is the URL-backed <code>lpPerHour</code> value, unless the market for the primary output takes less than that in a whole day:</p>
+            <pre><code>sellable_lp_per_day = LP cost * 0.5 * avg_daily_volume_28d / primary output quantity
+isk_per_hour = isk_per_lp * min(lpPerHour, sellable_lp_per_day)</code></pre>
+            <p>The <code>0.5</code> is the share of daily volume the fill estimate gives one side of the market. The limit is a day of sales and not an hour of them, because orders keep filling while you are offline: a row is cut only when one hour of LP is more than its market takes in a day, and the figure is then what that day of sales pays. Surgical Warp Disrupt Probe costs 150 LP for 100 probes and about 437 trade a day, so its market takes the output of 327 LP a day. At 30000 LP/hour its ISK/hour is its ISK/LP times 327, not times 30000 (2026-12-06). A capped figure is grey and its tooltip gives the LP a day. Earning LP for more hours does not raise it, so read a capped figure as income per day.</p>
+            <p>A blank, zero, negative or non-numeric LP/hour means the 30000 default, for the ISK/hr column and the API alike; the box is reset to 30000 and the URL leaves the value out. Sorting by ISK/hour orders by the capped figure at that rate.</p>
+            <p>Two kinds of row show a dash instead. Contract-priced rows: their ISK/LP is a real one-off conversion rate, but public contracts for such items sell at most a few times per day game-wide, so extrapolating by LP/hour would invent income the market cannot absorb. Rows whose primary output has no 28-day market volume: there is no sale rate to set the hour against. Both sort last when the leaderboard is sorted by ISK/hour.</p>
           </details>
         </section>
 

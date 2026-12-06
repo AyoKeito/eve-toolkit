@@ -8,6 +8,7 @@ import {
   factionOptionLabel,
   formatDailyVolume,
   initiallyExpandedKey,
+  iskPerHourState,
   isNoValue,
   matchOwnerSearch,
   offerIskPerLp,
@@ -689,6 +690,21 @@ function iskPerLpTitle(row) {
   return `${part("As a sell order", row.isk_per_lp_patient)}. ${part("Into buy orders", row.isk_per_lp_instant)}.`;
 }
 
+// The tooltip of a row's ISK/hr cell, by its iskPerHourState. A capped cell needs one: it shows
+// what a day of sales pays, not ISK/LP times the LP/hour rate.
+function iskPerHourTitle(row, state, lpPerHour) {
+  switch (state) {
+    case "contract":
+      return "Sells via occasional public contracts; no sustainable hourly rate exists. ISK/LP is still a real one-off conversion rate.";
+    case "noVolume":
+      return "No hourly rate: the output has no market volume in the last 28 days.";
+    case "capped":
+      return `Capped by sales. The market takes the output of about ${isk(row.sellable_lp_per_day)} LP a day (half the 28-day daily volume), less than one hour at ${isk(lpPerHour)} LP/hour. This is what that day of sales pays.`;
+    default:
+      return "";
+  }
+}
+
 function cellText(text, title = text) {
   const span = document.createElement("span");
   span.className = "cell-text";
@@ -736,6 +752,7 @@ function renderRows(rows) {
 
   const expandedKey = initiallyExpandedKey(rows, userExpandedRowKey);
   const columnSpan = visibleColumnCount(hiddenColumns);
+  const lpPerHour = effectiveLpPerHour($("lpPerHour")?.value);
   rows.forEach((row) => {
     const fragment = template.content.cloneNode(true);
     const dataRow = fragment.querySelector(".data-row");
@@ -753,12 +770,14 @@ function renderRows(rows) {
     cells.patient.textContent = ratio(row.isk_per_lp_patient);
     const roiValue = offerRoi(row, $("basis")?.value);
     cells.roi.textContent = isNoValue(roiValue) ? "-" : pctFormat.format(roiValue);
-    if (row.contract_priced) {
-      // No hourly rate exists: contract demand, not LP/hour, caps these rows.
-      cells.iskHour.textContent = "—";
-      cells.iskHour.title = "Sells via occasional public contracts; no sustainable hourly rate exists. ISK/LP is still a real one-off conversion rate.";
-    } else {
-      cells.iskHour.textContent = isk(row.isk_per_hour);
+    const hourState = iskPerHourState(row, lpPerHour);
+    // No hourly rate exists for a contract-priced row or an output without market volume.
+    cells.iskHour.textContent = hourState === "contract" || hourState === "noVolume" ? "—" : isk(row.isk_per_hour);
+    cells.iskHour.title = iskPerHourTitle(row, hourState, lpPerHour);
+    if (hourState === "capped") {
+      cells.iskHour.classList.add("is-capped");
+      // a phone card has no tooltip: its label says the figure is capped
+      cells.iskHour.dataset.label = "ISK/hr (sales cap)";
     }
     cells.cargo.textContent = ratio(row.cargo_m3);
     cells.supply.textContent = formatDailyVolume(row.avg_daily_volume_28d);

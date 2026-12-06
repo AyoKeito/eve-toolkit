@@ -53,7 +53,12 @@ import { prepareCached } from "./prepare-cache.js";
 // sale_fees_patient, patient_adjustment), the drawer summary lists every required item instead
 // of the first three, and its source orders name their station (locationName). The page's profit
 // block, its "Copy for Multibuy" and its station names need those, and a v15 body has none of them.
-const responsePayloadVersion = 16;
+// Bumped 16 -> 17: isk_per_hour counts at most the LP a day whose primary output one side of the
+// market trades (rows carry it as sellable_lp_per_day), is null without volume history, and the
+// iskPerHour order follows that figure at the request's LP/hour rate. v16 bodies carry ratio x
+// rate on every row (1,062,790,000 ISK/hour for Surgical Warp Disrupt Probe, whose market takes
+// the output of 327 LP a day; production, 2026-12-06) and list iskPerHour in ratio order.
+const responsePayloadVersion = 17;
 
 export interface ComputeDirtyMarker {
   seq: number;

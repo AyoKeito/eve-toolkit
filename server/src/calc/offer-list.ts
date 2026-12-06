@@ -3,7 +3,7 @@ import { escapeLike } from "../api/query.js";
 import { namesGroupBefore } from "../lib/offer-grouping.js";
 import { prepareCached } from "../lib/prepare-cache.js";
 import { sqlPlaceholders } from "../lib/sql.js";
-import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortExpr } from "./offer-sort.js";
+import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortBindings, sortExpr, sortLpPerHour } from "./offer-sort.js";
 import { ftsPrefixQuery, searchMatcher, type SearchableOffer } from "./offer-search.js";
 import { suspicious } from "./flags.js";
 import { getMarketSnapshot, type MarketSnapshot } from "./market-snapshot.js";
@@ -356,7 +356,7 @@ function cachedCandidates(
     ${where}
     ORDER BY ${offerOrderBySql(sortBy, basis)}
     LIMIT ? OFFSET ?
-  `).all(...params, limit, offset) as CachedCandidate[];
+  `).all(...params, limit, offset, ...sortBindings(sortBy, sortLpPerHour(query))) as CachedCandidate[];
 }
 
 function sameSortPosition(a: CachedCandidate, b: CachedCandidate): boolean {
@@ -551,6 +551,7 @@ export function listOfferCalcs(
   const basis = valuationBasis(query);
   const sortBy = query.sortBy ?? defaultSortByForBasis(basis);
   const hideVanity = query.hideVanity ?? true;
+  const lpPerHour = sortLpPerHour(query);
   // Tokenizes the search once for every row this list checks.
   const matchesSearch = query.search === undefined ? () => true : searchMatcher(query.search);
 
@@ -569,7 +570,7 @@ export function listOfferCalcs(
     .map((offerId) => calculateOffer(db, offerId, query, memo))
     .filter((row): row is OfferCalc => row !== null)
     .filter((row) => rowMatchesQuery(db, row, query, maxRiskTier, hideVanity, matchesSearch, memo))
-    .sort((a, b) => compareOfferRows(a, b, sortBy, basis));
+    .sort((a, b) => compareOfferRows(a, b, sortBy, basis, lpPerHour));
 
   const displayRows = groupDuplicateStores(query) ? groupedRows(rows) : rows;
   const limited = query.all ? displayRows : displayRows.slice(0, listSize(query));

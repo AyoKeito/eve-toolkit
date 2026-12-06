@@ -26,7 +26,7 @@ import {
   readMaterializedResponse,
   responseCacheKey
 } from "../src/lib/response-materialize.js";
-import type { OfferSummary } from "../src/calc/ratio.js";
+import type { OfferQuery, OfferSummary } from "../src/calc/ratio.js";
 import { clearResponseCaches, ResponseCache } from "../src/lib/response-cache.js";
 import { listOfferCalcs, recomputeAndPersist } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -240,7 +240,9 @@ test("manufacturer-mode overrides participate in the canonical cache key", () =>
 
 test("applyLpPerHour scales from the active valuation basis", () => {
   const body = Buffer.from(
-    JSON.stringify({ rows: [{ isk_per_lp: 26447.11, isk_per_lp_instant: -12958.28, isk_per_lp_patient: 26447.11 }] })
+    JSON.stringify({
+      rows: [{ isk_per_lp: 26447.11, isk_per_lp_instant: -12958.28, isk_per_lp_patient: 26447.11, sellable_lp_per_day: 1_000_000 }]
+    })
   );
 
   const buy = JSON.parse(applyLpPerHour(body, 30000, "instantSell").body.toString("utf8"));
@@ -256,8 +258,8 @@ test("applyLpPerHour leaves contract-priced rows without an hourly rate", () => 
   const body = Buffer.from(
     JSON.stringify({
       rows: [
-        { isk_per_lp_patient: 96600, contract_priced: true, isk_per_hour: null },
-        { isk_per_lp_patient: 1200, isk_per_hour: 36000000 }
+        { isk_per_lp_patient: 96600, contract_priced: true, sellable_lp_per_day: null, isk_per_hour: null },
+        { isk_per_lp_patient: 1200, sellable_lp_per_day: 80_000, isk_per_hour: 36000000 }
       ]
     })
   );
@@ -1130,6 +1132,61 @@ test("v14 bodies that flag a contract-priced required input THIN_BOOK and OFF_HU
   db.close();
 });
 
+test("v16 bodies that count LP the market cannot take in ISK/hour are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // What the last v16 compute materialized for the default list and for the ISK/hour list: the
+  // probe at ratio x 30,000 LP/hour, against a market that takes the output of 327 LP a day, and
+  // no sellable_lp_per_day for the per-request rewrite to cap with.
+  const v16Etag = `W/"gen-${generation}-v16"`;
+  const insert = db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'application/json; charset=utf-8', ?, NULL, ?, 'now')
+  `);
+  const v16Body = Buffer.from(
+    JSON.stringify({
+      rows: [
+        {
+          offer_name: "Surgical Warp Disrupt Probe",
+          lp_cost: 150,
+          isk_per_lp: 35426.33,
+          isk_per_lp_patient: 35426.33,
+          avg_daily_volume_28d: 436.57,
+          isk_per_hour: 1_062_790_000
+        }
+      ]
+    })
+  );
+  const lists: Array<[string, OfferQuery]> = [
+    ["/api/offers/top", {}],
+    ["/api/offers/top?sortBy=iskPerHour", { sortBy: "iskPerHour" }]
+  ];
+  for (const [, query] of lists) {
+    const key = responseCacheKey("/api/offers/top", canonicalOfferQuery(query));
+    insert.run(key, generation, v16Body, v16Etag);
+    assert.equal(readMaterializedResponse(db, key), null);
+  }
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v16"$/);
+
+  // A browser revalidating a v16 list with its list ETag gets the new body, not a 304.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  for (const [url, query] of lists) {
+    const listEtag = responseEtag(generation, offerListEtagInput(responseCacheKey("/api/offers/top", canonicalOfferQuery(query)), {}));
+    const v16ListEtag = listEtag.replace(/-v\d+-/, "-v16-");
+    assert.notEqual(v16ListEtag, listEtag);
+    const response = await app.inject({ url, headers: { "if-none-match": v16ListEtag } });
+    assert.equal(response.statusCode, 200, `${url}: a browser holding the v16 body gets the new one`);
+    assert.equal(response.headers.etag, listEtag);
+    assert.deepEqual(response.json(), { rows: [] });
+  }
+
+  await app.close();
+  db.close();
+});
+
 test("faction lists: equivalent spellings share a key and an ETag, distinct factions and duplicate stores do not", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");
@@ -1361,7 +1418,12 @@ test("offer detail cache key includes lpPerHour so different rates get distinct 
   db.prepare("INSERT INTO types(type_id, name) VALUES (10, 'Detail Module')").run();
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 10, 1)").run();
-  // Price + depth so the offer has positive profit; isk_per_hour then scales with lpPerHour.
+  // Price + depth so the offer has positive profit, and 100 units a day of volume: the market
+  // takes the output of 50,000 LP a day (1,000 LP a unit, half the volume).
+  db.prepare(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at)
+    VALUES (10, 100, 1200000, 1200000, 28, 'now')
+  `).run();
   db.prepare(`
     INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44)
     VALUES (10, 1200000, 1000000, 1, 1, 1)
@@ -1394,13 +1456,12 @@ test("offer detail cache key includes lpPerHour so different rates get distinct 
   const body60k = r60k.json() as Record<string, unknown>;
   assert.equal(r30k.statusCode, 200);
   assert.equal(r60k.statusCode, 200);
-  // isk_per_hour at 60k should be double that at 30k
-  assert.ok(
-    typeof body30k.isk_per_hour === "number" &&
-      typeof body60k.isk_per_hour === "number" &&
-      Math.abs((body60k.isk_per_hour as number) / (body30k.isk_per_hour as number) - 2) < 0.001,
-    `expected 60k isk_per_hour to be double 30k; got ${body30k.isk_per_hour} vs ${body60k.isk_per_hour}`
-  );
+  // 30,000 LP/hour is counted in full; 60,000 LP/hour as the 50,000 LP a day the market takes.
+  assert.equal(body30k.sellable_lp_per_day, 50_000);
+  assert.ok(typeof body30k.isk_per_lp === "number" && body30k.isk_per_lp > 0, `isk_per_lp: ${body30k.isk_per_lp}`);
+  assert.equal(body60k.isk_per_lp, body30k.isk_per_lp);
+  assert.equal(body30k.isk_per_hour, (body30k.isk_per_lp as number) * 30_000);
+  assert.equal(body60k.isk_per_hour, (body30k.isk_per_lp as number) * 50_000);
 });
 
 test("materialized CSV uses iskPerLp sort order matching the default JSON view", () => {

@@ -22,6 +22,7 @@ import {
   healthRefreshAction,
   healthStatusLineClass,
   initiallyExpandedKey,
+  iskPerHourState,
   matchOwnerSearch,
   offerIskPerLp,
   offerRoi,
@@ -1286,6 +1287,20 @@ const surgicalWarpDisruptProbe = {
 
 const bases: Basis[] = ["instantSell", "patientSell", "best"];
 
+test("the ISK/hr cell names why a figure is missing or capped", () => {
+  // Surgical Warp Disrupt Probe on 2026-12-06: its market takes the output of 327 LP a day.
+  const probe = { offer_name: "Surgical Warp Disrupt Probe", isk_per_lp: 35_426.33, isk_per_hour: 11_599_600, sellable_lp_per_day: 327.43 } as OfferRow;
+  assert.equal(iskPerHourState(probe, 30_000), "capped");
+  assert.equal(iskPerHourState(probe, 100), "full", "100 LP/hour is less than the market takes in a day");
+  assert.equal(iskPerHourState({ ...probe, sellable_lp_per_day: 30_000 }, 30_000), "full", "exactly one hour of LP");
+
+  assert.equal(iskPerHourState({ isk_per_lp: 96_600, isk_per_hour: null, contract_priced: true } as OfferRow, 30_000), "contract");
+  assert.equal(iskPerHourState({ isk_per_lp: 4_000, isk_per_hour: null, sellable_lp_per_day: null } as OfferRow, 30_000), "noVolume");
+  assert.equal(iskPerHourState({ isk_per_lp: null, isk_per_hour: null, sellable_lp_per_day: 500 } as OfferRow, 30_000), "none");
+  // A row from before the server sent sellable_lp_per_day is not called capped.
+  assert.equal(iskPerHourState({ isk_per_lp: 1_200, isk_per_hour: 36_000_000 } as OfferRow, 30_000), "full");
+});
+
 test("the ROI cell shows the value the server sorts sortBy=roi by, for zero-LP and normal offers on every basis", () => {
   const rows = [antipharmakonToxot, antipharmakonThureo, surgicalWarpDisruptProbe];
   const db = new Database(":memory:");
@@ -1304,7 +1319,7 @@ test("the ROI cell shows the value the server sorts sortBy=roi by, for zero-LP a
       );
       for (const row of rows) {
         const cell = offerRoi(row, basis);
-        assert.equal(cell, sortValue(row as unknown as OfferCalc, "roi", basis), `${row.offer_name} ${basis}: cell vs live sort`);
+        assert.equal(cell, sortValue(row as unknown as OfferCalc, "roi", basis, 30_000), `${row.offer_name} ${basis}: cell vs live sort`);
         assert.equal(cell, sqlValues.get(row.offer_id), `${row.offer_name} ${basis}: cell vs SQL sort`);
       }
       // Rows in the server's ORDER BY show non-increasing ROI cells: no visible inversions.

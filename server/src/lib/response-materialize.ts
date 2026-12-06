@@ -10,8 +10,8 @@ import { listOfferCalcs } from "../calc/offer-list.js";
 import type { MarketSnapshot } from "../calc/market-snapshot.js";
 import { SELL_VARIANT_OFFSET, stationNameLookup, summarizeOfferCalc } from "../calc/offer-calc.js";
 // Value imports from the leaf modules (not the ratio.js barrel — see note above).
-import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis } from "../calc/offer-types.js";
-import { offerOrderBySql } from "../calc/offer-sort.js";
+import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis, sellableLpPerDay } from "../calc/offer-types.js";
+import { offerOrderBySql, sortBindings } from "../calc/offer-sort.js";
 import { leastRiskTier, normalizeRiskTier, type RiskTier } from "../calc/risk.js";
 import { namesGroupBefore, uniqueStoreOptionsByCorpId } from "./offer-grouping.js";
 import { computeGenerationEtag, currentComputeGeneration } from "./compute-generation.js";
@@ -57,6 +57,7 @@ type SummaryCacheRow = {
   isk_per_lp_patient: number | null;
   roi_instant: number | null;
   avg_daily_volume_28d: number | null;
+  days_of_supply: number | null;
   days_to_fill: number | null;
   cargo_m3: number | null;
   flags_json: string;
@@ -66,6 +67,11 @@ type SummaryCacheRow = {
  * The response cache key fields of an offer query: every value that equals its default left out.
  * Pass a canonical query (api/query.ts: canonicalOfferQuery for a list, canonicalOfferDetailQuery
  * for one offer), so equivalent requests share a key; the routes do.
+ *
+ * The LP/hour rate is in the key under the ISK/hour sort only. That order depends on the rate
+ * (a row is capped where one hour of LP is more than its market takes in a day), so two rates
+ * give two lists. Under every other sort the rate changes isk_per_hour and nothing else, and
+ * sendCachedResponse rewrites that figure per request (applyLpPerHour).
  */
 export function normalizeOfferQuery(query: OfferQuery): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {};
@@ -104,6 +110,9 @@ export function normalizeOfferQuery(query: OfferQuery): Record<string, string | 
   if (query.lpBudget !== undefined) out.lpBudget = query.lpBudget;
   if (query.iskBudget !== undefined) out.iskBudget = query.iskBudget;
   if (query.sortBy !== undefined && query.sortBy !== "iskPerLp") out.sortBy = query.sortBy;
+  if (query.sortBy === "iskPerHour" && query.lpPerHour !== undefined && query.lpPerHour !== DEFAULT_LP_PER_HOUR) {
+    out.lpPerHour = query.lpPerHour;
+  }
   if (query.search?.trim()) out.search = query.search.trim();
   if (query.corpSearch?.trim()) out.corpSearch = query.corpSearch.trim();
   return out;
@@ -197,6 +206,7 @@ export function offerRowsToCsv(rows: OfferSummary[]): string {
 function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSummary {
   const flags = currentFlags(row);
   const selectedRatio = ratioForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis);
+  const lpPerDay = sellableLpPerDay(row.lp_cost, row.days_of_supply);
   return {
     rank: undefined,
     offer_id: row.offer_id,
@@ -236,13 +246,14 @@ function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSumm
     capital_required: null,
     roi_instant: row.roi_instant,
     roi_patient: null,
-    days_of_supply: null,
+    days_of_supply: row.days_of_supply,
     days_to_fill: row.days_to_fill,
     fill_queue_ahead: null,
     avg_daily_volume_28d: row.avg_daily_volume_28d,
     cargo_m3: row.cargo_m3 ?? 0,
     contract_priced: false,
-    isk_per_hour: iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, false),
+    sellable_lp_per_day: lpPerDay,
+    isk_per_hour: iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, false, lpPerDay),
     flags,
     fetched_at: "",
     detail_summary: {
@@ -334,6 +345,7 @@ function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): Summar
       calc.isk_per_lp_patient,
       calc.roi_instant,
       calc.avg_daily_volume_28d,
+      calc.days_of_supply,
       calc.days_to_fill,
       calc.cargo_m3,
       calc.flags_json
@@ -350,7 +362,7 @@ function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): Summar
       AND calc.offer_id < ${SELL_VARIANT_OFFSET}
       AND COALESCE(calc.avg_daily_volume_28d, 0)>=0
     ORDER BY ${offerOrderBySql(sortBy, basis)}
-  `).all() as SummaryCacheRow[];
+  `).all(...sortBindings(sortBy, DEFAULT_LP_PER_HOUR)) as SummaryCacheRow[];
 }
 
 function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", basis: Basis = "best"): OfferSummary[] {
@@ -377,7 +389,10 @@ function canonicalOfferRows(db: Db, limit: number, sortBy: SortBy = "iskPerLp", 
     parsed.isk_per_lp = selectedRatio;
     parsed.isk_per_lp_instant = head.isk_per_lp_instant;
     parsed.isk_per_lp_patient = head.isk_per_lp_patient;
-    parsed.isk_per_hour = iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, parsed.contract_priced);
+    // From the LP cost and days of supply the ORDER BY read, so the ISK/hour figures and the
+    // ISK/hour order agree whatever the stored summary holds.
+    parsed.sellable_lp_per_day = sellableLpPerDay(head.lp_cost, head.days_of_supply);
+    parsed.isk_per_hour = iskPerHour(selectedRatio, DEFAULT_LP_PER_HOUR, parsed.contract_priced, parsed.sellable_lp_per_day);
     parsed.risk_tier = normalizeRiskTier(parsed.risk_tier as RiskTier) as OfferSummary["risk_tier"];
     const storeOptions = uniqueStoreOptions(stores);
     parsed.store_count = storeOptions.length;
@@ -467,8 +482,9 @@ function offerQueryFor(n: number, sortBy: SortBy): OfferQuery {
 // hideSuspicious and lpPerHour mirror the defaults parseOfferQuery applies to the
 // landing request (which sets neither explicitly): without hideSuspicious the cached
 // body would keep suspicious rows the live path drops, and without lpPerHour every row
-// would serve isk_per_hour=null. Neither field participates in normalizeOfferQuery, so
-// the response cache key stays identical to the live request's.
+// would serve isk_per_hour=null. normalizeOfferQuery leaves both out (hideSuspicious true and
+// the default rate are the defaults), so the response cache key stays identical to the live
+// request's.
 const MANUFACTURER_PRESET: OfferQuery = {
   bpc: "manufacture",
   noMarketFees: true,
@@ -636,6 +652,17 @@ export function materializeCanonicalResponses(
   return built.records.map((record) => record.cacheKey);
 }
 
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * `body` with every row's isk_per_hour recomputed at `lpPerHour`: the list bodies are built at
+ * the default rate and the rate changes no other field. The row order is kept, so this is not
+ * for a list ordered by ISK/hour at another rate (that list has its own key and body,
+ * normalizeOfferQuery). A row's cap is its own sellable_lp_per_day; a row without one has no
+ * hourly rate and keeps the null it carries.
+ */
 export function applyLpPerHour(body: Buffer, lpPerHour: number | undefined, basis: Basis = "best"): { body: Buffer; changed: boolean } {
   const rate = lpPerHour ?? DEFAULT_LP_PER_HOUR;
   if (!Number.isFinite(rate) || rate <= 0) return { body, changed: false };
@@ -644,13 +671,14 @@ export function applyLpPerHour(body: Buffer, lpPerHour: number | undefined, basi
     if (!Array.isArray(payload.rows)) return { body, changed: false };
     let changed = false;
     for (const row of payload.rows) {
-      const instant = typeof row.isk_per_lp_instant === "number" && Number.isFinite(row.isk_per_lp_instant)
-        ? row.isk_per_lp_instant
-        : null;
-      const patient = typeof row.isk_per_lp_patient === "number" && Number.isFinite(row.isk_per_lp_patient)
-        ? row.isk_per_lp_patient
-        : null;
-      const hourly = iskPerHour(ratioForBasis(instant, patient, basis), rate, row.contract_priced === true);
+      const instant = finiteOrNull(row.isk_per_lp_instant);
+      const patient = finiteOrNull(row.isk_per_lp_patient);
+      const hourly = iskPerHour(
+        ratioForBasis(instant, patient, basis),
+        rate,
+        row.contract_priced === true,
+        finiteOrNull(row.sellable_lp_per_day)
+      );
       if (hourly !== null) {
         row.isk_per_hour = hourly;
         changed = true;

@@ -48,10 +48,11 @@ export function sendLiveComputeLimited(reply: FastifyReply, budget: ClientBudget
 
 /**
  * The ETag input of an offer list body (/api/offers/top, /api/corp/:id): `key`, the
- * responseCacheKey of the query, plus the LP/hour rate. Every row's isk_per_hour scales with the
- * rate and responseCacheKey leaves it out, so without it ?lpPerHour=30000 and ?lpPerHour=60000
- * share an ETag and a revalidation with one answers 304 for the other. The rate part is empty
- * for the default (absent or 30000), so both spellings of the default body share one ETag.
+ * responseCacheKey of the query, plus the LP/hour rate. Every row's isk_per_hour depends on the
+ * rate and responseCacheKey leaves it out (except under the ISK/hour sort), so without it
+ * ?lpPerHour=30000 and ?lpPerHour=60000 share an ETag and a revalidation with one answers 304
+ * for the other. The rate part is empty for the default (absent or 30000), so both spellings of
+ * the default body share one ETag.
  */
 export function offerListEtagInput(key: string, query: Pick<OfferQuery, "lpPerHour">): string {
   const lph = query.lpPerHour === undefined || query.lpPerHour === DEFAULT_LP_PER_HOUR ? "" : String(query.lpPerHour);
@@ -93,7 +94,10 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
       // A stale market snapshot is rebuilt in slices off the request path first; the wait is not charged.
       snapshot = await ensureMarketSnapshot(db);
     }
-    const cacheQuery = { ...query, lpPerHour: DEFAULT_LP_PER_HOUR };
+    // The body is built at the default rate and its isk_per_hour rewritten per request
+    // (sendCachedResponse). The ISK/hour sort is the exception: its order depends on the rate,
+    // so its key carries the rate (normalizeOfferQuery) and its body is built at it.
+    const cacheQuery = query.sortBy === "iskPerHour" ? query : { ...query, lpPerHour: DEFAULT_LP_PER_HOUR };
     // The fill runs only when no entry or fill exists, so a request that shares another's
     // computation is charged nothing.
     const cached = await listResponseCache.getOrCreate(cacheKey, () =>
@@ -111,7 +115,8 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     const key = responseCacheKey("/api/offers/top.csv", query);
     const contentDisposition = "attachment; filename=lp-offers.csv";
     const generation = currentComputeGeneration(db);
-    // CSV has no lpPerHour rewrite, so the query-shape key fully determines the body.
+    // CSV has no lpPerHour rewrite, so the query-shape key fully determines the body (the key
+    // carries the rate under the ISK/hour sort, the one order that reads it).
     const etag = responseEtag(generation, key);
     const notModified = sendNotModifiedIfFresh(request, reply, etag);
     if (notModified) return notModified;
