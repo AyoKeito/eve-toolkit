@@ -981,25 +981,6 @@
 }
 
 @media (max-width: 700px) {
-  .missions-topbar {
-    display: grid;
-    grid-template-columns: 1fr;
-    align-items: start;
-  }
-
-  .missions-topbar > div {
-    min-width: 0;
-  }
-
-  .missions-actions {
-    width: 100%;
-    flex-wrap: wrap;
-  }
-
-  .missions-actions .button {
-    flex: 0 0 auto;
-  }
-
   .mission-hero-title h1 {
     font-size: 24px;
   }

@@ -1063,8 +1063,15 @@ window.addEventListener("resize", fitList);
 // watched elements again, and a resize observer that causes a resize in its own callback makes
 // the browser report an error.
 function fitToChrome() {
-  document.documentElement.style.setProperty("--agents-topbar", `${Math.round($("agentsTopbar").getBoundingClientRect().height)}px`);
+  document.documentElement.style.setProperty("--agents-topbar", `${pinnedTopbarHeight()}px`);
   fitList();
+}
+
+// The height the pinned top bar covers at the top of the window. On a phone the bar is not
+// pinned and scrolls away with the page (web/shared/base.css), so nothing has to clear it: 0.
+function pinnedTopbarHeight() {
+  const bar = $("agentsTopbar");
+  return getComputedStyle(bar).position === "sticky" ? Math.round(bar.getBoundingClientRect().height) : 0;
 }
 
 let fitQueued = false;

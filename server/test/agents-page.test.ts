@@ -664,7 +664,7 @@ test("agents page: the markup holds every element app.js looks up", () => {
   assert.deepEqual(order, ["filterbar", "rankList", "detailHome"]);
   // The agent table starts in the right column, which is where app.js puts it back.
   assert.equal(page("#detailHome > #detail").length, 1);
-  assert.equal(page("header#agentsTopbar.agents-topbar").length, 1);
+  assert.equal(page("body > header#agentsTopbar.topbar").length, 1);
   // What the list groups by sits on the list; the six filters fold away together on a phone.
   assert.equal(page("#rankList > #groupFilter").length, 1);
   assert.equal(page("#filterGroups > .fg").length, 6);
@@ -727,13 +727,17 @@ test("agents page: the two layouts share one breakpoint between the script and t
   // Wide: the list sticks under the top bar, ends 18px above the bottom of the window, and
   // scrolls inside. Its height hangs on its own top edge, which app.js measures: under the filter
   // card at first, under the top bar once the page has scrolled the card away.
-  assert.match(wide, /\n\.ranklist \{[^}]*position: sticky;\s*top: calc\(var\(--agents-topbar, 75px\) \+ 18px\);\s*display: flex;\s*flex-direction: column;\s*max-height: calc\(100vh - var\(--agents-list-top, calc\(var\(--agents-topbar, 75px\) \+ 18px\)\) - 18px\);\s*max-height: calc\(100dvh - var\(--agents-list-top, calc\(var\(--agents-topbar, 75px\) \+ 18px\)\) - 18px\);/);
+  assert.match(wide, /\n\.ranklist \{[^}]*position: sticky;\s*top: calc\(var\(--agents-topbar, 64px\) \+ 18px\);\s*display: flex;\s*flex-direction: column;\s*max-height: calc\(100vh - var\(--agents-list-top, calc\(var\(--agents-topbar, 64px\) \+ 18px\)\) - 18px\);\s*max-height: calc\(100dvh - var\(--agents-list-top, calc\(var\(--agents-topbar, 64px\) \+ 18px\)\) - 18px\);/);
   // The same 18px under the page, so a short agent table leaves nothing to scroll.
   assert.match(wide, /\n\.agents-shell \{[^}]*margin: 18px auto;/);
   assert.match(wide, /\n\.rankscroll \{[^}]*min-height: 0;\s*overflow-y: auto;/);
   assert.match(appFunction("fitList"), /if \(stacked\.matches\) return;\n\s*const top = Math\.round\(\$\("rankList"\)\.getBoundingClientRect\(\)\.top\);\n\s*if \(top === listTop\) return;\n[\s\S]*setProperty\("--agents-list-top", `\$\{top\}px`\);/);
   assert.match(appJs, /window\.addEventListener\("scroll", fitList, \{ passive: true \}\);/);
-  assert.match(appJs, /style\.setProperty\("--agents-topbar", `\$\{Math\.round\(\$\("agentsTopbar"\)\.getBoundingClientRect\(\)\.height\)\}px`\)/);
+  assert.match(appJs, /style\.setProperty\("--agents-topbar", `\$\{pinnedTopbarHeight\(\)\}px`\)/);
+  // The bar counts only while it is pinned. On a phone it scrolls away with the page
+  // (web/shared/base.css), and a row that kept the bar's height as its sticky offset would
+  // hang 64px below the top of the screen with the page showing through above it.
+  assert.match(appFunction("pinnedTopbarHeight"), /return getComputedStyle\(bar\)\.position === "sticky" \? Math\.round\(bar\.getBoundingClientRect\(\)\.height\) : 0;/);
   // Fitting the list can add or remove the page's scroll bar and so resize what is being watched:
   // the work waits for the next frame, or the browser reports a resize observer loop.
   assert.match(appJs, /new ResizeObserver\(\(\) => \{\n\s*if \(fitQueued\) return;\n\s*fitQueued = true;\n\s*requestAnimationFrame\(/);
@@ -754,7 +758,7 @@ test("agents page: the two layouts share one breakpoint between the script and t
   // Rows off screen are not laid out. Without this a filter click took 99 ms instead of 60 ms on
   // a processor slowed four times, against 70 ms for the simpler rows the page had before.
   assert.match(wide, /\n\.rankitem \{\s*content-visibility: auto;\s*contain-intrinsic-size: auto 51px;/);
-  assert.match(wide, /\n\.detail \{[^}]*scroll-margin-top: calc\(var\(--agents-topbar, 75px\) \+ 18px\);/);
+  assert.match(wide, /\n\.detail \{[^}]*scroll-margin-top: calc\(var\(--agents-topbar, 64px\) \+ 18px\);/);
   assert.match(wide, /\n\[hidden\] \{\s*display: none !important;/);
   assert.match(wide, /\n\.rankrow \.chev \{\s*display: none;/);
 
@@ -773,7 +777,7 @@ test("agents page: the two layouts share one breakpoint between the script and t
   assert.match(narrow, /\.agtable,\s*\.agtable tbody \{\s*display: block;/);
   assert.match(narrow, /\.agtable tr \{\s*display: flex;\s*flex-wrap: wrap;/);
   // The open hub's row sticks under the top bar for as long as its table is on screen.
-  assert.match(narrow, /\.rankrow\.sel \{\s*position: sticky;\s*top: var\(--agents-topbar, 75px\);/);
+  assert.match(narrow, /\.rankrow\.sel \{\s*position: sticky;\s*top: var\(--agents-topbar, 64px\);/);
   assert.match(appJs, /'<div class="rankitem">' \+/);
 
   // Stacked, a row says whether its table is open; wide, which hub is the current one.

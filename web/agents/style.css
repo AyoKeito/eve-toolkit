@@ -2,7 +2,8 @@
    inside its own box, beside the agent table of the selected hub. At or below 860px: one column,
    the filter groups fold away behind a button, and a hub's agent table opens under its row
    (app.js moves #detail there and gives it .is-inline).
-   Design tokens come from /lp/theme.css; .diagnostic-chip comes from /shared/base.css. */
+   Design tokens come from /lp/theme.css; the header bar (.topbar) and .diagnostic-chip come from
+   /shared/base.css. */
 
 :root {
   /* Agent level color scale: low = cold/dim, high = hot/bright. */
@@ -58,32 +59,6 @@ a {
 .l3 { --c: var(--l3); }
 .l4 { --c: var(--l4); }
 .l5 { --c: var(--l5); }
-
-.agents-topbar {
-  position: sticky;
-  top: 0;
-  z-index: 4;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 22px;
-  background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
-  backdrop-filter: blur(8px);
-  border-bottom: 1px solid var(--line);
-}
-
-.agents-topbar h1 {
-  margin: 0;
-  font-size: 17px;
-  letter-spacing: 0.01em;
-}
-
-.agents-topbar p {
-  margin: 2px 0 0;
-  color: var(--subtle);
-  font-size: 12px;
-}
 
 /* The bottom margin equals the gap the hub list keeps to the bottom of the window, so a page
    with a short agent table has nothing to scroll. */
@@ -322,11 +297,11 @@ a {
   --cellw: 23px;
   --allw: 30px;
   position: sticky;
-  top: calc(var(--agents-topbar, 75px) + 18px);
+  top: calc(var(--agents-topbar, 64px) + 18px);
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - var(--agents-list-top, calc(var(--agents-topbar, 75px) + 18px)) - 18px);
-  max-height: calc(100dvh - var(--agents-list-top, calc(var(--agents-topbar, 75px) + 18px)) - 18px);
+  max-height: calc(100vh - var(--agents-list-top, calc(var(--agents-topbar, 64px) + 18px)) - 18px);
+  max-height: calc(100dvh - var(--agents-list-top, calc(var(--agents-topbar, 64px) + 18px)) - 18px);
   background: var(--panel);
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -622,7 +597,7 @@ a {
   border-radius: 12px;
   overflow: hidden;
   /* where app.js scrolls it to when a hub is picked from far down a long table */
-  scroll-margin-top: calc(var(--agents-topbar, 75px) + 18px);
+  scroll-margin-top: calc(var(--agents-topbar, 64px) + 18px);
 }
 
 .detail .empty-state {
@@ -914,15 +889,6 @@ a {
     min-width: 0;
   }
 
-  .agents-topbar {
-    flex-wrap: wrap;
-    gap: 10px;
-  }
-
-  .agents-topbar .diagnostic-chips {
-    display: none;
-  }
-
   /* The filter card keeps the corporation box and one line: the button that opens the filter
      groups, the names of the filters that are on, and "Reset filters". Eight open groups took
      550px, the whole first screen of a phone. */
@@ -1078,7 +1044,7 @@ a {
     padding-top: 8px;
     padding-bottom: 8px;
     /* a hub opened by a link is scrolled to just under the top bar */
-    scroll-margin-top: var(--agents-topbar, 75px);
+    scroll-margin-top: var(--agents-topbar, 64px);
   }
 
   .rankrow .rk {
@@ -1111,7 +1077,7 @@ a {
      with the end of the table. */
   .rankrow.sel {
     position: sticky;
-    top: var(--agents-topbar, 75px);
+    top: var(--agents-topbar, 64px);
     z-index: 1;
     background: color-mix(in srgb, var(--accent) 8%, var(--panel));
   }

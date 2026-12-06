@@ -15,7 +15,7 @@ const elements = {
   arcCount: document.querySelector("#arcCount"),
   filteredCount: document.querySelector("#filteredCount"),
   status: document.querySelector("#statusLine"),
-  nav: document.querySelector(".missions-actions")
+  nav: document.querySelector(".top-actions")
 };
 installFitProfileButton(elements.nav);
 initializeDiagnostics();

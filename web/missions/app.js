@@ -1,5 +1,4 @@
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
-import { installFitProfileButton } from "./fit-profile.js";
 import { installBetaNotice } from "./beta-notice.js";
 import { el } from "./dom-util.js";
 import { numberFormat as formatter } from "./formatters.js";
@@ -9,10 +8,8 @@ const elements = {
   search: document.querySelector("#arcSearch"),
   groups: document.querySelector("#arcGroups"),
   navCount: document.querySelector("#arcNavCount"),
-  status: document.querySelector("#statusLine"),
-  nav: document.querySelector(".missions-actions")
+  status: document.querySelector("#statusLine")
 };
-installFitProfileButton(elements.nav);
 initializeDiagnostics();
 installBetaNotice();
 

@@ -12,30 +12,14 @@ body {
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 
-/* topbar */
-.fits-topbar {
-  position: sticky; top: 0; z-index: 5;
-  display: flex; align-items: center; gap: 16px;
-  min-height: 60px; padding: 8px 18px;
-  background: var(--bg-elevated); border-bottom: 1px solid var(--line);
-}
-.topbar-brand { display: flex; align-items: center; gap: 12px; }
-.home-link { display: inline-flex; }
-.brand-mark { width: 34px; height: 34px; }
-.brand-mark .bm-hex { stroke: var(--accent); }
-.brand-mark .bm-net { stroke: var(--subtle); }
-.fits-topbar h1 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: 0.01em; }
-.fits-topbar .sub { margin: 1px 0 0; font-size: 12px; color: var(--muted); }
-.fits-topbar .sub b { color: var(--text); font-weight: 600; }
-.beta {
-  font-size: 10px; text-transform: uppercase; letter-spacing: 0.08em;
-  color: var(--warning); border: 1px solid color-mix(in srgb, var(--warning) 50%, transparent);
-  border-radius: 5px; padding: 1px 5px; margin-left: 8px; vertical-align: 2px;
-}
+/* topbar: laid out in /shared/base.css (.topbar), the same on every page. The line under the
+   title prints its figures in the page's text color. */
+#subline b { color: var(--text); font-weight: 600; }
 
 /* controls */
+/* pinned under the 64px topbar */
 .controls {
-  position: sticky; top: 60px; z-index: 4;
+  position: sticky; top: 64px; z-index: 4;
   display: flex; flex-wrap: wrap; align-items: end; gap: 10px 16px;
   padding: 10px 18px; background: var(--bg-elevated);
   border-bottom: 1px solid var(--line);
@@ -81,7 +65,7 @@ a:hover { text-decoration: underline; }
   background: linear-gradient(180deg, var(--panel-2), var(--panel)); }
 table.fits { width: 100%; border-collapse: collapse; }
 table.fits thead th {
-  position: sticky; top: 110px; z-index: 2;
+  position: sticky; top: 114px; z-index: 2;
   background: var(--panel-3); color: var(--muted);
   font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; font-weight: 600;
   text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--line-strong);
@@ -210,4 +194,9 @@ tr.fit-detail > td { padding: 0; background: var(--bg-elevated); border-top: 1px
   .metrics { flex-wrap: wrap; } .metric { flex-basis: 50%; }
   /* controls wrap to several rows here, so a fixed sticky offset would overlap them. */
   table.fits thead th { position: static; }
+}
+
+/* The topbar is not pinned on a phone (/shared/base.css), so the controls pin to the very top. */
+@media (max-width: 700px) {
+  .controls { top: 0; }
 }

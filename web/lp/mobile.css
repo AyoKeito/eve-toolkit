@@ -1,4 +1,9 @@
 @media (max-width: 900px) {
+  /* The shared bar stops pinning at 700px (web/shared/base.css). The leaderboard's bar holds
+     four status chips and five buttons and wraps to several lines well before that, so it stops
+     pinning here. The methodology page shares this stylesheet: its narrow layout starts at the
+     same width and its link targets count on the bar not being pinned (about.js
+     narrowScreenQuery). */
   .topbar {
     position: static;
   }
@@ -63,17 +68,10 @@
 }
 
 @media (max-width: 700px) {
-  .topbar {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .staleness-chips,
-  .diagnostic-chips {
-    justify-content: flex-start;
-  }
-
-  .top-actions {
+  /* the shared bar wraps into lines here (web/shared/base.css); the status chips take a line
+     of their own and start at the left like the other groups */
+  .staleness-chips {
+    flex-basis: 100%;
     justify-content: flex-start;
   }
 

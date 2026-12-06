@@ -26,6 +26,7 @@ const arcJs = fs.existsSync(path.resolve("web/missions/arc.js"))
 const diagnosticsJs = fs.readFileSync(path.resolve("web/missions/diagnostics.js"), "utf8");
 const sharedDiagnosticsJs = fs.readFileSync(path.resolve("web/shared/diagnostics.js"), "utf8");
 const css = fs.readFileSync(path.resolve("web/missions/style.css"), "utf8");
+const sharedBaseCss = fs.readFileSync(path.resolve("web/shared/base.css"), "utf8");
 const domUtilJs = fs.readFileSync(path.resolve("web/missions/dom-util.js"), "utf8");
 const arcMetaJs = fs.readFileSync(path.resolve("web/missions/arc-meta.js"), "utf8");
 const combatStatsJs = fs.existsSync(path.resolve("web/missions/combat-stats.js"))
@@ -428,7 +429,8 @@ test("mission detail page renders mission metadata, intel summary, objectives, p
   assert.match(detailHtml, /href="\/missions\/style\.css"/);
   assert.match(detailHtml, /src="\/missions\/detail\.js"/);
   assert.match(detailHtml, /href="\/missions\/detail\.css"/);
-  assert.match(detailCss, /@media\s*\(max-width:\s*700px\)[\s\S]*\.missions-topbar\s*\{[\s\S]*grid-template-columns:\s*1fr/);
+  // The header bar of the detail page is the shared one; this page has no rule of its own for it.
+  assert.doesNotMatch(detailCss, /topbar|top-actions/);
   assert.match(detailCss, /\.damage-chart\s*\{[\s\S]*display:\s*grid/);
   assert.match(detailCss, /\.chart-row\s*\{[\s\S]*grid-template-columns:\s*16px\s+minmax\(0,\s*1fr\)\s+42px/);
   assert.match(detailCss, /\.chart-track\s*\{[\s\S]*overflow:\s*hidden/);
@@ -741,8 +743,9 @@ test("phones get mission cards, a static topbar, and a single-column hero", () =
   assert.match(css, /tbody \.mission-row \{\s*display: flex/);
   assert.match(css, /\.mission-row td\.na \{\s*display: none/);
   assert.match(browseJs, /classList\.add\("na"\)/);
-  // the topbar scrolls away instead of pinning ~150px of a phone viewport
-  assert.match(css, /\.missions-topbar \{\s*position: static/);
+  // the topbar scrolls away instead of pinning ~150px of a phone viewport; the rule is the
+  // shared one, for every page
+  assert.match(sharedBaseCss, /@media \(max-width: 700px\) \{\s*\.topbar \{\s*position: static;/);
   // hero strip needs the .hero-3 selector weight, or the base 3-column template wins:
   // two columns under 900px, one column under 700px
   assert.match(detailCss, /\.mission-hero-strip\.hero-3 \{ grid-template-columns: 1fr 1fr; \}/);

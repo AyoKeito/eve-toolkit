@@ -68,26 +68,9 @@ summary:focus-visible {
   background: transparent;
 }
 
-.topbar {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  min-height: 64px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-elevated);
-}
-
-.brand-cluster {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-}
+/* The header bar (.topbar, .topbar-brand, .topbar-title, .top-actions) is laid out in
+   web/shared/base.css, the same on every page. Below is only what this page adds to it: the
+   health dot of the status line and the staleness chips. */
 
 h1 {
   margin: 0;
@@ -100,9 +83,6 @@ h1 {
   display: inline-flex;
   align-items: center;
   gap: 9px;
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 #statusLine::before {
@@ -163,13 +143,6 @@ h1 {
 }
 
 /* .diagnostic-chips / .diagnostic-chip base rules now live in web/shared/base.css. */
-
-.top-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: flex-end;
-}
 
 .icon-button {
   gap: 8px;
@@ -1038,15 +1011,6 @@ td:nth-child(13) {
   justify-content: center;
   align-items: start;
   padding: 36px 24px 96px;
-}
-
-/* The methodology page's header is the leaderboard's: the home link, the title and one line under
-   it. That line is a plain note; the leaderboard's #statusLine adds a health dot, which a static
-   page has no status for. */
-.topbar-note {
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 12px;
 }
 
 /* the contents rail: stays in view below the sticky topbar; about.js marks the section being read */

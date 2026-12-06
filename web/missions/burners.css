@@ -645,7 +645,7 @@
 }
 
 @media (max-width: 700px) {
-  /* style.css lets the topbar scroll away on a phone, so the bar sticks to the very top */
+  /* /shared/base.css lets the topbar scroll away on a phone, so the bar sticks to the very top */
   .burner-toc-nav { top: 0; }
   .burner-details,
   .burner-category,

@@ -23,6 +23,7 @@ import {
 const aboutSource = fs.readFileSync(path.resolve("web/lp/about.html"), "utf8");
 const about = loadHtml(aboutSource);
 const style = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
+const sharedBase = fs.readFileSync(path.resolve("web/shared/base.css"), "utf8");
 
 /** The sections for players, in page order, then the sections for whoever runs the site. */
 const playerSections = [
@@ -67,18 +68,22 @@ test("about page: the header is the leaderboard's header, with the home link and
   const leaderboard = loadHtml(fs.readFileSync(path.resolve("web/lp/index.html"), "utf8"));
   const header = about("body > header.topbar");
   assert.equal(header.length, 1);
-  // The same brand cluster: the home link with the site mark, then the title and a line under it.
+  // The same brand group: the home link with the site mark, then the title and a line under it.
   // Before: the page had no home link and a full-size paragraph that made its header taller.
-  assert.equal(header.children().first().attr("class"), "brand-cluster");
-  assert.equal(about.html(header.find(".brand-cluster > a.home-link")), leaderboard.html(leaderboard("header.topbar .brand-cluster > a.home-link")));
-  assert.equal(header.find(".brand-cluster > a.home-link").attr("href"), "/");
-  assert.equal(header.find(".brand-cluster h1").text(), "Methodology");
-  assert.equal(header.find(".brand-cluster h1 + p.topbar-note").length, 1);
+  // (topbar.test.ts checks the shape of the header on every page; this test is about what this
+  // page puts into it.)
+  assert.equal(header.children().first().attr("class"), "topbar-brand");
+  assert.equal(about.html(header.find(".topbar-brand > a.home-link")), leaderboard.html(leaderboard("header.topbar .topbar-brand > a.home-link")));
+  assert.equal(header.find(".topbar-brand > a.home-link").attr("href"), "/");
+  assert.equal(header.find(".topbar-brand h1").text(), "Methodology");
+  assert.equal(header.find(".topbar-title > h1 + p").length, 1);
   assert.equal(header.find("p").length, 1);
-  // The leaderboard's line carries a health dot (#statusLine); this page has no status to show.
+  // The leaderboard's line carries a health dot (#statusLine); this page has no status to show,
+  // so its line is a plain paragraph styled by the shared rule alone.
   assert.equal(about("#statusLine").length, 0);
-  assert.match(style, /\.topbar-note \{\s*margin: 4px 0 0;\s*color: var\(--muted\);\s*font-size: 12px;\s*\}/);
-  assert.match(style, /#statusLine \{[^}]*margin: 4px 0 0;[^}]*color: var\(--muted\);[^}]*font-size: 12px;/);
+  assert.equal(header.find(".topbar-title > p").attr("class"), undefined);
+  assert.match(sharedBase, /\.topbar-title > p \{\s*margin: 4px 0 0;\s*color: var\(--muted\);\s*font-size: 12px;\s*\}/);
+  assert.match(style, /#statusLine \{\s*display: inline-flex;\s*align-items: center;\s*gap: 9px;\s*\}/);
   // The actions are icon buttons like the leaderboard's, with the GitHub link last.
   const actions = header.find(".top-actions").children();
   assert.deepEqual(

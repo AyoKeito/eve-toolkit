@@ -27,7 +27,7 @@ function rememberDismissal() {
 // has dismissed it, or if the page has no topbar to anchor against.
 export function installBetaNotice() {
   if (isDismissed()) return;
-  const topbar = document.querySelector(".missions-topbar");
+  const topbar = document.querySelector(".topbar");
   if (!topbar) return;
 
   const banner = el("div", { class: "beta-notice", role: "note" }, [

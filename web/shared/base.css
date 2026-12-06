@@ -1,7 +1,8 @@
-/* Shared base styles for the lp, missions and agents front-ends.
+/* Shared base styles for the lp, missions, agents and fits front-ends: the web font, the
+   header bar of every page, the support chip.
    Loaded after theme.css (design tokens) and before each app's local stylesheet,
-   so app-specific rules still win. Served at /shared/base.css for the missions and
-   agents apps and concatenated into lp.css (after theme.css) for the lp app. */
+   so app-specific rules still win. Served at /shared/base.css for the missions, agents
+   and fits apps and concatenated into lp.css (after theme.css) for the lp app. */
 
 /* Self-hosted Inter — shared by all three apps: lp (via the lp.css bundle), missions and
    agents (via /shared/base.css). The metric-matched "Inter Fallback" (local Arial / Liberation
@@ -51,16 +52,125 @@
   white-space: nowrap;
 }
 
-/* Home logo: the brand mark sits top-left in every app header and links back to the
-   landing hub. .topbar-brand groups it with the page title; the lp app reuses its own
-   .brand-cluster for the same grouping. The hex takes the accent, the inner network the
-   page foreground, matching favicon.svg. */
+/* App header. Every page but the landing hub has the same bar: the home logo, the page title
+   and one line under it on the left, then the chips, then the page's buttons with the GitHub
+   link last. These rules are the only ones that lay the bar out, so one page cannot drift from
+   the others; a page stylesheet styles only what that page alone puts into the bar (the lp
+   status dot and staleness chips, the missions fit-profile button).
+   server/test/topbar.test.ts checks the header of every page against this shape.
+   The background is opaque on purpose: a backdrop filter on a pinned bar is repainted on every
+   scroll and resize. The bar sets its own font size and line height, so it is 64px tall on a
+   page whose body text is larger (the agent finder). */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  min-height: 64px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-elevated);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* The left group: the home logo, then the title. Its auto margin pushes whatever follows to the
+   right edge; on the lp page the staleness chips grow into that space instead and sit centered. */
 .topbar-brand {
   display: flex;
   align-items: center;
   gap: 14px;
   min-width: 0;
+  margin-right: auto;
 }
+
+.topbar-title {
+  min-width: 0;
+}
+
+.topbar-title h1 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0;
+}
+
+/* The line under the title. Selected by position, not by a class: the lp page replaces the
+   class of its status line with the health state (health-chips.js). */
+.topbar-title > p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* A title with a badge beside it: BETA on the missions pages, PRIVATE on the fits page. */
+.topbar-heading {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.topbar-badge {
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--line));
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+  color: var(--warning);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.45;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.topbar-badge[title] {
+  cursor: help;
+}
+
+/* The right group: the page's buttons and links, then the GitHub link. A button of the bar is
+   30px tall on every page, also one a script wraps together with its popover (the missions
+   fit-profile button); the popover's own controls are deeper and keep their sizes. */
+.top-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.top-actions > button,
+.top-actions > .button,
+.top-actions > * > .button {
+  min-height: 30px;
+}
+
+/* Phones: the bar is not pinned, since with its groups under each other it would cover a
+   third of the screen. The title takes the first line and the chips and buttons follow it from
+   the left, side by side where they fit. */
+@media (max-width: 700px) {
+  .topbar {
+    position: static;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .topbar-brand {
+    flex: 1 0 100%;
+  }
+
+  .topbar .diagnostic-chips,
+  .top-actions {
+    justify-content: flex-start;
+  }
+}
+
+/* Home logo: the brand mark sits top-left in every app header and links back to the landing
+   hub. The hex takes the accent, the inner network the page foreground, matching favicon.svg. */
 .home-link {
   display: inline-flex;
   align-items: center;
@@ -92,8 +202,8 @@
   outline-offset: 1px;
 }
 
-/* Source-repository link — a bright GitHub glyph shown top-right in every app header
-   (and in the landing footer). Uniform and borderless; brightens to the accent on hover. */
+/* Source-repository link: a bright GitHub glyph, the last item of every app header (and in the
+   landing footer). Uniform and borderless; brightens to the accent on hover. */
 .github-link {
   display: inline-flex;
   align-items: center;

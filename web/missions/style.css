@@ -43,20 +43,8 @@ select {
   padding: 0 9px;
 }
 
-.missions-topbar {
-  position: sticky;
-  top: 0;
-  z-index: 4;
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  align-items: center;
-  min-height: 64px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg-elevated) 92%, transparent);
-  backdrop-filter: blur(14px);
-}
+/* The header bar (.topbar, .topbar-brand, .topbar-title, .topbar-badge, .top-actions) is laid
+   out in web/shared/base.css, the same on every page. */
 
 h1,
 h2,
@@ -88,46 +76,9 @@ h4 {
   text-transform: uppercase;
 }
 
-#statusLine,
-#missionMeta,
-#arcMeta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px;
-  align-items: center;
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.missions-actions {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-/* BETA status — the missions section ships unverified, hand-curated seed data.
-   Permanent badge next to the page title; the dismissible notice below the topbar
-   spells out the caveat (see beta-notice.js). */
-.missions-title {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.beta-badge {
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--line));
-  border-radius: 5px;
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
-  color: var(--warning);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  cursor: help;
-}
-
+/* BETA status: the missions section ships unverified, hand-curated seed data. The permanent
+   badge next to the page title is the shared .topbar-badge; the dismissible notice below the
+   topbar spells out the caveat (see beta-notice.js). */
 .beta-notice {
   display: flex;
   gap: 12px;
@@ -1385,20 +1336,21 @@ tr:last-child td {
 }
 
 @media (max-width: 700px) {
-  /* the topbar scrolls away on phones — a sticky header eats ~150px of viewport */
-  .missions-topbar {
-    position: static;
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 8px;
-  }
+  /* the topbar scrolls away on phones (web/shared/base.css) */
 
-  .missions-actions {
-    flex-wrap: wrap;
-  }
-
-  .diagnostic-chips {
-    justify-content: flex-start;
+  /* The fit-profile popover is 420px wide and hangs from the right edge of its button, which
+     sits at the left of a phone screen: half of it opened off the screen. Here it is pinned
+     to the bottom of the screen instead, as wide as the screen allows. */
+  .fit-profile-popover {
+    position: fixed;
+    top: auto;
+    right: 12px;
+    bottom: 12px;
+    left: 12px;
+    width: auto;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
   }
 
   /* let the dismiss button drop below the copy instead of squeezing it */

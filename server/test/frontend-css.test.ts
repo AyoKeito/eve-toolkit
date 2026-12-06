@@ -6,6 +6,7 @@ import test from "node:test";
 const theme = fs.readFileSync(path.resolve("web/lp/theme.css"), "utf8");
 const style = fs.readFileSync(path.resolve("web/lp/style.css"), "utf8");
 const mobile = fs.readFileSync(path.resolve("web/lp/mobile.css"), "utf8");
+const sharedBase = fs.readFileSync(path.resolve("web/shared/base.css"), "utf8");
 const polish = fs.readFileSync(path.resolve("web/lp/polish.css"), "utf8");
 const base = fs.readFileSync(path.resolve("web/shared/base.css"), "utf8");
 const aboutHtml = fs.readFileSync(path.resolve("web/lp/about.html"), "utf8");
@@ -68,7 +69,9 @@ test("desktop CSS overlays the filter toggle without reserving table width", () 
 
 test("desktop CSS avoids resize-expensive backdrop filters on sticky chrome", () => {
   assert.doesNotMatch(style, /backdrop-filter/);
-  assert.match(style, /\.topbar\s*\{[\s\S]*background:\s*var\(--bg-elevated\)/);
+  // The pinned bar is the shared one (web/shared/base.css, part of the lp.css bundle).
+  assert.doesNotMatch(sharedBase, /backdrop-filter:/);
+  assert.match(sharedBase, /\n\.topbar \{[^}]*background: var\(--bg-elevated\);/);
 });
 
 test("desktop CSS keeps the full filter sidebar compact for 1080px tall viewports", () => {

@@ -16,7 +16,7 @@ const elements = {
   meta: document.querySelector("#arcMeta"),
   hero: document.querySelector("#arcHero"),
   graph: document.querySelector("#arcGraph"),
-  nav: document.querySelector(".missions-actions")
+  nav: document.querySelector(".top-actions")
 };
 installFitProfileButton(elements.nav);
 

@@ -34,7 +34,7 @@ const elements = {
   sourceLink: document.querySelector("#sourceLink"),
   prevMission: document.querySelector("#prevMission"),
   nextMission: document.querySelector("#nextMission"),
-  nav: document.querySelector(".missions-actions")
+  nav: document.querySelector(".top-actions")
 };
 installFitProfileButton(elements.nav);
 
