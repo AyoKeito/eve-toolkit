@@ -5,7 +5,9 @@ import { migrate } from "../src/db.js";
 import { effectiveRuns, MAX_RUNS } from "../src/calc/budget.js";
 import { cheapestAsk, listingValue, walkCost, walkOrders } from "../src/calc/depth.js";
 import { suspicious } from "../src/calc/flags.js";
-import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
+import fs from "node:fs";
+import path from "node:path";
+import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, stationNameLookup, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 // Fixture rows follow the live tables: offer_id = corp_id * 1e6 + ESI offer id, books ranked
@@ -231,6 +233,228 @@ test("a build material with no sell orders leaves a manufacture row's cost unkno
   assert.equal(sell.flags.some((flag) => flag.code === "UNPRICED_INPUT"), false);
 
   db.close();
+});
+
+// The drawer's profit block prints these amounts as a sum, so they have to add up to the
+// net profit the table ranks by, on each way to sell that has one.
+function assertProfitLinesAddUp(row: NonNullable<ReturnType<typeof calculateOffer>>, label: string): void {
+  const close = (actual: number, expected: number, what: string) =>
+    assert.ok(Math.abs(actual - expected) <= 1e-6 * Math.max(1, Math.abs(expected)), `${label}, ${what}: the lines give ${actual}, the row says ${expected}`);
+  assert.equal(typeof row.sale_fees_instant, "number", label);
+  assert.equal(typeof row.patient_adjustment, "number", label);
+  if (row.input_cost === null || row.build_cost === null) {
+    assert.equal(row.net_profit_instant, null, label);
+    assert.equal(row.net_profit_patient, null, label);
+    return;
+  }
+  const costs = row.isk_cost + row.input_cost + row.build_cost + row.job_cost;
+  if (row.net_profit_instant !== null) {
+    close(row.product_value_instant - row.sale_fees_instant - costs, row.net_profit_instant, "sold into buy orders");
+  }
+  if (row.net_profit_patient !== null) {
+    assert.ok(row.product_value_patient !== null && row.sale_fees_patient !== null, label);
+    close(row.product_value_patient - row.sale_fees_patient - row.patient_adjustment - costs, row.net_profit_patient, "listed");
+  }
+}
+
+test("the sale value less the fees, the listing's wait and every cost is the row's net profit, in every mode", () => {
+  // A plain offer: a hull for LP, ISK and three priced chips.
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedType(db, 72_811, "Federation Navy Comet");
+  seedType(db, 17_646, "Caldari CU-1 Nexus Chip");
+  seedDeepMarket(db, 72_811, 60_000_000, 55_000_000);
+  seedDeepMarket(db, 17_646, 2_000_000, 1_900_000);
+  const offerId = seedOffer(db, 3001, 10_000, 1_000_000, 72_811, [[17_646, 3]]);
+
+  const base = calculateOffer(db, offerId, allRows);
+  assert.ok(base);
+  assertProfitLinesAddUp(base, "default");
+  assert.ok(base.net_profit_instant !== null && base.net_profit_patient !== null);
+  // Sales tax on the buy-order sale; sales tax and broker fee on the listing.
+  assert.ok(base.sale_fees_instant > 0 && base.sale_fees_instant < 55_000_000 * 0.1);
+  assert.ok(base.sale_fees_patient !== null && base.sale_fees_patient > base.sale_fees_instant);
+  assert.equal(base.patient_adjustment, 0);
+  assert.equal(base.job_cost, 0);
+
+  // Fees off: the listing is sold by contract and pays nothing; the buy-order sale still pays its tax.
+  const noFees = calculateOffer(db, offerId, { ...allRows, noMarketFees: true });
+  assert.ok(noFees);
+  assertProfitLinesAddUp(noFees, "noMarketFees");
+  assert.equal(noFees.sale_fees_patient, 0);
+  assert.equal(noFees.sale_fees_instant, base.sale_fees_instant);
+
+  // Realistic valuation: the relists and the wait come off the listing as their own amount.
+  const realistic = calculateOffer(db, offerId, { ...allRows, realisticPatient: true });
+  assert.ok(realistic);
+  assertProfitLinesAddUp(realistic, "realisticPatient");
+  assert.ok(realistic.patient_adjustment > 0, `realisticPatient took ${realistic.patient_adjustment} off the listing`);
+  assert.equal(realistic.sale_fees_patient, base.sale_fees_patient);
+  assert.ok(realistic.net_profit_patient !== null && realistic.net_profit_patient < base.net_profit_patient);
+
+  // Several runs scale every line alike.
+  const ten = calculateOffer(db, offerId, { ...allRows, runs: 10 });
+  assert.ok(ten);
+  assertProfitLinesAddUp(ten, "runs=10");
+  db.close();
+
+  // A built hull: materials and a job fee join the costs.
+  const buildDb = new Database(":memory:");
+  migrate(buildDb);
+  seedCorp(buildDb);
+  buildDb.prepare("INSERT INTO types(type_id, name, category_id, category_name, packaged_volume) VALUES (17635, 'Caracal Navy Issue Blueprint', 9, 'Blueprint', 0.01)").run();
+  seedType(buildDb, 17_634, "Caracal Navy Issue");
+  seedType(buildDb, 17_646, "Caldari CU-1 Nexus Chip");
+  seedType(buildDb, 34, "Tritanium");
+  seedType(buildDb, 57_486, "Life Support Backup Unit");
+  insertBlueprintRecipe(buildDb, 17_635, 17_634, [
+    { type_id: 34, quantity: 540_000 },
+    { type_id: 57_486, quantity: 25 }
+  ]);
+  seedDeepMarket(buildDb, 17_634, 39_950_000, 37_060_000);
+  seedDeepMarket(buildDb, 17_646, 2_000_000, 1_900_000);
+  seedSellBook(buildDb, 34, [[3.95, 7_758_344_315]]);
+  seedSellBook(buildDb, 57_486, [[95_440, 600]]);
+  for (const [typeId, adjusted] of [[34, 2.96718051886939], [57_486, 10_567.3099154851]] as const) {
+    buildDb.prepare("INSERT INTO adjusted_prices(type_id, adjusted_price, average_price, updated_at) VALUES (?, ?, ?, 'now')").run(typeId, adjusted, adjusted);
+  }
+  const buildOffer = seedOffer(buildDb, 19_372, 100_000, 0, 17_635, [[17_646, 10]]);
+  for (const facility of ["npc", "null-t2"]) {
+    for (const extra of [{}, { noMarketFees: true }, { realisticPatient: true }, { runs: 4 }]) {
+      const built = calculateOffer(buildDb, buildOffer, { ...allRows, bpc: "manufacture", facility, ...extra });
+      assert.ok(built);
+      assert.ok(built.job_cost > 0 && (built.build_cost ?? 0) > 0);
+      assertProfitLinesAddUp(built, `manufacture at ${facility} with ${JSON.stringify(extra)}`);
+    }
+  }
+  buildDb.close();
+
+  // A copy priced from contracts: no buy orders to sell into, and a contract sale pays no fee.
+  const contractDb = new Database(":memory:");
+  migrate(contractDb);
+  const hookbill = seedHookbillBlueprintOffer(contractDb);
+  const sell = calculateOffer(contractDb, hookbill + SELL_VARIANT_OFFSET, { ...allRows, bpc: "sell", runs: 3 });
+  assert.ok(sell);
+  assert.equal(sell.contract_priced, true);
+  assertProfitLinesAddUp(sell, "contract-priced (sell)");
+  assert.equal(sell.sale_fees_patient, 0);
+  assert.equal(sell.net_profit_patient, 18_000_000 - (sell.input_cost ?? NaN));
+  contractDb.close();
+
+  // A required item nobody sells: no result to add up to, but the sale side is still known.
+  const unpricedDb = new Database(":memory:");
+  migrate(unpricedDb);
+  const unpriced = calculateOffer(unpricedDb, seedUnpricedInputOffer(unpricedDb), allRows);
+  assert.ok(unpriced);
+  assertProfitLinesAddUp(unpriced, "unpriced input");
+  assert.ok(unpriced.sale_fees_instant > 0);
+  unpricedDb.close();
+
+  // An output with no ask: the listing has no value and so no fee, not a fee of 0.
+  const noAskDb = new Database(":memory:");
+  migrate(noAskDb);
+  seedCorp(noAskDb);
+  seedNoAskOutput(noAskDb);
+  const noAsk = calculateOffer(noAskDb, seedOffer(noAskDb, 3709, 21_000, 8_400_000, 16_051), allRows);
+  assert.ok(noAsk);
+  assert.equal(noAsk.product_value_patient, null);
+  assert.equal(noAsk.sale_fees_patient, null);
+  assertProfitLinesAddUp(noAsk, "no ask");
+  noAskDb.close();
+});
+
+test("the drawer summary names the station of a source order, lists every required item and carries the fee amounts", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  db.exec(`
+    INSERT INTO systems(system_id, name, security_status, risk_tier) VALUES (30000142, 'Jita', 0.9459, 'HIGHSEC');
+    INSERT INTO stations(station_id, name, system_id) VALUES (60003760, 'Jita IV - Moon 4 - Caldari Navy Assembly Plant', 30000142);
+  `);
+  seedType(db, 72_811, "Federation Navy Comet");
+  seedDeepMarket(db, 72_811, 60_000_000, 55_000_000);
+  // Five required items: the drawer used to show three and "+2 more".
+  const required: Array<[number, number]> = [];
+  for (let index = 0; index < 5; index += 1) {
+    seedType(db, 17_640 + index, `Nexus Chip ${index + 1}`);
+    seedDeepMarket(db, 17_640 + index, 1_000_000 * (index + 1), 900_000 * (index + 1));
+    required.push([17_640 + index, index + 1]);
+  }
+  const offerId = seedOffer(db, 3001, 10_000, 1_000_000, 72_811, required);
+  const row = calculateOffer(db, offerId, allRows);
+  assert.ok(row);
+
+  const stationName = stationNameLookup(db);
+  assert.equal(stationName(60003760), "Jita IV - Moon 4 - Caldari Navy Assembly Plant");
+  // A player structure is not in the stations table: it has no name to give.
+  assert.equal(stationName(1044752365771), null);
+
+  for (const basis of ["patientSell", "instantSell"] as const) {
+    const summary = summarizeOfferCalc(row, basis, stationName);
+    const order = summary.detail_summary.sourceOrders.items[0];
+    assert.equal(order?.locationId, 60003760, basis);
+    assert.equal(order?.locationName, "Jita IV - Moon 4 - Caldari Navy Assembly Plant", basis);
+    // Only a source order has a place: no other line grows the field.
+    for (const group of [summary.detail_summary.products, summary.detail_summary.requiredItems]) {
+      assert.equal(group.items.some((item) => "locationName" in item), false, basis);
+    }
+    assert.deepEqual(summary.detail_summary.requiredItems.items.map((item) => [item.name, item.quantity]), [
+      ["Nexus Chip 1", 1],
+      ["Nexus Chip 2", 2],
+      ["Nexus Chip 3", 3],
+      ["Nexus Chip 4", 4],
+      ["Nexus Chip 5", 5]
+    ]);
+    assert.equal(summary.detail_summary.requiredItems.total, 5);
+    assert.equal(summary.detail_summary.requiredItems.remaining, 0);
+    // The amounts of the profit block go out with the row.
+    assert.equal(summary.sale_fees_instant, row.sale_fees_instant);
+    assert.equal(summary.sale_fees_patient, row.sale_fees_patient);
+    assert.equal(summary.patient_adjustment, 0);
+  }
+
+  // Buy orders in a player structure: the id goes out with a null name, and the page says
+  // "Player structure" instead of making one up.
+  db.prepare("UPDATE prices_book SET location_id = 1044752365771 WHERE type_id = 72811 AND side = 'buy'").run();
+  const inStructure = calculateOffer(db, offerId, allRows);
+  assert.ok(inStructure);
+  const structureOrder = summarizeOfferCalc(inStructure, "instantSell", stationNameLookup(db)).detail_summary.sourceOrders.items[0];
+  assert.equal(structureOrder?.locationId, 1044752365771);
+  assert.equal(structureOrder?.locationName, null);
+
+  // Without a lookup (a test, a tool) the summary has no name field at all, and the page falls
+  // back to the id.
+  const bare = summarizeOfferCalc(row).detail_summary.sourceOrders.items[0];
+  assert.ok(bare);
+  assert.equal("locationName" in bare, false);
+  db.close();
+});
+
+test("every place that serves or stores a drawer summary passes the station names", () => {
+  const callers = ["server/src/api/offers.ts", "server/src/api/corp.ts", "server/src/calc/offer-persist.ts", "server/src/lib/response-materialize.ts"];
+  for (const file of callers) {
+    const source = fs.readFileSync(path.resolve(file), "utf8");
+    const calls = source.split("\n").filter((line) => line.includes("summarizeOfferCalc(") && !line.trimStart().startsWith("import"));
+    assert.ok(calls.length > 0, `${file} no longer calls summarizeOfferCalc`);
+    for (const call of calls) assert.match(call, /summarizeOfferCalc\([^;]*, stationName\)/, `${file}: ${call.trim()}`);
+    assert.match(source, /stationNameLookup\(db\)/, `${file} makes no station lookup`);
+  }
+  // No other file of the server builds one.
+  const others: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.name.endsWith(".ts") && /\bsummarizeOfferCalc\(/.test(fs.readFileSync(full, "utf8"))) others.push(full.split(path.sep).join("/"));
+    }
+  };
+  walk(path.resolve("server/src"));
+  const root = path.resolve(".").split(path.sep).join("/");
+  assert.deepEqual(
+    others.map((file) => file.replace(`${root}/`, "")).sort(),
+    [...callers, "server/src/calc/offer-calc.ts"].sort()
+  );
 });
 
 test("rows with an unpriced cost leg are hidden by default on the cached and live paths", () => {

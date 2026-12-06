@@ -768,14 +768,28 @@ test("numeric table and metric values expose semantic tone classes", () => {
 
 test("detail drawer lists every build material with its quantity and cost", () => {
   assert.match(detailDrawerJs, /detailSectionTitle/);
-  assert.match(detailDrawerJs, /detail\.append\(buildSection\(summary\.buildMaterials\)\);/);
+  assert.match(detailDrawerJs, /build: \(\) => buildSection\(summary\.buildMaterials\),/);
   // One line for each material, from the same items the server sends (all of them), with the
   // unpriced and thin-depth chips renderDetailList adds; the total under the list.
   assert.match(detailDrawerJs, /const list = renderDetailList\(materials, materialLineHtml\);\n\s*list\.classList\.add\("material-list"\);/);
   assert.match(detailDrawerJs, /<span>Materials total<\/span><span>\$\{costTotal\(materials\.totalCost, materials\.unpriced\)\}<\/span>/);
   assert.match(detailDrawerJs, /detailSectionTitle\("Build \/ materials", `\$\{numericFormat\.format\(materials\.total\)\} total`\)/);
-  // An offer that is not built says so once, with no "0 materials / 0 ISK total" line.
-  assert.match(detailDrawerJs, /if \(materials\.total === 0\) \{\n[\s\S]*?none\.textContent = "No build materials";\n\s*build\.append\(none\);\n\s*return build;/);
+  // An offer that is not built has no build block: a drawer is made of the blocks that have
+  // something in them, and those share its whole width.
+  assert.match(detailDrawerJs, /if \(summary\.sourceOrders\.total > 0\) keys\.push\("orders"\);/);
+  assert.match(detailDrawerJs, /if \(summary\.requiredItems\.total > 0\) keys\.push\("required"\);/);
+  assert.match(detailDrawerJs, /if \(summary\.buildMaterials\.total > 0\) keys\.push\("build"\);/);
+  assert.match(
+    detailDrawerJs,
+    /const keys = drawerBlockKeys\(summary, row\);\n[^\n]*\n\s*detail\.style\.setProperty\("--detail-cols", drawerColumns\(keys\)\);\n\s*detail\.append\(\.\.\.keys\.map\(\(key\) => build\[key\]\(\)\)\);/
+  );
+  assert.doesNotMatch(detailDrawerJs, /No build materials|detail-empty/);
+  // Both shopping lists get the button that copies them for the Multibuy window.
+  assert.match(detailDrawerJs, /multibuyButton\(required, "the required items"\)/);
+  assert.match(detailDrawerJs, /multibuyButton\(materials, "the build materials"\)/);
+  assert.match(detailDrawerJs, /await navigator\.clipboard\.writeText\(text\);/);
+  // A browser with no clipboard to write to gets no button, not one that fails.
+  assert.match(detailDrawerJs, /if \(text === null \|\| typeof navigator\.clipboard\?\.writeText !== "function"\) return null;/);
   // The names joined by commas are no longer what the drawer shows.
   assert.doesNotMatch(detailDrawerJs, /buildMaterials\.names|materials\.names|material-summary"/);
   assert.doesNotMatch(detailDrawerJs, /showRemaining:\s*false/);

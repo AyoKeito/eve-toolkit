@@ -146,6 +146,16 @@ export interface OfferCalc {
   /** Manufacturing job installation fee (EIV-based). 0 for non-manufacture rows.
    * Real ISK the builder fronts, so it deducts from net profit AND adds to capital. */
   job_cost: number;
+  /** Sales tax a sale into buy orders pays: product_value_instant x the sales tax rate. */
+  sale_fees_instant: number;
+  /** Sales tax and broker fee the sell-order listing pays on its market-priced outputs (a
+   * contract-priced output and the noMarketFees channel pay none). Null when an output has no ask. */
+  sale_fees_patient: number | null;
+  /** realisticPatient only: what the expected relists and the wait for the fill take off the
+   * listing's net profit. 0 otherwise. With it, on either way of selling,
+   * net profit = sale value - sale fees - patient_adjustment (listing only) - isk_cost
+   * - input_cost - build_cost - job_cost, which is the sum the drawer's profit block prints. */
+  patient_adjustment: number;
   /** Null when no instant channel exists (contract-priced outputs have no bid book) or
    * when a cost leg has no sell orders. */
   net_profit_instant: number | null;
@@ -204,6 +214,9 @@ export interface SummaryLine {
   totalValue: number | null;
   avgPrice: number | null;
   locationId?: number | null;
+  /** A source line's NPC station by name, set when the summary was built with a station name
+   * lookup. Null for a player structure (it is not in the SDE) and for a line with no location. */
+  locationName?: string | null;
   insufficientDepth: boolean;
   /** A line with no sell orders: value and price unknown. A required input or build material
    * cannot be bought, and an output listing has no ask to be valued at. */
@@ -254,7 +267,12 @@ export type OfferSummary = Omit<
   | "fees"
   | "patient_fees"
   | "computed_at"
+  | "sale_fees_instant"
 > & {
+  /** As in OfferCalc. Null only in a summary rebuilt without its stored row (fallbackSummary in
+   * lib/response-materialize.ts): the amounts of the profit sum are not known there, and the
+   * page shows no profit block for a row without this number. */
+  sale_fees_instant: number | null;
   detail_summary: OfferDetailSummary;
 };
 

@@ -186,10 +186,61 @@ export function summarizeDetailDrawer(row) {
       storeCount: row.store_count ?? row.store_options?.length ?? 1
     },
     products: cappedItems(salesTargets, 2, normalizeListingLine),
-    requiredItems: cappedItems(inputLines, 3, normalizeCostLine),
+    requiredItems: cappedItems(inputLines, inputLines.length, normalizeCostLine),
     buildMaterials: cappedItems(buildLines, buildLines.length, normalizeCostLine),
     sourceOrders: cappedItems(sourceOrders, 4)
   };
+}
+
+// The sum behind a row's two ISK/LP figures, one column for each way to sell: at once into buy
+// orders (the table's Buy column) and as a sell order or contract (its Sell column). The costs
+// are the same in both. A cell is { value, unknown }:
+// - a number: the amount, costs negative;
+// - value null, unknown false: a figure that does not exist (no buy orders to sell into, no
+//   ask to list at, an offer that costs no LP);
+// - unknown true: a cost with no sell orders to price it, and every figure built on it.
+// The lines of a column add up to its net profit (the amounts are sale_fees_instant,
+// sale_fees_patient and patient_adjustment of OfferCalc, server/src/calc/offer-types.ts).
+// Null for a row without those amounts: a body from before the server sent them, or a row the
+// server rebuilt without its stored summary (sale_fees_instant null).
+export function profitLedger(row, summary = summarizeDetailDrawer(row)) {
+  if (!row || typeof row.sale_fees_instant !== "number") return null;
+  const amount = (value) => ({ value: isNoValue(value) ? null : value, unknown: false });
+  const cost = (value) => amount(isNoValue(value) || value === 0 ? value : -value);
+  const none = { value: null, unknown: false };
+  const unknown = { value: null, unknown: true };
+  const costUnknown = row.input_cost === null || row.build_cost === null;
+  // Every output is priced from contracts: there are no buy orders to sell into.
+  const noInstant = row.net_profit_instant === null && !costUnknown;
+  const both = (cell) => ({ instant: cell, patient: cell });
+  const lines = [
+    { key: "sale", label: "Sale value", instant: noInstant ? none : amount(row.product_value_instant), patient: amount(row.product_value_patient) },
+    { key: "fees", label: "Market fees", instant: noInstant ? none : cost(row.sale_fees_instant), patient: cost(row.sale_fees_patient) }
+  ];
+  if (row.patient_adjustment) lines.push({ key: "wait", label: "Relists and wait", instant: amount(0), patient: cost(row.patient_adjustment) });
+  lines.push({ key: "store", label: "LP store ISK", ...both(cost(row.isk_cost)) });
+  if (summary?.requiredItems?.total > 0 || row.input_cost || row.input_cost === null) lines.push({ key: "required", label: "Required items", ...both(row.input_cost === null ? unknown : cost(row.input_cost)) });
+  if (summary?.buildMaterials?.total > 0 || row.build_cost || row.build_cost === null) lines.push({ key: "materials", label: "Materials", ...both(row.build_cost === null ? unknown : cost(row.build_cost)) });
+  if (row.job_cost > 0) lines.push({ key: "job", label: "Job install", ...both(cost(row.job_cost)) });
+  const result = (value) => (costUnknown ? unknown : amount(value));
+  lines.push({ key: "net", label: "Net profit", instant: result(row.net_profit_instant), patient: result(row.net_profit_patient) });
+  lines.push({ key: "ratio", label: "ISK per LP", instant: result(row.isk_per_lp_instant), patient: result(row.isk_per_lp_patient) });
+  return { lpCost: isNoValue(row.lp_cost) ? null : row.lp_cost, lines };
+}
+
+// The lines of a drawer group as the in-game Multibuy window reads them from the clipboard:
+// the item's name, a tab, the quantity, one item a line (the columns a spreadsheet copies).
+// Null when the group is not whole (a capped list from an older body, a line with no name or
+// no whole quantity): a shopping list with items missing would pass for a complete one.
+export function multibuyText(group) {
+  if (!group || !Array.isArray(group.items) || group.items.length === 0) return null;
+  if (group.remaining > 0 || group.items.length !== group.total) return null;
+  const lines = [];
+  for (const item of group.items) {
+    if (!item.name || !Number.isInteger(item.quantity) || item.quantity <= 0) return null;
+    lines.push(`${item.name}\t${item.quantity}`);
+  }
+  return lines.join("\n");
 }
 
 // Resolve the corporation box text against the corporations and factions of /api/corps.

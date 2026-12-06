@@ -19,7 +19,7 @@ import { countFlags, suspicious } from "./flags.js";
 import { rankHotTier, storeHotTierRanks, type MaterializedList } from "./hot-tier.js";
 import { lineSignature, targetSignature, type OfferCalc } from "./offer-types.js";
 import { offerProductNames } from "./offer-search.js";
-import { summarizeOfferCalc } from "./offer-calc.js";
+import { stationNameLookup, summarizeOfferCalc, type StationNameLookup } from "./offer-calc.js";
 import { listOfferCalcs } from "./offer-list.js";
 import { getMarketSnapshot } from "./market-snapshot.js";
 
@@ -234,7 +234,7 @@ const upsertCalcSql = `
 type CalcValue = string | number | null;
 
 /** The values of `row`'s calc columns before content_hash and computed_at. */
-function calcRowContent(row: OfferCalc): CalcValue[] {
+function calcRowContent(row: OfferCalc, stationName: StationNameLookup): CalcValue[] {
   const { warn: warnFlagCount, strong: strongFlagCount } = countFlags(row.flags);
   return [
     row.offer_id,
@@ -255,7 +255,7 @@ function calcRowContent(row: OfferCalc): CalcValue[] {
     row.is_vanity ? 1 : 0,
     row.sales_targets.some((target) => target.is_bpc) ? 1 : 0,
     row.contract_priced ? 1 : 0,
-    JSON.stringify(summarizeOfferCalc(row)),
+    JSON.stringify(summarizeOfferCalc(row, undefined, stationName)),
     row.isk_per_lp_instant,
     row.isk_per_lp_patient,
     row.product_value_instant,
@@ -430,10 +430,11 @@ export function runRecompute(db: Db, options: RunRecomputeOptions): RecomputeRes
     );
     const changed: CalcValue[][] = [];
     const currentIds = new Set<number>();
+    const stationName = stationNameLookup(db);
     for (const [index, row] of rows.entries()) {
       if (index % 1000 === 0) control.checkContinue();
       currentIds.add(row.offer_id);
-      const content = calcRowContent(row);
+      const content = calcRowContent(row, stationName);
       const hash = rowContentHash(content);
       if (storedHashes.get(row.offer_id) !== hash) changed.push([...content, hash, row.computed_at]);
     }

@@ -8,7 +8,7 @@ import { type Basis, type OfferQuery, type OfferSummary, type SortBy } from "../
 // are type-only and erased at runtime, so they carry no such edge.)
 import { listOfferCalcs } from "../calc/offer-list.js";
 import type { MarketSnapshot } from "../calc/market-snapshot.js";
-import { SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../calc/offer-calc.js";
+import { SELL_VARIANT_OFFSET, stationNameLookup, summarizeOfferCalc } from "../calc/offer-calc.js";
 // Value imports from the leaf modules (not the ratio.js barrel — see note above).
 import { DEFAULT_LP_PER_HOUR, iskPerHour, ratioForBasis } from "../calc/offer-types.js";
 import { offerOrderBySql } from "../calc/offer-sort.js";
@@ -224,6 +224,10 @@ function fallbackSummary(row: SummaryCacheRow, basis: Basis = "best"): OfferSumm
     input_cost: null,
     build_cost: null,
     job_cost: 0,
+    // Null, not 0: the page prints the profit sum only for a row that has this amount.
+    sale_fees_instant: null,
+    sale_fees_patient: null,
+    patient_adjustment: 0,
     net_profit_instant: null,
     net_profit_patient: null,
     isk_per_lp: selectedRatio,
@@ -483,8 +487,9 @@ function materializeManufacturerPreset(
   // the n-slice, so slicing the n=500 list yields exactly the n=100 / n=200 lists).
   // baseOfferIds restricts to manufacture rows, so this computes only buildable offers.
   const ranked = listOfferCalcs(db, { ...MANUFACTURER_PRESET, n: 500, sortBy: "iskPerLp" }, snapshot);
+  const stationName = stationNameLookup(db);
   for (const n of [100, 200, 500]) {
-    const rows = ranked.slice(0, n).map((row, index) => summarizeOfferCalc({ ...row, rank: index + 1 }));
+    const rows = ranked.slice(0, n).map((row, index) => summarizeOfferCalc({ ...row, rank: index + 1 }, undefined, stationName));
     const key = responseCacheKey("/api/offers/top", { ...MANUFACTURER_PRESET, n, sortBy: "iskPerLp" });
     addResponse(key, "application/json; charset=utf-8", JSON.stringify({ rows }));
   }

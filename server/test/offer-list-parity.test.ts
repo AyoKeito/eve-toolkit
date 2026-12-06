@@ -11,7 +11,7 @@ import {
   withStoreOptions
 } from "../src/calc/ratio.js";
 import { canonicalOfferQuery } from "../src/api/query.js";
-import { readMaterializedResponse, responseCacheKey } from "../src/lib/response-materialize.js";
+import { materializeCanonicalResponses, readMaterializedResponse, responseCacheKey } from "../src/lib/response-materialize.js";
 import type { Basis, OfferCalc, OfferQuery, OfferSummary, SortBy } from "../src/calc/offer-types.js";
 import { offerMatchesSearch, searchTokens } from "../src/calc/offer-search.js";
 import { compareOfferRows } from "../src/calc/offer-sort.js";
@@ -842,5 +842,46 @@ test("a grouped row names its least risky store (access tier, then HQ tier, then
   assert.match(csvText, /\n\d+,1000130003414,Sisters of EVE,3,NULLSEC,HIGHSEC,Cybernetic Subprocessor - Basic,/);
   assert.match(csvText, /\n\d+,1000049003416,Brutor Tribe,2,HIGHSEC,HIGHSEC,Cybernetic Subprocessor - Standard,/);
 
+  db.close();
+});
+
+test("a materialized row carries the amounts of its profit sum, and one with no stored summary carries none", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedSixStoreSkill(db);
+  recomputeAndPersist(db);
+  const key = responseCacheKey("/api/offers/top", {});
+  const served = (): OfferSummary[] => {
+    const body = readMaterializedResponse(db, key);
+    assert.ok(body, key);
+    return (JSON.parse(body.body.toString("utf8")) as { rows: OfferSummary[] }).rows;
+  };
+
+  // The page's first request: every row has the fee amounts, and they add up to its net profits.
+  const stored = served();
+  assert.ok(stored.length > 0);
+  for (const row of stored) {
+    assert.equal(typeof row.sale_fees_instant, "number", row.offer_name);
+    assert.equal(row.patient_adjustment, 0, row.offer_name);
+    if (row.net_profit_instant === null || row.input_cost === null || row.build_cost === null) continue;
+    const costs = row.isk_cost + row.input_cost + row.build_cost + row.job_cost;
+    assert.ok(Math.abs(row.product_value_instant - (row.sale_fees_instant ?? NaN) - costs - row.net_profit_instant) < 0.01, row.offer_name);
+    if (row.net_profit_patient !== null) {
+      assert.ok(Math.abs((row.product_value_patient ?? NaN) - (row.sale_fees_patient ?? NaN) - costs - row.net_profit_patient) < 0.01, row.offer_name);
+    }
+  }
+
+  // A calc row with no stored summary is rebuilt from its columns, which do not hold the
+  // amounts. It says so with null, and the page then prints no profit sum for it: a 0 here
+  // would print a sum of zeros and unknowns under real ISK/LP figures.
+  db.prepare("UPDATE calc SET api_summary_json=NULL").run();
+  materializeCanonicalResponses(db);
+  const rebuilt = served();
+  assert.equal(rebuilt.length, stored.length);
+  for (const row of rebuilt) {
+    assert.equal(row.sale_fees_instant, null, row.offer_name);
+    assert.equal(row.sale_fees_patient, null, row.offer_name);
+    assert.equal(row.net_profit_instant, null, row.offer_name);
+  }
   db.close();
 });

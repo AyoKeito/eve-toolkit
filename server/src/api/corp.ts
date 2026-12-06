@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { Db } from "../db.js";
-import { ensureMarketSnapshot, listOfferCalcs, summarizeOfferCalc } from "../calc/ratio.js";
+import { ensureMarketSnapshot, listOfferCalcs, stationNameLookup, summarizeOfferCalc } from "../calc/ratio.js";
 import { currentComputeGeneration, computeGenerationEtag, responseEtag } from "../lib/compute-generation.js";
 import { sendCachedResponse, sendNotModifiedIfFresh, setApiCacheHeaders } from "../lib/api-cache-headers.js";
 import type { ClientBudget } from "../lib/client-budget.js";
@@ -46,7 +46,10 @@ export async function registerCorpRoutes(app: FastifyInstance, db: Db, liveCompu
     const budget = liveComputes.admit(client);
     if (!budget.allowed) return sendLiveComputeLimited(reply, liveComputes, budget.retryAfterS);
     const snapshot = await ensureMarketSnapshot(db);
-    const rows = liveComputes.spend(client, () => listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis)));
+    const rows = liveComputes.spend(client, () => {
+      const stationName = stationNameLookup(db);
+      return listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis, stationName));
+    });
     setApiCacheHeaders(reply, etag);
     return { corp, rows };
   });

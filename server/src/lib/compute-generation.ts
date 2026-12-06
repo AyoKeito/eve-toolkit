@@ -49,7 +49,11 @@ import { prepareCached } from "./prepare-cache.js";
 // instead of THIN_BOOK and OFF_HUB about sell orders it does not have. No row of the production copy
 // changes (2026-12-05: the one such leg, Taisu Magdesh's Insignia, is at most 2.3% of a row's
 // capital), but the set of flags a body can carry changed, so v14 bodies are not served.
-const responsePayloadVersion = 15;
+// Bumped 15 -> 16: rows carry the fee amounts behind their two net profits (sale_fees_instant,
+// sale_fees_patient, patient_adjustment), the drawer summary lists every required item instead
+// of the first three, and its source orders name their station (locationName). The page's profit
+// block, its "Copy for Multibuy" and its station names need those, and a v15 body has none of them.
+const responsePayloadVersion = 16;
 
 export interface ComputeDirtyMarker {
   seq: number;

@@ -2048,10 +2048,115 @@ li {
   font-variant-numeric: tabular-nums;
 }
 
-.detail-empty {
-  margin: 0;
+/* Copies the lines of the list above it for the game's Multibuy window. */
+.copy-multibuy {
+  min-height: 26px;
+  margin-top: 10px;
+  padding: 0 9px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.copy-multibuy:hover {
+  color: var(--text);
+}
+
+.copy-multibuy[data-state="done"] {
+  border-color: color-mix(in srgb, var(--profit) 55%, var(--line));
+  color: var(--profit);
+}
+
+.copy-multibuy[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  color: var(--danger);
+}
+
+/* Where a source order sits: its own line under the quantity and price. */
+.detail-list .where {
+  color: var(--subtle);
+}
+
+/* The other stores that sell the offer: names that wrap, the long tail behind "+N more". */
+.store-links {
+  line-height: 1.5;
+}
+
+.more-stores summary {
+  width: max-content;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+/* The profit block: a line for each amount, a column for each way to sell. The rows take
+   their columns from the block (subgrid), so the two columns of numbers line up. */
+.profit-table {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content max-content;
+  row-gap: 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.profit-table [role="row"] {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  column-gap: 14px;
+  align-items: baseline;
+}
+
+.profit-table [role="rowheader"] {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.profit-table [role="cell"],
+.profit-table [role="columnheader"] {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.profit-table [role="cell"] {
+  color: var(--text);
+}
+
+.profit-table [role="columnheader"] {
+  color: var(--subtle);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* The corner cell names the first column for a screen reader: it keeps its place in the
+   table and is only not drawn (visibility: hidden would take it from a screen reader too). */
+.profit-table [role="columnheader"]:first-child {
+  color: transparent;
+  user-select: none;
+}
+
+.profit-table .profit-net {
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  font-weight: 650;
+}
+
+.profit-table .profit-net [role="rowheader"] {
+  color: var(--text);
+}
+
+.profit-table .profit-ratio [role="cell"] {
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.profit-table .gain {
+  color: var(--profit);
+}
+
+.profit-table [role="cell"].loss {
+  color: var(--danger);
 }
 
 .fill-estimate {

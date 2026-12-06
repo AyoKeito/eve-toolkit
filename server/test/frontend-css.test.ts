@@ -128,10 +128,42 @@ test("desktop CSS never cuts a name or a line of the detail drawer short", () =>
   // No rule of the three sheets puts an ellipsis on a part of the drawer.
   for (const [name, sheet] of [["style.css", style], ["polish.css", polish], ["mobile.css", mobile]] as const) {
     for (const rule of sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      if (!/\.detail-list|\.material-|\.mini-dl|\.detail-primary|\.fill-estimate|\.detail-empty/.test(rule[1])) continue;
+      if (!/\.detail-list|\.material-|\.mini-dl|\.detail-primary|\.fill-estimate|\.profit-table|\.store-links|\.more-stores|\.copy-multibuy/.test(rule[1])) continue;
       assert.doesNotMatch(rule[2], /text-overflow:\s*ellipsis/, `${name}: ${rule[1].trim()} cuts its text short`);
     }
   }
+});
+
+test("desktop CSS lines the profit block up in a label column and two columns of numbers", () => {
+  // Every line takes its columns from the table (subgrid), so the Buy and the Sell figures of
+  // all lines sit in the same two columns; the gap is set on the line, as in the material list.
+  assert.match(style, /\n\.profit-table \{\s*display: grid;\s*grid-template-columns: minmax\(0, 1fr\) max-content max-content;/);
+  assert.match(style, /\n\.profit-table \[role="row"\] \{\s*display: grid;\s*grid-column: 1 \/ -1;\s*grid-template-columns: subgrid;\s*column-gap: 14px;/);
+  assert.match(style, /\n\.profit-table \[role="cell"\],\n\.profit-table \[role="columnheader"\] \{\s*text-align: right;\s*white-space: nowrap;/);
+  // A label wraps instead of being cut.
+  assert.match(style, /\n\.profit-table \[role="rowheader"\] \{[^}]*overflow-wrap: anywhere;/);
+  // The corner header stays in the table for a screen reader: not drawn, but not hidden.
+  const corner = /\n\.profit-table \[role="columnheader"\]:first-child \{([^}]*)\}/.exec(style)?.[1];
+  assert.ok(corner, "the rule for the corner header of the profit table was not found");
+  assert.match(corner, /color: transparent;/);
+  assert.doesNotMatch(corner, /visibility|display: none/);
+  // A loss is red on the net line and on the ratio, whose cells are otherwise the accent colour:
+  // the loss rule comes after the ratio rule and is at least as specific.
+  assert.ok(style.indexOf('\n.profit-table [role="cell"].loss {') > style.indexOf('\n.profit-table .profit-ratio [role="cell"] {'));
+  // The block's classes are its own: .ledger is the worked example of the methodology page,
+  // and sharing the name gave the block that figure's margins.
+  assert.doesNotMatch(style, /\.ledger \[role=/);
+});
+
+test("desktop CSS styles the place of a source order, the other stores and the copy button", () => {
+  assert.match(style, /\n\.detail-list \.where \{\s*color: var\(--subtle\);/);
+  assert.match(style, /\n\.more-stores summary \{[^}]*cursor: pointer;/);
+  assert.match(style, /\n\.copy-multibuy \{[^}]*margin-top: 10px;/);
+  // The button says whether the copy worked.
+  assert.match(style, /\n\.copy-multibuy\[data-state="done"\] \{[^}]*color: var\(--profit\);/);
+  assert.match(style, /\n\.copy-multibuy\[data-state="failed"\] \{[^}]*color: var\(--danger\);/);
+  // An empty block is left out of the drawer, so nothing styles an empty one.
+  assert.doesNotMatch(style, /\.detail-empty/);
 });
 
 test("desktop CSS lines the build materials up in three columns", () => {

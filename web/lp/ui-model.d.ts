@@ -28,6 +28,12 @@ export interface OfferRow {
   input_cost?: number | null;
   capital_required?: number | null;
   build_cost?: number | null;
+  job_cost?: number;
+  /** Absent on a body from before the server sent the fee amounts, null on a row the server
+   * rebuilt without them: neither has a profit sum to show. */
+  sale_fees_instant?: number | null;
+  sale_fees_patient?: number | null;
+  patient_adjustment?: number;
   net_profit_instant?: number | null;
   net_profit_patient?: number | null;
   isk_per_hour?: number | null;
@@ -165,6 +171,8 @@ export interface DetailLineGroup {
     totalValue?: number | null;
     avgPrice?: number | null;
     locationId?: number | null;
+    /** The NPC station of a source line by name; null or absent for a player structure and for an older body. */
+    locationName?: string | null;
     insufficientDepth?: boolean;
     unpriced?: boolean;
     /** A sell-order listing source line: quantity units valued at the cheapest ask avgPrice. */
@@ -301,6 +309,24 @@ export function offerIskPerLp(row: OfferRow | null | undefined, basisValue?: Val
 export function offerRoi(row: OfferRow | null | undefined, basisValue?: ValuationBasis): number | null;
 export function cargoFlag(row: OfferRow | null | undefined): OfferFlag | null;
 export function summarizeDetailDrawer(row: OfferRow | null | undefined): DetailDrawerSummary | null;
+
+/** A figure of the profit block: an amount, a figure that does not exist (value null), or one that is unknown. */
+export interface LedgerCell {
+  value: number | null;
+  unknown: boolean;
+}
+export interface LedgerLine {
+  key: "sale" | "fees" | "wait" | "store" | "required" | "materials" | "job" | "net" | "ratio";
+  label: string;
+  instant: LedgerCell;
+  patient: LedgerCell;
+}
+export interface ProfitLedger {
+  lpCost: number | null;
+  lines: LedgerLine[];
+}
+export function profitLedger(row: OfferRow | null | undefined, summary?: DetailDrawerSummary | null): ProfitLedger | null;
+export function multibuyText(group: DetailLineGroup | null | undefined): string | null;
 export function resolveCorpOption(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpOption | null;
 /** ownerView: read `status` (every issue) instead of `visitor_status`; owner-view.js. */
 export function classifyHealth(health: HealthPayload | null | undefined, options?: { ownerView?: boolean }): HealthClassification;

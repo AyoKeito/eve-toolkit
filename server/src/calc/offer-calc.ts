@@ -44,6 +44,7 @@ import {
   type SummaryGroup
 } from "./offer-types.js";
 import { uniqueStoreOptionsByCorpId } from "../lib/offer-grouping.js";
+import { prepareCached } from "../lib/prepare-cache.js";
 
 // ---------------------------------------------------------------------------
 // Private interfaces
@@ -827,8 +828,37 @@ function listingSummaryLine(target: ListingTarget): SummaryLine {
   return target.walk.ask === null ? { ...line, unpriced: true } : line;
 }
 
+/** Names an order's location: an NPC station by its SDE name, anything else null. */
+export type StationNameLookup = (locationId: number) => string | null;
+
+/**
+ * A station name lookup for one batch of summaries (a response, a recompute). It remembers what
+ * it read, so a batch asks the database once for each station; a new batch reads again, so a
+ * name the SDE import changed is not kept. A player structure is not in the SDE and has no
+ * public name: null, and the drawer shows its id.
+ */
+export function stationNameLookup(db: Db): StationNameLookup {
+  const names = new Map<number, string | null>();
+  const statement = prepareCached(db, "SELECT name FROM stations WHERE station_id=?");
+  return (locationId) => {
+    let name = names.get(locationId);
+    if (name === undefined) {
+      name = (statement.get(locationId) as { name: string } | undefined)?.name ?? null;
+      names.set(locationId, name);
+    }
+    return name;
+  };
+}
+
+/** The location fields of a source line. locationName is there only when names were looked up. */
+function sourceLocation(locationId: number | null | undefined, stationName: StationNameLookup | undefined): Pick<SummaryLine, "locationId" | "locationName"> {
+  const id = locationId ?? null;
+  if (!stationName) return { locationId: id };
+  return { locationId: id, locationName: id === null ? null : stationName(id) };
+}
+
 /** The drawer's source lines: the buy orders a buy-order sale consumes, or the ask each listing is valued at. */
-function sourceOrderLines(row: OfferCalc, basis: Basis): SummaryLine[] {
+function sourceOrderLines(row: OfferCalc, basis: Basis, stationName: StationNameLookup | undefined): SummaryLine[] {
   const lines: SummaryLine[] = [];
   if (basis === "instantSell") {
     for (const target of row.instant_targets) {
@@ -839,7 +869,7 @@ function sourceOrderLines(row: OfferCalc, basis: Basis): SummaryLine[] {
           quantity: order.consumed_qty,
           totalValue: order.consumed_qty * order.price,
           avgPrice: order.price,
-          locationId: order.location_id,
+          ...sourceLocation(order.location_id, stationName),
           insufficientDepth: false
         });
       }
@@ -854,7 +884,7 @@ function sourceOrderLines(row: OfferCalc, basis: Basis): SummaryLine[] {
       quantity: target.quantity,
       totalValue,
       avgPrice: ask.price,
-      locationId: ask.location_id ?? null,
+      ...sourceLocation(ask.location_id, stationName),
       insufficientDepth: false,
       listing: true
     });
@@ -885,10 +915,15 @@ function summaryGroup(lines: SummaryLine[], limit: number): SummaryGroup {
 // Public exports
 // ---------------------------------------------------------------------------
 
-export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell"): OfferSummary {
+/**
+ * The row as the API serves it: the economics, and the drawer's lines in detail_summary.
+ * `stationName` names the stations of the source orders; every caller that serves or stores
+ * summaries passes one (stationNameLookup). Without it the lines carry the location id only.
+ */
+export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell", stationName?: StationNameLookup): OfferSummary {
   const productLines =
     basis === "instantSell" ? row.instant_targets.map(summaryLine) : row.sales_targets.map(listingSummaryLine);
-  const sourceOrders = sourceOrderLines(row, basis);
+  const sourceOrders = sourceOrderLines(row, basis, stationName);
 
   const {
     products: _products,
@@ -919,7 +954,9 @@ export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell")
         storeNames: (row.store_options ?? [storeOption(row)]).map((store) => store.corp_name).join(", ")
       },
       products: summaryGroup(productLines, 2),
-      requiredItems: summaryGroup(row.input_lines.map(costSummaryLine), 3),
+      // Every required item and every material: the drawer is as tall as its content, and its
+      // "Copy for Multibuy" needs the whole list.
+      requiredItems: summaryGroup(row.input_lines.map(costSummaryLine), row.input_lines.length),
       buildMaterials: summaryGroup(row.build_lines.map(costSummaryLine), row.build_lines.length),
       sourceOrders: summaryGroup(sourceOrders, 4)
     }
@@ -1008,6 +1045,8 @@ export function calculateOffer(
     hasInstantChannel && inputCost !== null && buildCost !== null
       ? productValueInstant * (1 - fees.salesTaxRate) - iskCost - inputCost - buildCost - jobCost
       : null;
+  // The fee amounts behind the two nets, for the drawer's profit block (sale_fees_* in OfferCalc).
+  const saleFeesInstant = productValueInstant * fees.salesTaxRate;
   const primaryTarget = targets[0];
   const primaryPatient = patientTargets[0];
   const primaryHistory = primaryTarget ? getHistory(db, primaryTarget.type_id, memo) : null;
@@ -1030,13 +1069,18 @@ export function calculateOffer(
         buildCost -
         jobCost
       : null;
+  const saleFeesPatient =
+    productValuePatient === null ? null : marketValuePatient * (patientFees.salesTaxRate + patientFees.brokerFeeRate);
+  let patientAdjustment = 0;
   if (query.realisticPatient && fill.daysToFill !== null && netInstant !== null && netPatient !== null) {
     const relistCost =
       expectedRelists(fill.daysToFill) *
       (1 - relistDiscount(query.advBro ?? 0)) *
       patientFees.brokerFeeRate *
       marketValuePatient;
-    netPatient = effectivePatientNet(netInstant, netPatient - relistCost, fill.daysToFill);
+    const realistic = effectivePatientNet(netInstant, netPatient - relistCost, fill.daysToFill);
+    patientAdjustment = netPatient - realistic;
+    netPatient = realistic;
   }
 
   // Contract-priced targets have no order book BY DEFINITION — an empty buy side
@@ -1167,6 +1211,9 @@ export function calculateOffer(
     input_cost: inputCost,
     build_cost: buildCost,
     job_cost: jobCost,
+    sale_fees_instant: saleFeesInstant,
+    sale_fees_patient: saleFeesPatient,
+    patient_adjustment: patientAdjustment,
     net_profit_instant: netInstant,
     net_profit_patient: netPatient,
     isk_per_lp: selectedRatio,

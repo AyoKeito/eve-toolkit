@@ -495,7 +495,7 @@ test("classifyFetcherFreshness treats daily LP updates as fresh inside the healt
   );
 });
 
-test("summarizeDetailDrawer caps dense detail sections for the first viewport", () => {
+test("summarizeDetailDrawer lists every required item and build material and caps the products and source orders", () => {
   const summary = summarizeDetailDrawer({
     corp_name: "DED",
     corp_station: "Yulai VIII - Moon 12 - DED Logistic Support",
@@ -567,11 +567,26 @@ test("the drawer shows a sell-order listing as units valued at the cheapest ask,
   const drawer = await importWebModule("web/lp/detail-drawer.js");
   const sourceOrderHtml = drawer.sourceOrderHtml as (item: unknown) => string;
   const productLineHtml = drawer.productLineHtml as (item: unknown) => string;
-  const listing = loadHtml(sourceOrderHtml(summary.sourceOrders.items[0]))("span").text();
-  assert.match(listing, /^10 units valued at the cheapest ask 132\D?000\D?000 \/ 60003760$/);
-  // A buy-order sale keeps its consumed-order line.
-  const consumed = loadHtml(sourceOrderHtml({ name: "Zainou 'Gypsy' Signature Analysis SA-705", quantity: 2, avgPrice: 103_800_000, locationId: 60003760 }))("span").text();
-  assert.match(consumed, /^2 @ 103\D?800\D?000 \/ 60003760$/);
+  const sourceParts = (item: unknown) => {
+    const $ = loadHtml(sourceOrderHtml(item));
+    return { what: $("span:not(.where)").text(), where: $("span.where").text(), children: $("body").children().length };
+  };
+  // Three lines: the item, the quantity and price, and the place. A summary made in the
+  // browser has no station names, so the place is the station's id.
+  const listing = sourceParts(summary.sourceOrders.items[0]);
+  assert.equal(listing.children, 3);
+  assert.match(listing.what, /^10 units valued at the cheapest ask 132\D?000\D?000$/);
+  assert.equal(listing.where, "Station 60003760");
+  // A buy-order sale keeps its consumed-order line, with the station by name when the server sent it.
+  const consumed = sourceParts({
+    name: "Zainou 'Gypsy' Signature Analysis SA-705",
+    quantity: 2,
+    avgPrice: 103_800_000,
+    locationId: 60003760,
+    locationName: "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+  });
+  assert.match(consumed.what, /^2 @ 103\D?800\D?000$/);
+  assert.equal(consumed.where, "Jita IV - Moon 4 - Caldari Navy Assembly Plant");
   // An output with no ask says so instead of "- ISK", from a served summary or a full row alike.
   const noAsk = summarizeDetailDrawer({
     sales_targets: [
@@ -590,7 +605,7 @@ test("the drawer shows a sell-order listing as units valued at the cheapest ask,
   });
   assert.equal(noAsk.sourceOrders.total, 0);
   const unlisted = loadHtml(productLineHtml(noAsk.products.items[0]))("span").text();
-  assert.equal(unlisted, "1 units / no sell orders");
+  assert.equal(unlisted, "1 unit / no sell orders");
 });
 
 test("a build material line gives the name, the quantity and what that many cost", async () => {
@@ -631,6 +646,357 @@ test("a build material line gives the name, the quantity and what that many cost
   assert.equal(summary.buildMaterials.items.length, 18);
   assert.equal(summary.buildMaterials.remaining, 0);
   assert.deepEqual(summary.buildMaterials.items.map((item: { quantity: number | null }) => item.quantity), eighteen.map((line) => line.quantity));
+});
+
+test("the drawer writes one unit in the singular", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const unitsLabel = drawer.unitsLabel as (quantity: number) => string;
+  const requiredLineHtml = drawer.requiredLineHtml as (item: unknown) => string;
+  const fillEstimateText = drawer.fillEstimateText as (row: unknown) => string;
+  assert.equal(unitsLabel(1), "1 unit");
+  assert.equal(unitsLabel(2), "2 units");
+  assert.equal(unitsLabel(0), "0 units");
+  assert.match(unitsLabel(15_041_664), /^15\D041\D664 units$/);
+
+  // Required items of Ammatar Navy Cap Recharger (live row, 2026-12-06).
+  const line = (item: unknown) => loadHtml(requiredLineHtml(item))("span").text();
+  assert.match(line({ name: "Cap Recharger I", quantity: 1, totalValue: 48_490, avgPrice: 48_490 }), /^1 unit \/ avg 48\D?490$/);
+  assert.match(line({ name: "Republic Fleet Commander Insignia II", quantity: 4, totalValue: 5_380_000, avgPrice: 1_345_000 }), /^4 units \/ avg 1\D?345\D?000$/);
+  assert.equal(line({ name: "State Military Stockpile Supply Package", quantity: 1, totalValue: null, avgPrice: null, unpriced: true }), "1 unit / no sell orders");
+  // A name is text, never markup.
+  assert.doesNotMatch(requiredLineHtml({ name: "<b>x</b>", quantity: 1, avgPrice: 1 }), /<b>/);
+
+  // 'Pluto' Ice Harvesting Drone (live row): one unit is listed ahead of the seller.
+  assert.match(
+    fillEstimateText({ days_to_fill: 5.42, fill_queue_ahead: 1, avg_daily_volume_28d: 1.85, product_value_patient: 1_424_500_000 }),
+    /^Est\. patient fill: ~5[.,]42 days, queue 1 unit ahead, ~1\/day sell-side$/
+  );
+});
+
+test("a source order names its station; a player structure and an older body show the id", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const orderPlace = drawer.orderPlace as (item: unknown) => string;
+  const sourceOrderHtml = drawer.sourceOrderHtml as (item: unknown) => string;
+  assert.equal(
+    orderPlace({ locationId: 60003760, locationName: "Jita IV - Moon 4 - Caldari Navy Assembly Plant" }),
+    "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+  );
+  // A player structure has no public name, so the server sends null for it. This id held 32
+  // of the 100 best buy-order rows on 2026-12-06.
+  assert.equal(orderPlace({ locationId: 1044752365771, locationName: null }), "Player structure 1044752365771");
+  // A body stored before the server sent names has no locationName at all.
+  assert.equal(orderPlace({ locationId: 60003760 }), "Station 60003760");
+  // An output priced from contracts sits nowhere: the line has no place.
+  assert.equal(orderPlace({ locationId: null }), "");
+  assert.equal(loadHtml(sourceOrderHtml({ name: "Caracal Navy Issue Blueprint", quantity: 1, avgPrice: 18_000_000, locationId: null }))("span.where").length, 0);
+  // A station's name is text, never markup.
+  const hostile = sourceOrderHtml({ name: "Odysseus", quantity: 1, avgPrice: 5, locationId: 60003760, locationName: '<img src=x onerror="alert(1)">' });
+  assert.doesNotMatch(hostile, /<img/);
+});
+
+test("the store block names the other stores that sell the offer and links each to its mission hubs", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const otherStoresHtml = drawer.otherStoresHtml as (summary: unknown, row: unknown) => string;
+  const storeSectionHtml = drawer.storeSectionHtml as (summary: unknown, row: unknown) => string;
+  const option = (corp_id: number, corp_name: string, access_risk_tier = "HIGHSEC") => ({ corp_id, corp_name, access_risk_tier });
+  const stores = (html: string) => loadHtml(`<dl>${html}</dl>`);
+
+  // Ammatar Navy Cap Recharger (live row, 2026-12-06): the table says "Ammatar Consulate +2".
+  const row = {
+    corp_id: 1000126,
+    corp_name: "Ammatar Consulate",
+    access_risk_tier: "HIGHSEC",
+    store_count: 3,
+    store_options: [option(1000126, "Ammatar Consulate"), option(1000123, "Ammatar Fleet"), option(1000154, "Nefantar Miner Association", "LOWSEC")]
+  };
+  const three = stores(otherStoresHtml({ store: { storeCount: 3 } }, row));
+  assert.equal(three("dt").text(), "Also sold by");
+  // The row's own store is not repeated; each other one opens its mission hubs.
+  assert.deepEqual(
+    three("dd a").toArray().map((link) => [three(link).text(), three(link).attr("href"), three(link).attr("title")]),
+    [
+      ["Ammatar Fleet", "/agents/?corp=1000123", "Highsec access. Opens the mission hubs of Ammatar Fleet."],
+      ["Nefantar Miner Association", "/agents/?corp=1000154", "Lowsec access. Opens the mission hubs of Nefantar Miner Association."]
+    ]
+  );
+  assert.equal(three("details").length, 0);
+
+  // Up to eight other stores are all named. From nine on, six are named and the rest fold
+  // behind "+N more" (42 stores sell Zainou 'Beancounter' Reprocessing RX-802).
+  const many = (others: number) => ({ corp_id: 1, store_options: [option(1, "Own Store"), ...Array.from({ length: others }, (_, index) => option(100 + index, `Corp ${index + 1}`))] });
+  const eight = stores(otherStoresHtml({ store: { storeCount: 9 } }, many(8)));
+  assert.equal(eight("dd > a").length, 8);
+  assert.equal(eight("details").length, 0);
+  const fortyOne = stores(otherStoresHtml({ store: { storeCount: 42 } }, many(41)));
+  assert.equal(fortyOne("dd > a").length, 6);
+  assert.equal(fortyOne("details > summary").text(), "+35 more");
+  assert.equal(fortyOne("details a").length, 35);
+  assert.equal(fortyOne("details a").last().text(), "Corp 41");
+
+  // One store: no such row. A grouped row that does not list its stores keeps the bare count.
+  assert.equal(otherStoresHtml({ store: { storeCount: 1 } }, { corp_id: 1 }), "");
+  assert.equal(otherStoresHtml({ store: {} }, { corp_id: 1, store_options: [option(1, "Own Store")] }), "");
+  const bare = stores(otherStoresHtml({ store: { storeCount: 3 } }, { corp_id: 1 }));
+  assert.equal(bare("dt").text(), "Stores");
+  assert.equal(bare("dd").text(), "3");
+  // A corporation's name is text, never markup, in the link and in its title.
+  const hostile = otherStoresHtml({ store: { storeCount: 2 } }, { corp_id: 1, store_options: [option(1, "Own Store"), option(2, '"><img src=x>')] });
+  assert.doesNotMatch(hostile, /<img/);
+
+  // In the block the row sits between Access and Runs, and the block still ends with Agents.
+  const summary = summarizeDetailDrawer(row as OfferRow);
+  assert.ok(summary);
+  const block = loadHtml(storeSectionHtml(summary, row));
+  const labels = block(".mini-dl > div > dt").toArray().map((element) => block(element).text());
+  assert.deepEqual(labels, ["HQ station", "HQ system", "Access", "Also sold by", "Runs", "Capital", "Agents"]);
+});
+
+// Three rows of a production copy (2026-12-06) with the fee amounts the server sends.
+const ammatarNavyCapRecharger = {
+  offer_name: "Ammatar Navy Cap Recharger",
+  lp_cost: 7000,
+  isk_cost: 2_800_000,
+  product_value_instant: 31_350_000,
+  sale_fees_instant: 2_351_250,
+  product_value_patient: 41_840_000,
+  sale_fees_patient: 4_393_200,
+  patient_adjustment: 0,
+  input_cost: 22_318_490,
+  build_cost: 0,
+  job_cost: 0,
+  net_profit_instant: 3_880_260,
+  net_profit_patient: 12_328_310,
+  isk_per_lp_instant: 554.3228571428572,
+  isk_per_lp_patient: 1761.1871428571428
+};
+// Manufacturer mode with market fees off: a build, a job fee, and no fee on the listing.
+const odysseusBuild = {
+  offer_name: "Odysseus Blueprint (manufacture)",
+  lp_cost: 250_000,
+  isk_cost: 250_000_000,
+  product_value_instant: 1_851_000_000,
+  sale_fees_instant: 138_825_000,
+  product_value_patient: 1_958_000_000,
+  sale_fees_patient: 0,
+  patient_adjustment: 0,
+  input_cost: 0,
+  build_cost: 1_033_293_655.47,
+  job_cost: 40_279_339.01796426,
+  net_profit_instant: 388_602_005.5120357,
+  net_profit_patient: 634_427_005.5120357,
+  isk_per_lp_instant: 1554.4080220481428,
+  isk_per_lp_patient: 2537.708022048143
+};
+// Realistic valuation: the listing pays for its relists and its wait, and selling at once loses.
+const surgicalProbeRealistic = {
+  offer_name: "Surgical Warp Disrupt Probe",
+  lp_cost: 150,
+  isk_cost: 50_000,
+  product_value_instant: 11_660_000,
+  sale_fees_instant: 874_500,
+  product_value_patient: 18_990_000,
+  sale_fees_patient: 1_993_950,
+  patient_adjustment: 502_797.29107714724,
+  input_cost: 11_660_000,
+  build_cost: 0,
+  job_cost: 0,
+  net_profit_instant: -924_500,
+  net_profit_patient: 4_783_252.708922853,
+  isk_per_lp_instant: -6163.333333333333,
+  isk_per_lp_patient: 31_888.35139281902
+};
+
+test("the profit lines of a row add up to its net profit, on both ways to sell", () => {
+  const { profitLedger } = uiModel;
+  const keysOf = (row: OfferRow) => profitLedger(row)?.lines.map((line) => line.key);
+  const sum = (row: OfferRow, side: "instant" | "patient") => {
+    const ledger = profitLedger(row);
+    assert.ok(ledger);
+    return ledger.lines.filter((line) => line.key !== "net" && line.key !== "ratio").reduce((total, line) => total + (line[side].value ?? 0), 0);
+  };
+  const close = (actual: number, expected: number) => assert.ok(Math.abs(actual - expected) < 0.01, `${actual} is not ${expected}`);
+
+  for (const row of [ammatarNavyCapRecharger, odysseusBuild, surgicalProbeRealistic]) {
+    close(sum(row, "instant"), row.net_profit_instant);
+    close(sum(row, "patient"), row.net_profit_patient);
+    const ledger = profitLedger(row);
+    assert.equal(ledger?.lpCost, row.lp_cost);
+    const net = ledger?.lines.find((line) => line.key === "net");
+    assert.deepEqual(net?.instant, { value: row.net_profit_instant, unknown: false });
+    assert.deepEqual(net?.patient, { value: row.net_profit_patient, unknown: false });
+    const ratio = ledger?.lines.find((line) => line.key === "ratio");
+    assert.deepEqual(ratio?.patient, { value: row.isk_per_lp_patient, unknown: false });
+  }
+  // Only the lines a row has: no materials or job line without a build, no wait line
+  // outside the realistic valuation.
+  assert.deepEqual(keysOf(ammatarNavyCapRecharger), ["sale", "fees", "store", "required", "net", "ratio"]);
+  assert.deepEqual(keysOf(odysseusBuild), ["sale", "fees", "store", "materials", "job", "net", "ratio"]);
+  assert.deepEqual(keysOf(surgicalProbeRealistic), ["sale", "fees", "wait", "store", "required", "net", "ratio"]);
+  // Costs are negative amounts; a fee of nothing is 0, not -0.
+  const fees = profitLedger(odysseusBuild)?.lines.find((line) => line.key === "fees");
+  assert.deepEqual(fees, { key: "fees", label: "Market fees", instant: { value: -138_825_000, unknown: false }, patient: { value: 0, unknown: false } });
+  const wait = profitLedger(surgicalProbeRealistic)?.lines.find((line) => line.key === "wait");
+  assert.deepEqual(wait?.instant, { value: 0, unknown: false });
+  assert.equal(wait?.patient.value, -502_797.29107714724);
+  // A required item the server priced at 0 ISK total still has its line when the offer lists one.
+  const freeInput = profitLedger({ ...ammatarNavyCapRecharger, input_cost: 0, input_lines: [{ name: "Cap Recharger I", quantity: 1, walk: { total_value: 0, avg_price: 0 } }] });
+  assert.ok(freeInput?.lines.some((line) => line.key === "required"));
+});
+
+test("the profit block says unknown for a cost with no sell orders and leaves out what does not exist", () => {
+  const { profitLedger } = uiModel;
+  const line = (row: OfferRow, key: string) => profitLedger(row)?.lines.find((entry) => entry.key === key);
+  const unknown = { value: null, unknown: true };
+  const none = { value: null, unknown: false };
+
+  // A required item nobody sells: its cost and everything built on it are unknown, not 0.
+  // The sale side is still known.
+  const unpriced = { ...ammatarNavyCapRecharger, input_cost: null, net_profit_instant: null, net_profit_patient: null, isk_per_lp_instant: null, isk_per_lp_patient: null };
+  assert.deepEqual(line(unpriced, "required"), { key: "required", label: "Required items", instant: unknown, patient: unknown });
+  assert.deepEqual(line(unpriced, "net"), { key: "net", label: "Net profit", instant: unknown, patient: unknown });
+  assert.deepEqual(line(unpriced, "ratio"), { key: "ratio", label: "ISK per LP", instant: unknown, patient: unknown });
+  assert.deepEqual(line(unpriced, "sale")?.instant, { value: 31_350_000, unknown: false });
+  // The same for a build material nobody sells.
+  const unbuilt = { ...odysseusBuild, build_cost: null, net_profit_instant: null, net_profit_patient: null };
+  assert.deepEqual(line(unbuilt, "materials")?.patient, unknown);
+  assert.deepEqual(line(unbuilt, "net")?.patient, unknown);
+
+  // A copy priced from contracts has no buy orders to sell into: that column is empty, not 0.
+  const contractOnly = { ...ammatarNavyCapRecharger, net_profit_instant: null, isk_per_lp_instant: null };
+  assert.deepEqual(line(contractOnly, "sale")?.instant, none);
+  assert.deepEqual(line(contractOnly, "fees")?.instant, none);
+  assert.deepEqual(line(contractOnly, "net")?.instant, none);
+  assert.equal(line(contractOnly, "net")?.patient.value, 12_328_310);
+  // An output with no ask to list at: the Sell column has no sale value and no result.
+  const noAsk = { ...ammatarNavyCapRecharger, product_value_patient: null, sale_fees_patient: null, net_profit_patient: null, isk_per_lp_patient: null };
+  assert.deepEqual(line(noAsk, "sale")?.patient, none);
+  assert.deepEqual(line(noAsk, "fees")?.patient, none);
+  assert.deepEqual(line(noAsk, "net")?.patient, none);
+  assert.equal(line(noAsk, "net")?.instant.value, 3_880_260);
+
+  // A body stored before the server sent the fee amounts has no sum to show.
+  const { sale_fees_instant: _instant, sale_fees_patient: _patient, patient_adjustment: _wait, ...older } = ammatarNavyCapRecharger;
+  assert.equal(profitLedger(older), null);
+  // The same for a row the server rebuilt without its stored summary: it sends null.
+  assert.equal(profitLedger({ ...ammatarNavyCapRecharger, sale_fees_instant: null }), null);
+  assert.equal(profitLedger(null), null);
+});
+
+test("the profit block prints the sum as a table with a Buy and a Sell column", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const profitSectionHtml = drawer.profitSectionHtml as (row: unknown, summary: unknown) => string | null;
+  const table = (row: OfferRow) => {
+    const html = profitSectionHtml(row, summarizeDetailDrawer(row));
+    assert.ok(html);
+    const $ = loadHtml(html);
+    return {
+      $,
+      lines: $('.profit-table [role="row"]')
+        .toArray()
+        .map((element) => $(element).children().toArray().map((cell) => $(cell).text()))
+    };
+  };
+
+  const plain = table(ammatarNavyCapRecharger);
+  assert.match(plain.$("h3").text(), /^Profit7\D?000 LP$/);
+  assert.equal(plain.$('.profit-table[role="table"]').length, 1);
+  assert.deepEqual(plain.lines[0], ["Line", "Buy", "Sell"]);
+  assert.deepEqual(plain.lines.map((cells) => cells[0]).slice(1), ["Sale value", "Market fees", "LP store ISK", "Required items", "Net profit", "ISK per LP"]);
+  assert.match(plain.lines[1]!.slice(1).join(" "), /^31[.,]35M 41[.,]84M$/);
+  assert.match(plain.lines[2]!.slice(1).join(" "), /^-2[.,]35M -4[.,]39M$/);
+  assert.match(plain.lines[3]!.slice(1).join(" "), /^-2[.,]8M -2[.,]8M$/);
+  assert.match(plain.lines[4]!.slice(1).join(" "), /^-22[.,]32M -22[.,]32M$/);
+  assert.match(plain.lines[5]!.slice(1).join(" "), /^3[.,]88M 12[.,]33M$/);
+  assert.match(plain.lines[6]!.slice(1).join(" "), /^554[.,]32 1\D?761[.,]19$/);
+  // Every line and both columns say what they are.
+  assert.equal(plain.$('.profit-table [role="rowheader"]:not([title])').length, 0);
+  assert.match(plain.$('[role="columnheader"]').eq(1).attr("title") ?? "", /buy orders/);
+  assert.match(plain.$('[role="columnheader"]').eq(2).attr("title") ?? "", /sell order/);
+  assert.equal(plain.$(".profit-net .gain").length, 2);
+  assert.equal(plain.$(".loss").length, 0);
+
+  // A loss is marked on the net line and on the ratio; the listing's gain stays a gain.
+  const realistic = table(surgicalProbeRealistic);
+  assert.deepEqual(realistic.lines.map((cells) => cells[0]).slice(1), ["Sale value", "Market fees", "Relists and wait", "LP store ISK", "Required items", "Net profit", "ISK per LP"]);
+  assert.match(realistic.lines[3]!.slice(1).join(" "), /^0 -502[.,]8K$/);
+  assert.deepEqual(realistic.$(".profit-net [role='cell']").toArray().map((cell) => realistic.$(cell).attr("class")), ["loss", "gain"]);
+  assert.deepEqual(realistic.$(".profit-ratio [role='cell']").toArray().map((cell) => realistic.$(cell).attr("class")), ["loss", undefined]);
+
+  // Unknown costs read "unknown", figures that do not exist read "-".
+  const unpriced = table({ ...ammatarNavyCapRecharger, input_cost: null, net_profit_instant: null, net_profit_patient: null, isk_per_lp_instant: null, isk_per_lp_patient: null });
+  assert.deepEqual(unpriced.lines[4]!.slice(1), ["unknown", "unknown"]);
+  assert.deepEqual(unpriced.lines[5]!.slice(1), ["unknown", "unknown"]);
+  const contractOnly = table({ ...ammatarNavyCapRecharger, net_profit_instant: null, isk_per_lp_instant: null });
+  assert.equal(contractOnly.lines[1]![1], "-");
+  assert.equal(contractOnly.lines[5]![1], "-");
+  // An offer that costs no LP has no ratio, and the tooltip says why.
+  const noLp = table({ ...ammatarNavyCapRecharger, lp_cost: 0, isk_per_lp_instant: null, isk_per_lp_patient: null });
+  assert.deepEqual(noLp.lines.at(-1)!.slice(1), ["-", "-"]);
+  assert.match(noLp.$(".profit-ratio [role='rowheader']").attr("title") ?? "", /costs no LP/);
+
+  // No fee amounts, no block.
+  assert.equal(profitSectionHtml({ lp_cost: 7000, isk_cost: 2_800_000 }, summarizeDetailDrawer({ lp_cost: 7000 })), null);
+});
+
+test("a drawer is made of the blocks that have something in them, and they share its width", async () => {
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const drawerBlockKeys = drawer.drawerBlockKeys as (summary: unknown, row: unknown) => string[];
+  const drawerColumns = drawer.drawerColumns as (keys: string[]) => string;
+  const product = { name: "Ammatar Navy Cap Recharger", quantity: 1, walk: { total_value: 31_350_000, avg_price: 31_350_000, orders: [{ price: 31_350_000, consumed_qty: 1, location_id: 60003760 }] } };
+  const input = { name: "Cap Recharger I", quantity: 1, walk: { total_value: 48_490, avg_price: 48_490 } };
+  const material = { name: "Tritanium", quantity: 15_041_664, walk: { total_value: 58_942_714.09, avg_price: 3.92 } };
+  const keysOf = (row: OfferRow) => drawerBlockKeys(summarizeDetailDrawer(row), row);
+
+  // A plain offer: no build block. A built one with no required items: no required block.
+  assert.deepEqual(keysOf({ ...ammatarNavyCapRecharger, sales_targets: [product], input_lines: [input] }), ["store", "products", "orders", "required", "profit"]);
+  assert.deepEqual(keysOf({ ...odysseusBuild, sales_targets: [product], build_lines: [material] }), ["store", "products", "orders", "build", "profit"]);
+  assert.deepEqual(keysOf({ ...odysseusBuild, sales_targets: [product], input_lines: [input], build_lines: [material] }), ["store", "products", "orders", "required", "build", "profit"]);
+  // Nothing to sell into and nothing to buy, on a body with no fee amounts: two blocks.
+  assert.deepEqual(keysOf({ corp_name: "Sisters of EVE" }), ["store", "products"]);
+
+  // One column for each block. The build block is the widest: it holds three columns of its own.
+  assert.equal(drawerColumns(["store", "products"]), "minmax(0, 1.2fr) minmax(0, 0.95fr)");
+  assert.equal(
+    drawerColumns(["store", "products", "orders", "required", "build", "profit"]),
+    "minmax(0, 1.2fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 1.6fr) minmax(0, 1.2fr)"
+  );
+});
+
+test("a drawer list copies as name, tab, quantity, one item a line, and only when it is whole", () => {
+  const { multibuyText } = uiModel;
+  const item = (name: string, quantity: number | null) => ({ name, quantity });
+  const group = (items: Array<{ name: string; quantity: number | null }>, extra: Partial<{ remaining: number; total: number }> = {}) => ({
+    items,
+    remaining: 0,
+    total: items.length,
+    names: "",
+    totalCost: null,
+    ...extra
+  });
+  // Quantities are plain digits: the game does not read "15,041,664" as a number.
+  assert.equal(
+    multibuyText(group([item("Tritanium", 15_041_664), item("Auto-Integrity Preservation Seal", 471), item("Core Temperature Regulator", 1)])),
+    "Tritanium\t15041664\nAuto-Integrity Preservation Seal\t471\nCore Temperature Regulator\t1"
+  );
+  // A capped list (a body stored before the server sent every required item) is not copied:
+  // a shopping list with an item missing would pass for a complete one.
+  assert.equal(multibuyText(group([item("Cap Recharger I", 1)], { remaining: 1, total: 2 })), null);
+  assert.equal(multibuyText(group([item("Cap Recharger I", 1)], { total: 2 })), null);
+  // A line with no name or no whole, positive quantity makes the list unusable.
+  assert.equal(multibuyText(group([item("Tritanium", 1.5)])), null);
+  assert.equal(multibuyText(group([item("Tritanium", null)])), null);
+  assert.equal(multibuyText(group([item("Tritanium", 0)])), null);
+  assert.equal(multibuyText(group([item("", 5)])), null);
+  assert.equal(multibuyText(group([])), null);
+  assert.equal(multibuyText(null), null);
+
+  // The lists of a real summary are whole: every required item is there, not three and "+1 more".
+  const four = Array.from({ length: 4 }, (_, index) => ({ name: `Insignia ${index + 1}`, quantity: index + 1, walk: { total_value: 1000, avg_price: 1000 } }));
+  const summary = summarizeDetailDrawer({ input_lines: four });
+  assert.ok(summary);
+  assert.equal(summary.requiredItems.items.length, 4);
+  assert.equal(summary.requiredItems.remaining, 0);
+  assert.equal(multibuyText(summary.requiredItems), "Insignia 1\t1\nInsignia 2\t2\nInsignia 3\t3\nInsignia 4\t4");
 });
 
 test("the drawer says why a row has no fill estimate: no ask to list at, no market history, or both", async () => {
@@ -1609,6 +1975,11 @@ test("the drawer labels the corporation HQ as HQ station and HQ system and shows
   assert.equal(pairs.has("Station"), false);
   assert.equal(pairs.has("System"), false);
   const keys = [...pairs.keys()];
+  // One store sells it, so there is no row of other stores; the count of material lines is gone.
+  assert.equal(pairs.has("Stores"), false);
+  assert.equal(pairs.has("Also sold by"), false);
+  assert.equal(pairs.has("Materials"), false);
+  assert.equal(keys.at(-1), "Agents");
   assert.equal(keys.indexOf("Access"), keys.indexOf("HQ system") + 1);
 });
 

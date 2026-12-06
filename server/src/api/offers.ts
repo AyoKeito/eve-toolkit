@@ -6,8 +6,10 @@ import {
   DEFAULT_LP_PER_HOUR,
   ensureMarketSnapshot,
   listOfferCalcs,
+  stationNameLookup,
   summarizeOfferCalc,
-  type OfferQuery
+  type OfferQuery,
+  type OfferSummary
 } from "../calc/ratio.js";
 import type { MarketSnapshot } from "../calc/market-snapshot.js";
 import { currentComputeGeneration, responseEtag } from "../lib/compute-generation.js";
@@ -62,6 +64,12 @@ export function offerListEtagInput(key: string, query: Pick<OfferQuery, "lpPerHo
  * what it took. Pass the same budget to every registration of these routes (index.ts mounts them
  * at / and /lp).
  */
+/** The rows of a listing as the API serves them, with the stations of their source orders named. */
+function summarizedRows(db: Db, query: OfferQuery, snapshot: MarketSnapshot | undefined): OfferSummary[] {
+  const stationName = stationNameLookup(db);
+  return listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis, stationName));
+}
+
 export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComputes: ClientBudget): Promise<void> {
   app.get("/api/offers/top", async (request, reply) => {
     const query = offerQueryFromRequest(request);
@@ -91,7 +99,7 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     const cached = await listResponseCache.getOrCreate(cacheKey, () =>
       liveComputes.spend(client, () =>
         buildCachedResponse("application/json; charset=utf-8", etag, {
-          rows: listOfferCalcs(db, cacheQuery, snapshot).map((row) => summarizeOfferCalc(row, query.basis))
+          rows: summarizedRows(db, cacheQuery, snapshot)
         })
       )
     );
@@ -120,8 +128,7 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     }
     const cached = await listResponseCache.getOrCreate(cacheKey, () =>
       liveComputes.spend(client, () => {
-        const rows = listOfferCalcs(db, query, snapshot).map((row) => summarizeOfferCalc(row, query.basis));
-        return buildCachedResponse("text/csv; charset=utf-8", etag, offerRowsToCsv(rows));
+        return buildCachedResponse("text/csv; charset=utf-8", etag, offerRowsToCsv(summarizedRows(db, query, snapshot)));
       })
     );
     return sendCachedResponse(request, reply, cached, { contentDisposition, etag });
