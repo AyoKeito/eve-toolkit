@@ -120,7 +120,7 @@
             <ul>
               <li>Shows all access-risk tiers and ranks by the higher of buy-order and sell-order ISK/LP.</li>
               <li>Groups duplicate store economics, uses <code>minVolume=0</code>, and assumes <code>30000</code> LP/hour for the ISK/hour column.</li>
-              <li>Excludes SDE corporations without an earnable LP source before any user filter runs; normal agent, CONCORD/special, and faction warfare LP sources remain eligible. Level 5 mission corporations are shown by default.</li>
+              <li>Excludes SDE corporations without an earnable LP source before any user filter runs; normal agent, CONCORD/special, faction warfare and pirate insurgency LP sources remain eligible. Level 5 mission corporations are shown by default.</li>
               <li>Enables the No warns, No vanity, and Sec L4+ quality filters, so rows with strong warnings or multiple warning flags, vanity/cosmetic products, plus corporations without normal level 4 or 5 Security agents are hidden until those toggles are switched off.</li>
               <li>Includes standard corporation LP; faction warfare, special-source LP, and blueprint-copy rows (both direct sale and manufacture) are opt-in.</li>
               <li>Keeps rows below <code>100</code> units and <code>250m</code> ISK of average daily market volume visible but flags them <code>LOW_VOLUME</code>. Rows above <code>100</code> m3 carry a cargo-volume flag, with a stronger red flag above <code>500</code> m3.</li>
@@ -152,7 +152,7 @@
             </li>
             <li>Adjusted reference prices: public ESI <code>/latest/markets/prices/</code>, stored per type and used as the EIV basis for the manufacturing job installation fee.</li>
             <li>Static data: official Fenris Creations (formerly CCP Games) JSON Lines SDE ZIP, cached under <code>data/sde/</code> and imported into SQLite.</li>
-            <li>Earnable LP sources: derived from SDE agent references for normal, CONCORD/special, and faction warfare agent corporations, then applied before LP-store fetches and leaderboard filters.</li>
+            <li>Earnable LP sources: derived from SDE agent references for normal, CONCORD/special, and faction warfare agent corporations, plus the two pirate insurgency militias (Malakim Zealots and Commando Guri), which have no agents and pay LP for insurgency sites. The result is applied before LP-store fetches and leaderboard filters.</li>
             <li>SDE metadata: recorded in <code>source_imports</code> and exposed through <code>/api/health</code>.</li>
           </ul>
         </section>

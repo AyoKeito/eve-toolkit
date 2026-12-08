@@ -104,6 +104,8 @@ test("migration backfills earnable LP, normal level 5, and level 4 or 5 Security
       (1000129, 'Outer Ring Excavations', 'NULLSEC'),
       (1000179, '24th Imperial Crusade', 'LOWSEC'),
       (1000277, 'Frostline Laboratories', 'NULLSEC'),
+      (1000436, 'Malakim Zealots', 'NULLSEC'),
+      (1000437, 'Commando Guri', 'NULLSEC'),
       (999999, 'No Security Corp', 'HIGHSEC');
   `);
 
@@ -118,7 +120,10 @@ test("migration backfills earnable LP, normal level 5, and level 4 or 5 Security
       { corp_id: 1000051, has_earnable_lp_source: 1, has_level5_agent: 1, has_l4_l5_security_agent: 1 },
       { corp_id: 1000129, has_earnable_lp_source: 1, has_level5_agent: 0, has_l4_l5_security_agent: 0 },
       { corp_id: 1000179, has_earnable_lp_source: 1, has_level5_agent: 0, has_l4_l5_security_agent: 0 },
-      { corp_id: 1000277, has_earnable_lp_source: 0, has_level5_agent: 0, has_l4_l5_security_agent: 0 }
+      { corp_id: 1000277, has_earnable_lp_source: 0, has_level5_agent: 0, has_l4_l5_security_agent: 0 },
+      // The pirate insurgency militias have no agents; their LP comes from insurgency sites.
+      { corp_id: 1000436, has_earnable_lp_source: 1, has_level5_agent: 0, has_l4_l5_security_agent: 0 },
+      { corp_id: 1000437, has_earnable_lp_source: 1, has_level5_agent: 0, has_l4_l5_security_agent: 0 }
     ]
   );
 

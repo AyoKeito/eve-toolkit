@@ -531,10 +531,16 @@ lock when another connection holds it.
   `409 refresh_busy` at once while a CLI data command or another recompute (scheduled, startup or
   `npm run compute`) holds its lock. Requires `X-Admin-Token`.
 
-LP surfaces exclude SDE corporations without an earnable LP source. Default leaderboard guardrails
-show all risk tiers, standard LP only, `minVolume=0`, suspicious/vanity/blueprint-copy rows
-hidden, faction warfare hidden, and Jita-4-4-only disabled unless requested. Selecting a specific
-corporation or faction relaxes the discovery guardrails and returns that owner's full catalog.
+LP surfaces exclude SDE corporations without an earnable LP source. The two pirate insurgency
+militias, Malakim Zealots and Commando Guri, count as earnable although they have no agents:
+their LP comes from insurgency sites. Default leaderboard guardrails show all risk tiers,
+standard LP only, `minVolume=0`, suspicious/vanity/blueprint-copy rows hidden, corporations
+without a normal level 4 or 5 Security agent hidden (`hideNoSecurity`), and Jita-4-4-only
+disabled unless requested. `hideNoSecurity` is what keeps the four empire militias and the two
+pirate militias off the default list: none of the six has such an agent. The faction warfare
+filter (`includeFW`) hides nothing, because no fetcher or import sets `offer_meta.is_fw`.
+Selecting a specific corporation or faction relaxes the discovery guardrails and returns that
+owner's full catalog.
 Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
 warning flag. A row whose required input or build material has no Jita sell orders and no fresh
 public-contract ask (read within the last 30 days) gets the strong `UNPRICED_INPUT` flag, shows

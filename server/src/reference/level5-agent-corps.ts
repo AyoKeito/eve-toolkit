@@ -157,6 +157,14 @@ export const factionWarfareAgentCorpIds = [1000179, 1000180, 1000181, 1000182] a
 
 const factionWarfareAgentCorpSet = new Set<number>(factionWarfareAgentCorpIds);
 
+// The pirate militias of the insurgencies: Malakim Zealots (Angel Cartel) and Commando Guri
+// (Guristas Pirates). Neither has an agent in the SDE, so the agent tables cannot derive them:
+// their LP comes from insurgency sites and the victory payout
+// (https://wiki.eveuniversity.org/Insurgency, read 2026-12-08).
+export const pirateInsurgencyCorpIds = [1000436, 1000437] as const;
+
+const pirateInsurgencyCorpSet = new Set<number>(pirateInsurgencyCorpIds);
+
 export function hasLevel5BasicAgent(corpId: number): boolean {
   return level5BasicAgentCorpSet.has(corpId);
 }
@@ -166,5 +174,7 @@ export function hasLevel4Or5SecurityBasicAgent(corpId: number): boolean {
 }
 
 export function hasEarnableLpSource(corpId: number): boolean {
-  return (corpId >= 1000002 && corpId <= 1000172) || factionWarfareAgentCorpSet.has(corpId);
+  return (
+    (corpId >= 1000002 && corpId <= 1000172) || factionWarfareAgentCorpSet.has(corpId) || pirateInsurgencyCorpSet.has(corpId)
+  );
 }
