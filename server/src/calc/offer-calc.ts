@@ -17,6 +17,7 @@ import {
 import {
   contractPricedInputFlag,
   insufficientDepthFlag,
+  lowLpPerDayFlag,
   noSellOrdersFlag,
   qualityFlags,
   unpricedInputFlag,
@@ -1183,6 +1184,8 @@ export function calculateOffer(
   // The ISK/hour cap counts the volume of the side the selected ratio sells on.
   const volumeShare = sideVolumeShare(saleSideForBasis(instantRatio, patientRatio, valuationBasis(query)), sellOrderShare);
   const lpPerDay = sellableLpPerDay(lpCost, daysOfSupply, volumeShare);
+  const lpPerDayFlag = lowLpPerDayFlag(lpPerDay);
+  if (lpPerDayFlag) flags.push(lpPerDayFlag);
   const isVanity = offerHasVanityTarget(db, products, targets, memo);
 
   // (sell) rows flip the BPC to a direct contract sale: the only ISK "capital" is

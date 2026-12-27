@@ -123,7 +123,8 @@
               <li>Excludes SDE corporations without an earnable LP source before any user filter runs; normal agent, CONCORD/special, faction warfare and pirate insurgency LP sources remain eligible. Level 5 mission corporations are shown by default.</li>
               <li>Enables the No warns, No vanity, and Sec L4+ quality filters, so rows with strong warnings or multiple warning flags, vanity/cosmetic products, plus corporations without normal level 4 or 5 Security agents are hidden until those toggles are switched off.</li>
               <li>Includes standard corporation LP; faction warfare, special-source LP, and blueprint-copy rows (both direct sale and manufacture) are opt-in.</li>
-              <li>Keeps rows below <code>100</code> units and <code>250m</code> ISK of average daily market volume visible but flags them <code>LOW_VOLUME</code>. Rows above <code>100</code> m3 carry a cargo-volume flag, with a stronger red flag above <code>500</code> m3.</li>
+              <li>Flags low market volume and low LP/day separately. An offer with either warning alone stays visible. With both, <strong>No warns</strong> hides it.</li>
+              <li>Flags cargo above <code>100</code> m3, with a stronger red flag above <code>500</code> m3.</li>
             </ul>
           </details>
           <details>
@@ -203,6 +204,7 @@ isk_per_hour = isk_per_lp * min(lpPerHour, sellable_lp_per_day)</code></pre>
             <p>The figure is all of that side's daily trade, the sales of every other seller included. To convert that much LP every day you would have to make every one of those sales. The cell's tooltip gives 5% of the figure next to it, and says whether the share of the volume was measured or assumed. The 5% is a rule of thumb for an amount that sells without becoming most of the market; nothing in the data measures it.</p>
             <p>LP/day follows the Valuation switch: a sell-order listing counts the volume bought from sell orders, a sale into buy orders the rest. A row that costs no LP and a row whose primary output has no 28-day market volume show a dash, and both sort last when the leaderboard is sorted by LP/day (<code>sortBy=lpPerDay</code> in the API).</p>
             <p>Set <strong>Min LP/day</strong> under Advanced → Ranking to keep offers at or above that daily LP amount in any sort order. The filter uses the unrounded estimate and skips rows with a dash. Leave it blank or enter zero to turn it off.</p>
+            <p>The <a href="#flag-low-lp-per-day">Low LP/day warning</a> uses a fixed threshold of 30,000 LP/day. Changing <strong>Min LP/day</strong> or your LP/hour leaves that threshold unchanged.</p>
             <p>Export CSV writes both figures as the last two columns of the file: <code>isk_per_hour</code>, at the LP/hour in the box, and <code>sellable_lp_per_day</code>. The columns before them are where they were.</p>
           </details>
         </section>
@@ -314,7 +316,7 @@ patient_effective = net_buy_order + (net_sell_order - relist_cost - net_buy_orde
             <summary>Filters that interact with these flags</summary>
             <p>Three quality filters interact with these flags:</p>
             <ul>
-              <li><strong>Hide suspicious</strong> removes any row with at least one strong persisted market-quality flag or at least two persisted market-quality warning flags.</li>
+              <li><strong>Hide suspicious</strong> removes any row with at least one strong market-quality flag or at least two market-quality warnings.</li>
               <li><strong>Jita-priced only</strong> requires every output, required input, and build-material sell leg to have its cheapest order at Jita 4-4.</li>
               <li><strong>Sec L4+</strong> is a separate optional quality filter that removes corporations with no normal level 4 or 5 Security agents in the SDE-derived agent reference; it does not control the base earnable-LP gate.</li>
             </ul>
@@ -330,6 +332,7 @@ patient_effective = net_buy_order + (net_sell_order - relist_cost - net_buy_orde
             <tbody>
               <tr class="flag-group"><th colspan="3" scope="rowgroup">Liquidity and fill time</th></tr>
               <tr id="flag-low-volume"><td data-label="Flag"><span class="chip flag warn" aria-hidden="true"><svg class="chip-icon" viewBox="0 0 24 24"><path d="M4 19V5" /><path d="M4 19h16" /><path d="M8 16V9" /><path d="M12 16V6" /><path d="M16 16v-4" /></svg></span><code>LOW_VOLUME</code></td><td data-label="Rule">28-day average daily volume is below 100 units and below 250m ISK; expensive items that move serious ISK on few units are not flagged.</td><td data-label="Severity">Warn; shown as a yellow flag.</td></tr>
+              <tr id="flag-low-lp-per-day"><td data-label="Flag"><span class="chip flag warn" aria-hidden="true"><svg class="chip-icon" viewBox="0 0 24 24"><path d="m12 14 4-4" /><path d="M3.34 19a10 10 0 1 1 17.32 0" /></svg></span><code>LOW_LP_PER_DAY</code></td><td data-label="Rule">The unrounded LP/day estimate for the selected valuation is below 30,000. Rows with a dash in the LP/day column skip this warning.</td><td data-label="Severity">Warn</td></tr>
               <tr id="flag-slow-fill"><td data-label="Flag"><span class="chip flag warn" aria-hidden="true"><svg class="chip-icon" viewBox="0 0 24 24"><path d="M5 22h14" /><path d="M5 2h14" /><path d="M17 22v-4.2a2 2 0 0 0-.6-1.4L12 12l-4.4 4.4A2 2 0 0 0 7 17.8V22" /><path d="M7 2v4.2a2 2 0 0 0 .6 1.4L12 12l4.4-4.4A2 2 0 0 0 17 6.2V2" /></svg></span><code>SLOW_FILL</code></td><td data-label="Rule">The estimated sell-order fill of the output (the units listed at or below the cheapest ask plus the requested quantity, against the sell-order share of daily volume; see <a href="#patient-fill-realism">Patient listing realism</a>) exceeds 7 days. Cost legs keep the plain quantity-versus-volume rule. Not raised for an output with no sell order and no contract ask (<code>NO_SELL_ORDERS</code>).</td><td data-label="Severity">Warn; strong above 28 days.</td></tr>
               <tr id="flag-no-history"><td data-label="Flag"><span class="chip flag warn" aria-hidden="true"><svg class="chip-icon" viewBox="0 0 24 24"><path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z" /><path d="M12 7v5l3 2" /></svg></span><code>NO_HISTORY</code></td><td data-label="Rule">Market history has fewer than seven days.</td><td data-label="Severity">Warn</td></tr>
             </tbody>

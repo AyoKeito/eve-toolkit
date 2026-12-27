@@ -1060,8 +1060,8 @@ test("every flag code has a row with its own id in the about page's flag table, 
   // (QualityFlag["code"] is derived from it) and every code web/lp/flags.js has a label for. A code
   // added to either later without a row fails this test, as the made-up code below does.
   const codes = [...new Set<string>([...qualityFlagCodes, ...Object.keys(flagNames)])].sort();
-  assert.equal(qualityFlagCodes.length, 14);
-  assert.equal(codes.length, 20);
+  assert.equal(qualityFlagCodes.length, 15);
+  assert.equal(codes.length, 21);
   assert.deepEqual(codesWithoutRow(codes), []);
   assert.deepEqual(codesWithoutRow(["LOW_VOLUME", "A_CODE_ADDED_LATER"]), ["A_CODE_ADDED_LATER"]);
   // Every row of the table carries the id of its own code, so no row is left without one.
@@ -2433,7 +2433,7 @@ function offersBody(rowCount: number): string {
   return JSON.stringify({ rows: Array.from({ length: rowCount }, (_, index) => ({ ...antipharmakonToxot, rank: index + 1 })) });
 }
 
-const cachePrefix = "eve-lp-offers:v5:";
+const cachePrefix = "eve-lp-offers:v6:";
 
 test("row cache keeps at most maxEntries bodies and evicts the least recently used first", () => {
   const storage = new QuotaStorage(10_000_000);
@@ -2490,6 +2490,7 @@ test("row cache answers a full storage quota by evicting and retrying once, then
 test("row cache deletes bodies written by older page versions and never serves unindexed keys", () => {
   const storage = new QuotaStorage(10_000_000);
   storage.setItem("eve-lp-offers:v4-basis:n=100", JSON.stringify({ rows: [antipharmakonToxot], cachedAt: 1 }));
+  storage.setItem("eve-lp-offers:v5:n=100", offersBody(1));
   storage.setItem(`${cachePrefix}n=100`, offersBody(1));
   storage.setItem("filtersCollapsed", "true");
   const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
@@ -2501,7 +2502,7 @@ test("the page uses the bounded row cache with the measured budget and caches re
   const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
   assert.match(appJs, /import \{ createRowCache, loadCachedThenNetwork \} from "\.\/row-cache\.js";/);
   assert.match(appJs, /const rowsCacheOwnedPrefix = "eve-lp-offers:";/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v5:";/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v6:";/);
   assert.match(appJs, /const rowsCacheMaxEntries = 6;/);
   assert.match(appJs, /const rowsCacheMaxSize = 2_000_000;/);
   assert.doesNotMatch(appJs, /sessionStorage\.setItem/);

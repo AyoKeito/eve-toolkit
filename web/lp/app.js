@@ -87,7 +87,7 @@ const duplicateStoresTitle = duplicateStoresToggle?.title ?? "";
 // Every key under "eve-lp-offers:" that the current cache index does not list is deleted
 // at start-up, including the unbounded v4 entries older pages wrote.
 const rowsCacheOwnedPrefix = "eve-lp-offers:";
-const rowsCachePrefix = "eve-lp-offers:v5:";
+const rowsCachePrefix = "eve-lp-offers:v6:";
 // Measured n=100 bodies are 0.36M (default) to 0.81M (sortBy=isk) UTF-16 units, so this
 // keeps the last 2 to 5 filter states in well under half of Chrome's 5.24M-unit quota.
 const rowsCacheMaxEntries = 6;

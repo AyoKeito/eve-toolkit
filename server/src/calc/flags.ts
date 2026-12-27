@@ -9,6 +9,7 @@ export type FlagSeverity = "warn" | "strong";
  */
 export const qualityFlagCodes = [
   "LOW_VOLUME",
+  "LOW_LP_PER_DAY",
   "SLOW_FILL",
   "THIN_BOOK",
   "WIDE_SPREAD",
@@ -75,9 +76,20 @@ export interface FlagInputs {
 // at 500m each is liquid) and passes cheap junk, so an ISK-denominated floor gates it
 const lowVolumeUnitThreshold = 100;
 const lowVolumeIskThreshold = 250_000_000;
+const lowLpPerDayThreshold = 30_000;
 const slowFillWarnDays = 7;
 const slowFillStrongDays = 28;
 const buySpikeMedianMultiple = 1.5;
+
+/** Once per offer, using the unrounded LP/day on the selected side of the market. */
+export function lowLpPerDayFlag(lpPerDay: number | null): QualityFlag | null {
+  if (lpPerDay === null || lpPerDay >= lowLpPerDayThreshold) return null;
+  return {
+    code: "LOW_LP_PER_DAY",
+    severity: "warn",
+    message: "Estimated demand on this side of the market is below 30,000 LP/day."
+  };
+}
 
 export function qualityFlags(inputs: FlagInputs): QualityFlag[] {
   const flags: QualityFlag[] = [];

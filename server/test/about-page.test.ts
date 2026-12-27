@@ -129,10 +129,10 @@ test("about page: a link never lands inside a closed detail block", () => {
   });
   // The flag table, whose rows the leaderboard's flag chips link to, is never inside a block.
   assert.equal(about("table.methodology-table").parents("details").length, 0);
-  assert.equal(about(".about-content > section > table.methodology-table tr[id]").length, 20);
+  assert.equal(about(".about-content > section > table.methodology-table tr[id]").length, 21);
 });
 
-test("about page: the flag table groups its 20 rows under five headings, and three long rules fold their tail", () => {
+test("about page: the flag table groups its 21 rows under five headings, and three long rules fold their tail", () => {
   const groups = about("table.methodology-table > tbody");
   const titles = groups.map((_index, element) => about(element).children("tr.flag-group").text()).get();
   assert.deepEqual(titles, [

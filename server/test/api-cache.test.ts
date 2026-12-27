@@ -1298,7 +1298,7 @@ test("minimum LP/day ignores v19 cached lists and separates filtered JSON and CS
   assert.ok(readMaterializedResponse(db, key));
   db.prepare("UPDATE response_cache SET etag=? WHERE cache_key=?").run(`W/"gen-${generation}-v19"`, key);
   assert.equal(readMaterializedResponse(db, key), null);
-  assert.match(computeGenerationEtag(generation), /-v20"$/);
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v19"$/);
 
   const app = Fastify();
   await registerOfferRoutes(app, db, createLiveComputeBudget());
@@ -1317,6 +1317,86 @@ test("minimum LP/day ignores v19 cached lists and separates filtered JSON and CS
   }
   await app.close();
   db.close();
+});
+
+test("one LP/day warning stays visible in lists, details and CSV, and v20 bodies and ETags expire", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  seedDetailOffer(db);
+  // Two offers for the same item. Sell orders take 25 units a day, worth 25,000 and exactly 30,000 LP.
+  db.exec(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days, sell_order_share_28d, sell_share_days)
+    VALUES (15681, 100, 3000000, 28, 0.25, 28);
+    INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json)
+    VALUES (2, 1000120, 1200, 1000000, 'now', '{}');
+    INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (2, 15681, 1);
+  `);
+  recomputeAndPersist(db);
+  const key = responseCacheKey("/api/offers/top", {});
+  const stored = readMaterializedResponse(db, key);
+  assert.ok(stored);
+  const warnings = (rows: Pick<OfferSummary, "sellable_lp_per_day" | "flags">[]) =>
+    rows.map((row) => [row.sellable_lp_per_day, row.flags.map((flag) => `${flag.code}:${flag.severity}`)]);
+  const expected = [[25_000, ["LOW_LP_PER_DAY:warn"]], [30_000, []]];
+  assert.deepEqual(warnings(JSON.parse(stored.body.toString("utf8")).rows), expected);
+  for (const path of [{}, { runs: 1 }]) {
+    const rows = listOfferCalcs(db, { ...path, hideSuspicious: true, minLpPerDay: 25_000, lpPerHour: 100 });
+    assert.deepEqual(warnings(rows), expected);
+  }
+
+  const generation = currentComputeGeneration(db);
+  assert.match(computeGenerationEtag(generation), /-v21"$/);
+  const stale = JSON.parse(stored.body.toString("utf8")) as { rows: OfferSummary[] };
+  stale.rows[0].flags = [];
+  db.prepare("UPDATE response_cache SET etag=?, body=?, body_brotli=NULL WHERE cache_key=?").run(
+    `W/"gen-${generation}-v20"`, Buffer.from(JSON.stringify(stale)), key
+  );
+  assert.equal(readMaterializedResponse(db, key), null);
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const etag = responseEtag(generation, offerListEtagInput(key, {}));
+  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": etag.replace("-v21-", "-v20-") } });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.etag, etag);
+  assert.deepEqual(warnings(response.json().rows), expected);
+  const detail = await app.inject("/api/offers/1000120003046");
+  assert.equal(detail.statusCode, 200);
+  assert.deepEqual(warnings([detail.json()]), [expected[0]]);
+  const instant = await app.inject("/api/offers/1000120003046?basis=instantSell");
+  assert.equal(instant.statusCode, 200);
+  assert.deepEqual(warnings([instant.json()]), [[75_000, []]]);
+  const csv = await app.inject("/api/offers/top.csv");
+  assert.equal(csv.statusCode, 200);
+  assert.equal(csv.body.match(/LOW_LP_PER_DAY/g)?.length, 1);
+  await app.close();
+  db.close();
+});
+
+test("NO WARNS counts low LP/day alongside low volume on the requested sale side, cached and live", () => {
+  for (const share of [0.25, 0.75]) {
+    const db = new Database(":memory:");
+    migrate(db);
+    seedDetailOffer(db);
+    // At 80 units and 240M ISK a day LOW_VOLUME always applies. Only the side taking 20 units has two warnings.
+    db.prepare(`
+      INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days, sell_order_share_28d, sell_share_days)
+      VALUES (15681, 80, 3000000, 28, ?, 28)
+    `).run(share);
+    recomputeAndPersist(db);
+    const stored = readMaterializedResponse(db, responseCacheKey("/api/offers/top", {}));
+    assert.ok(stored);
+    assert.equal(JSON.parse(stored.body.toString("utf8")).rows.length, share === 0.25 ? 0 : 1);
+    for (const path of [{}, { runs: 1 }]) {
+      for (const basis of ["patientSell", "instantSell"] as const) {
+        const low = (basis === "patientSell" ? share : 1 - share) === 0.25;
+        const rows = listOfferCalcs(db, { ...path, basis, hideSuspicious: false });
+        assert.deepEqual(rows[0]?.flags.map((flag) => flag.code).sort(), low ? ["LOW_LP_PER_DAY", "LOW_VOLUME"] : ["LOW_VOLUME"]);
+        assert.equal(listOfferCalcs(db, { ...path, basis, hideSuspicious: true }).length, low ? 0 : 1, `${basis} share=${share}`);
+      }
+    }
+    db.close();
+  }
 });
 
 test("the LP/day minimum follows valuation before limiting cached and live lists", () => {
@@ -1338,7 +1418,11 @@ test("the LP/day minimum follows valuation before limiting cached and live lists
   recomputeAndPersist(db);
   for (const path of [{}, { runs: 1 }]) {
     const list = (query: OfferQuery) => listOfferCalcs(db, { ...path, hideSuspicious: false, lpPerHour: 100, ...query });
-    assert.equal(list({ minLpPerDay: 0 }).length, 3);
+    const unfiltered = list({ minLpPerDay: 0 });
+    assert.equal(unfiltered.length, 3);
+    const unknown = unfiltered.find((row) => row.offer_id === 3);
+    assert.equal(unknown?.sellable_lp_per_day, null);
+    assert.equal(unknown?.flags.some((flag) => flag.code === "LOW_LP_PER_DAY"), false);
     assert.equal(list({ minLpPerDay: 1 }).length, 2);
     assert.equal(list({ minLpPerDay: 75_000, basis: "patientSell" }).length, 2);
     assert.deepEqual(list({ minLpPerDay: 75_000, basis: "instantSell" }).map((row) => row.offer_id), [2]);

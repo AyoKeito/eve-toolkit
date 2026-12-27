@@ -310,9 +310,12 @@ function cachedCandidates(
   offset: number
 ): CachedCandidate[] {
   const { clauses, params } = buildCoreFilterClauses(query, "cached", corpNameNeedle(query));
+  const basis = valuationBasis(query);
 
   if (query.hideSuspicious) {
-    clauses.push("calc.is_suspicious=0");
+    // calc stores best-basis flags. A different sale side can clear LOW_LP_PER_DAY,
+    // so keep two-warning candidates for rowMatchesQuery to check on that side.
+    clauses.push(basis === "best" ? "calc.is_suspicious=0" : "calc.strong_flag_count=0 AND calc.warn_flag_count<=2");
   }
   if (query.maxM3 !== undefined) {
     clauses.push("COALESCE(calc.cargo_m3, 0)<=?");
@@ -330,7 +333,6 @@ function cachedCandidates(
     clauses.push("COALESCE(calc.avg_daily_volume_28d, 0)>=?");
     params.push(query.minVolume);
   }
-  const basis = valuationBasis(query);
   if (query.minLpPerDay !== undefined && query.minLpPerDay > 0) {
     // Use the LP/day column's value whatever the sort. NULL fails a positive minimum.
     clauses.push(`(${sortExpr("lpPerDay", basis)})>=?`);

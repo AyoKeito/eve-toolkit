@@ -546,8 +546,11 @@ pirate militias off the default list: none of the six has such an agent. The fac
 filter (`includeFW`) hides nothing, because no fetcher or import sets `offer_meta.is_fw`.
 Selecting a specific corporation or faction relaxes the discovery guardrails and returns that
 owner's full catalog.
-Rows below 100 units and 250M ISK of average daily market volume stay visible by default with a
-warning flag. A row whose required input or build material has no Jita sell orders and no fresh
+Rows below 100 units and 250M ISK of average daily market volume get `LOW_VOLUME`.
+A known `sellable_lp_per_day` below 30,000 on the selected valuation basis adds
+`LOW_LP_PER_DAY`, regardless of `minLpPerDay` or `lpPerHour`. Each counts as one warning.
+With both warnings, the default **No warns** filter hides the row.
+A row whose required input or build material has no Jita sell orders and no fresh
 public-contract ask (read within the last 30 days) gets the strong `UNPRICED_INPUT` flag, shows
 its cost and profit as unknown instead of pricing that leg at 0, and is hidden with the other
 suspicious rows. An output with no sell order and no contract ask has no

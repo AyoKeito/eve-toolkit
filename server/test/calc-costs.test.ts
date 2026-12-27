@@ -698,7 +698,7 @@ test("NO_SELL_ORDERS is raised exactly when the listing value is unknown; a list
 
   // One sell order, outside Jita 4-4: the order exists, so THIN_BOOK and OFF_HUB describe it as before.
   assert.equal(offHub.product_value_patient, 5000 * 38.9);
-  assert.deepEqual(flagCodes(offHub), ["THIN_BOOK", "WIDE_SPREAD", "PRICE_SPIKE", "OFF_HUB"]);
+  assert.deepEqual(flagCodes(offHub), ["THIN_BOOK", "WIDE_SPREAD", "PRICE_SPIKE", "OFF_HUB", "LOW_LP_PER_DAY"]);
   assert.equal(offHub.flags[3]?.message, "Output Arch Angel Nuclear M: Cheapest sell order is not at Jita 4-4.");
 
   // A contract-priced output has an ask and gets no market flags of its own, before and after:
@@ -759,10 +759,10 @@ test("with several outputs, NO_SELL_ORDERS names each output without an ask and 
   );
   // The primary output has no ask: its sell-book flags stay off. The second output gets no per-leg
   // flags, with or without an ask, as before.
-  assert.deepEqual(flagCodes(unlistedPrimary), ["NO_SELL_ORDERS"]);
+  assert.deepEqual(flagCodes(unlistedPrimary), ["NO_SELL_ORDERS", "LOW_LP_PER_DAY"]);
   assert.match(unlistedPrimary.flags[0]?.message ?? "", /for output Republic Fleet 220mm Autocannon:/);
-  // One flag for the row, naming both.
-  assert.deepEqual(flagCodes(bothUnlisted), ["NO_SELL_ORDERS"]);
+  // One NO_SELL_ORDERS flag names both. Low LP/day still applies once to the whole offer.
+  assert.deepEqual(flagCodes(bothUnlisted), ["NO_SELL_ORDERS", "LOW_LP_PER_DAY"]);
   assert.equal(
     bothUnlisted.flags[0]?.message,
     "No sell orders and no contract ask for output Republic Fleet 220mm Autocannon, output Arch Angel Proton L: a sell-order listing has no price."

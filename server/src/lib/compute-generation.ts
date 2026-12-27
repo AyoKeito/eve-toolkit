@@ -68,7 +68,9 @@ import { prepareCached } from "./prepare-cache.js";
 // has 17 columns, and a v18 CSV ETag is the same at every rate.
 // Bumped 19 -> 20: list and CSV keys include a positive minLpPerDay. A v19 response
 // ignored that filter and could include offers below the requested minimum.
-const responsePayloadVersion = 20;
+// Bumped 20 -> 21: v20 rows lack LOW_LP_PER_DAY and can pass No warns despite
+// having another warning alongside daily demand below 30,000 LP.
+const responsePayloadVersion = 21;
 
 export interface ComputeDirtyMarker {
   seq: number;

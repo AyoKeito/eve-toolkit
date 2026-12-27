@@ -6,7 +6,7 @@ import { effectiveRuns } from "../src/calc/budget.js";
 import { walkOrders } from "../src/calc/depth.js";
 import { feeRates } from "../src/calc/fees.js";
 import { estimateDaysToFill, fillTheta } from "../src/calc/fill.js";
-import { countFlags, noSellOrdersFlag, qualityFlags, suspicious } from "../src/calc/flags.js";
+import { countFlags, lowLpPerDayFlag, noSellOrdersFlag, qualityFlags, suspicious } from "../src/calc/flags.js";
 import { calculateOffer, listOfferCalcs, recomputeAndPersist, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { leastRiskTier, riskAllowed, riskTierFromSecurity } from "../src/calc/risk.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
@@ -352,6 +352,20 @@ test("quality flags mark sub-100 daily volume as a warning", () => {
     ["warn"]
   );
   assert.equal(enoughVolumeFlags.some((flag) => flag.code === "LOW_VOLUME"), false);
+});
+
+test("low LP/day counts as one warning strictly below 30,000 when demand is known", () => {
+  assert.equal(lowLpPerDayFlag(null), null);
+  assert.equal(lowLpPerDayFlag(30_000), null);
+  assert.equal(lowLpPerDayFlag(30_001), null);
+  for (const demand of [0, 442.8, 29_999.99]) {
+    const flag = lowLpPerDayFlag(demand);
+    assert.ok(flag);
+    assert.equal(flag.code, "LOW_LP_PER_DAY");
+    assert.equal(flag.severity, "warn");
+    assert.equal(suspicious([flag]), false);
+    assert.equal(suspicious([flag, { code: "WIDE_SPREAD", severity: "warn", message: "Wide spread" }]), true);
+  }
 });
 
 test("low volume is ISK-aware: expensive items moving real ISK on few units pass", () => {
@@ -1479,10 +1493,10 @@ test("recompute materializes leaderboard fields and offer search FTS", () => {
   assert.equal(row.is_fw, 1);
   assert.match(String(row.product_signature), /100/);
   assert.match(String(row.required_signature), /200/);
-  assert.ok(JSON.parse(String(row.flags_json)).some((flag: { code: string }) => flag.code === "LOW_VOLUME"));
-  assert.equal(row.warn_flag_count, 1);
+  assert.deepEqual(JSON.parse(String(row.flags_json)).map((flag: { code: string }) => flag.code), ["LOW_VOLUME", "LOW_LP_PER_DAY"]);
+  assert.equal(row.warn_flag_count, 2);
   assert.equal(row.strong_flag_count, 0);
-  assert.equal(row.is_suspicious, 0);
+  assert.equal(row.is_suspicious, 1);
   // no persisted book -> queue 0; (0 + 1) / (0.5 * 1/day) = 2 days
   assert.equal(row.days_to_fill, 2);
 
