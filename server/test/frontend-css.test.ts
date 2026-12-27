@@ -58,6 +58,13 @@ test("desktop CSS defines the two-zone workstation shell", () => {
   assert.doesNotMatch(style, /\.metric-(strip|card)/);
 });
 
+test("the sort picker appears only when phone cards replace the table headers", () => {
+  assert.match(style, /\.mobile-sort\s*\{\s*display:\s*none/);
+  const cards = mobile.slice(mobile.indexOf("@media (max-width: 700px)"));
+  assert.match(cards, /\.mobile-sort\s*\{\s*display:\s*grid/);
+  assert.match(cards, /thead\s*\{\s*display:\s*none/);
+});
+
 test("desktop CSS overlays the filter toggle without reserving table width", () => {
   assert.match(style, /\.filters-anchor\s*\{[\s\S]*position:\s*sticky[\s\S]*top:\s*78px/);
   assert.match(style, /\.filter-edge-toggle\s*\{[\s\S]*position:\s*absolute[\s\S]*right:\s*-16px/);

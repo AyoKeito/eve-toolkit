@@ -276,6 +276,16 @@ test("leaderboard table puts offer before corporation so horizontal scroll pins 
   );
 });
 
+test("the sidebar has no sort picker and the phone results offer every sortable heading", () => {
+  assert.doesNotMatch(htmlBlock(/<aside id="filtersPanel"[\s\S]*?<\/aside>/), /id="sortBy"|Sort by/i);
+  const bar = htmlBlock(/<div class="results-bar">[\s\S]*?<details id="columnMenu"/);
+  assert.match(bar, /<label class="mobile-sort">\s*Sort by\s*<select id="sortBy"/);
+  const options = [...bar.matchAll(/<option value="([^"]+)"/g)].map((match) => match[1]);
+  const headings = [...html.matchAll(/<th [^>]*data-sort="([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(options, headings);
+  assert.match(bar, /<option value="iskPerLp" selected>/);
+});
+
 test("leaderboard sorting changes only the active sort key", () => {
   assert.doesNotMatch(html, /id="sortDir"/);
   assert.doesNotMatch(appJs, /sortDir/);
@@ -561,13 +571,13 @@ test("filter console exposes reset and space risk ribbon controls", () => {
   assert.match(appJs, /syncRiskTierFilter/);
 });
 
-test("ranking filters expose a three-way valuation basis control before sort", () => {
+test("ranking filters expose a three-way valuation basis control", () => {
   assert.match(html, /<span class="field-label" title="Choose which market exit path drives ISK\/LP, ISK\/hr, and default ranking\.">Valuation<\/span>/);
   assert.match(html, /<input id="basis" name="basis" type="hidden" value="best" data-default-value="best" \/>/);
   assert.match(html, /data-basis-filter="instantSell"[^>]*aria-label="Buy-order valuation"/);
   assert.match(html, /data-basis-filter="patientSell"[^>]*aria-label="Sell-order valuation"/);
   assert.match(html, /data-basis-filter="best"[^>]*aria-label="Highest valuation"/);
-  assert.match(html, /data-basis-filter="best"[\s\S]*?<span>Highest<\/span>[\s\S]*?<label>\s*Sort By/);
+  assert.match(html, /data-basis-filter="best"[\s\S]*?<span>Highest<\/span>/);
   assert.match(appJs, /"basis"/);
   assert.match(appJs, /function syncBasisFilter/);
 });
@@ -962,7 +972,6 @@ test("the filter panel keeps four controls in view and folds the rest behind Adv
   assert.doesNotMatch(advanced, /<details[^>]*\sopen/);
   for (const id of [
     "level5Missions",
-    "sortBy",
     "runs",
     "maxM3",
     "lpBudget",

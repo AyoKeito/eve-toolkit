@@ -244,8 +244,6 @@ function advancedChangedCount() {
       if (input.checked !== input.defaultChecked) changed += 1;
     } else if (id === "lpPerHour") {
       if (effectiveLpPerHour(input.value) !== DEFAULT_LP_PER_HOUR) changed += 1;
-    } else if (id === "sortBy") {
-      if (input.value !== "iskPerLp") changed += 1;
     } else if (hasCustomValue(input)) {
       changed += 1;
     }

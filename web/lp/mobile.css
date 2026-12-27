@@ -126,7 +126,17 @@
   }
 
   .results-bar {
+    flex-wrap: wrap;
+    row-gap: 6px;
     padding-left: 0;
+  }
+
+  .mobile-sort {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 220px;
   }
 
   table,

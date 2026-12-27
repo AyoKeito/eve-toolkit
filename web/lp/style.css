@@ -751,6 +751,11 @@ html.mfg-mode .workstation {
   font-size: 12px;
 }
 
+/* The table headers sort the desktop view. Phone cards have no headers. */
+.mobile-sort {
+  display: none;
+}
+
 .column-menu {
   position: relative;
   flex: 0 0 auto;

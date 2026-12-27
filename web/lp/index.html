@@ -161,7 +161,7 @@
         </section>
 
         <details id="advancedFilters" class="advanced-filters">
-          <summary title="Mission level, sorting, run and budget limits, quality filters, fees and skills.">
+          <summary title="Mission level, run and budget limits, daily sales, quality filters, fees and skills.">
             <span class="advanced-title">Advanced</span>
             <span id="advancedChanged" class="advanced-changed" hidden></span>
           </summary>
@@ -188,20 +188,6 @@
 
         <section class="filter-group">
           <h2>Ranking</h2>
-          <label>
-            Sort By
-            <select id="sortBy" name="sortBy" title="Choose the column that controls leaderboard ordering.">
-              <option value="lp">LP cost</option>
-              <option value="isk">ISK cost</option>
-              <option value="iskPerLp" selected>ISK/LP</option>
-              <option value="instant">ISK/LP buy orders</option>
-              <option value="patient">ISK/LP sell orders</option>
-              <option value="roi">ROI</option>
-              <option value="iskPerHour">ISK/hr</option>
-              <option value="volume">Sold/day</option>
-              <option value="lpPerDay">LP/day</option>
-            </select>
-          </label>
           <div class="grid-two ranking-limits">
             <label>
               Runs
@@ -346,6 +332,20 @@
       <section class="results" aria-label="LP offer leaderboard">
         <div class="results-bar">
           <p id="resultsSummary" class="results-summary" role="status">Loading offers</p>
+          <label class="mobile-sort">
+            Sort by
+            <select id="sortBy" name="sortBy">
+              <option value="lp">LP cost</option>
+              <option value="isk">ISK cost</option>
+              <option value="iskPerLp" selected>ISK/LP</option>
+              <option value="instant">ISK/LP buy orders</option>
+              <option value="patient">ISK/LP sell orders</option>
+              <option value="roi">ROI</option>
+              <option value="iskPerHour">ISK/hr</option>
+              <option value="volume">Sold/day</option>
+              <option value="lpPerDay">LP/day</option>
+            </select>
+          </label>
           <details id="columnMenu" class="column-menu">
             <summary title="Choose which columns the table shows. The choice is remembered in this browser.">Columns</summary>
             <div class="column-menu-panel">
