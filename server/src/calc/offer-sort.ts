@@ -58,7 +58,8 @@ function volumeShareSortExpr(basis: Basis): string {
   const buyOrders = `(1 - ${sellOrders})`;
   switch (basis) {
     case "instantSell":
-      return buyOrders;
+      // Without a ratio, sideVolumeShare(null, ...) uses the sell-order share.
+      return `CASE WHEN calc.isk_per_lp_instant IS NULL THEN ${sellOrders} ELSE ${buyOrders} END`;
     case "patientSell":
       return sellOrders;
     case "best":
@@ -120,6 +121,11 @@ export function sortExpr(sortBy: SortBy, basis: Basis): string {
       // contract-priced row, a row without the ratio and a row without volume history have no
       // hourly rate; NULL sorts them last via the `(expr) IS NULL ASC` prefix in the ORDER BY.
       return `CASE WHEN calc.contract_priced=1 THEN NULL ELSE (${basisSortExpr(basis)}) * MIN(@lpPerHour, o.lp_cost * (${volumeShareSortExpr(basis)}) / calc.days_of_supply) END`;
+    case "lpPerDay":
+      // offer-types sellableLpPerDay in SQL, the row's sellable_lp_per_day: the LP a day the
+      // basis ratio's side of the market takes. A row that costs no LP and a row without volume
+      // history have none (the CASE has no ELSE, so it is NULL) and sort last.
+      return `CASE WHEN o.lp_cost > 0 AND calc.days_of_supply > 0 THEN o.lp_cost * (${volumeShareSortExpr(basis)}) / calc.days_of_supply END`;
     case "volume":
       return "calc.avg_daily_volume_28d";
     case "daysOfSupply":
@@ -185,10 +191,24 @@ export function offerOrderBySql(sortBy: SortBy, basis: Basis): string {
 export type SortValue = number | null;
 
 /**
+ * The LP a day the basis ratio's side of the market takes for `row`: what the row carries as
+ * sellable_lp_per_day, computed here from the fields the SQL side reads so both sorts that use
+ * it (iskPerHour, lpPerDay) order by one value.
+ */
+function rowLpPerDay(row: OfferCalc, basis: Basis): number | null {
+  return sellableLpPerDay(
+    row.lp_cost,
+    row.days_of_supply,
+    sideVolumeShare(saleSideForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis), row.sell_order_share)
+  );
+}
+
+/**
  * Row-level JS mirror of `sortExpr`: the value used to order a fully-computed
  * OfferCalc in the live path. Every branch here matches the corresponding SQL
- * branch above (roi best = higher of instant/patient; volume = bare column). `lpPerHour` is
- * the rate the ISK/hour sort orders at (sortLpPerHour).
+ * branch above (roi best = higher of instant/patient; volume = bare column; lpPerDay = the
+ * LP a day of the basis ratio's side). `lpPerHour` is the rate the ISK/hour sort orders at
+ * (sortLpPerHour).
  */
 export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis, lpPerHour: number): SortValue {
   switch (sortBy) {
@@ -212,16 +232,9 @@ export function sortValue(row: OfferCalc, sortBy: SortBy, basis: Basis, lpPerHou
     case "iskPerHour":
       // Computed at the rate the list is ordered at, not read from row.isk_per_hour: that is
       // null on a row computed without a rate, and the SQL side always has one (sortBindings).
-      return iskPerHour(
-        row.isk_per_lp,
-        lpPerHour,
-        row.contract_priced,
-        sellableLpPerDay(
-          row.lp_cost,
-          row.days_of_supply,
-          sideVolumeShare(saleSideForBasis(row.isk_per_lp_instant, row.isk_per_lp_patient, basis), row.sell_order_share)
-        )
-      );
+      return iskPerHour(row.isk_per_lp, lpPerHour, row.contract_priced, rowLpPerDay(row, basis));
+    case "lpPerDay":
+      return rowLpPerDay(row, basis);
     case "volume":
       return row.avg_daily_volume_28d;
     case "daysOfSupply":

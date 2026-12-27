@@ -101,6 +101,7 @@ function sortBy(value: string | undefined): SortBy | undefined {
     value === "patient" ||
     value === "roi" ||
     value === "iskPerHour" ||
+    value === "lpPerDay" ||
     value === "volume" ||
     value === "daysOfSupply"
   ) {
@@ -121,6 +122,7 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     minLp: int(first(query.minLp)),
     maxRiskTier: risk(first(query.maxRiskTier)) ?? "NULLSEC",
     minVolume: num(first(query.minVolume)) ?? 0,
+    minLpPerDay: num(first(query.minLpPerDay)) ?? 0,
     maxM3: num(first(query.maxM3)),
     jita44Only: bool(first(query.jita44Only)) ?? false,
     hideSuspicious: bool(first(query.hideSuspicious)) ?? true,
@@ -242,6 +244,7 @@ function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
  * | runs                          | 1 dropped (the default)                                               |
  * | lpBudget                      | floored at 0, then to a whole number (LP costs are whole numbers)     |
  * | iskBudget, minVolume          | floored at 0                                                          |
+ * | minLpPerDay                  | floored at 0 (off, including rows without an LP/day estimate)         |
  * | minLp                         | 0 or less dropped (lp_cost is never negative)                         |
  * | sortBy                        | offer-sort canonicalSortBy (basis default, rank = instant, ...)       |
  * | lpPerHour                     | kept as parsed; responseCacheKey reads it under sortBy=iskPerHour     |
@@ -267,6 +270,7 @@ export function canonicalOfferQuery(query: OfferQuery): OfferQuery {
   applyEconomicsRules(out, out.bpc === "manufacture" || out.bpc === "all");
   if (out.maxStanding !== undefined && out.maxStanding >= 10) out.maxStanding = undefined;
   if (out.minVolume !== undefined) out.minVolume = Math.max(0, out.minVolume);
+  if (out.minLpPerDay !== undefined) out.minLpPerDay = Math.max(0, out.minLpPerDay);
   if (out.minLp !== undefined && out.minLp <= 0) out.minLp = undefined;
 
   out.sortBy = canonicalSortBy(out.sortBy, out.basis ?? "best");

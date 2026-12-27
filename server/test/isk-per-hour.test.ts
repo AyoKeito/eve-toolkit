@@ -48,7 +48,7 @@ const items: ItemSpec[] = [
   { offerId: 4, typeId: 1004, name: "Unlisted Module", lpCost: 1_000, iskCost: 0, quantity: 1, sell: 5_000_000, buy: 4_000_000, bookQty: 5, volume: null }
 ];
 
-function seeded(): Db {
+function seeded(specs: ItemSpec[] = items): Db {
   const db = new Database(":memory:");
   migrate(db);
   db.prepare("INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier, has_lp_store) VALUES (?, 'Caldari Navy', 'HIGHSEC', 'STANDARD', 1)").run(CORP);
@@ -56,7 +56,7 @@ function seeded(): Db {
     INSERT INTO prices_book(type_id, side, rank, order_id, price, qty, location_id, system_id, is_jita44)
     VALUES (?, ?, 0, ?, ?, ?, 60003760, 30000142, 1)
   `);
-  for (const item of items) {
+  for (const item of specs) {
     db.prepare("INSERT INTO types(type_id, name, packaged_volume) VALUES (?, ?, 1)").run(item.typeId, item.name);
     db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, ?, ?, ?, 'now', '{}')").run(
       item.offerId,
@@ -309,6 +309,207 @@ test("the offers and corp routes order and price ISK/hour at the request's rate"
   const corp = async (url: string): Promise<string[]> => names(((await app.inject(url)).json() as { rows: Row[] }).rows);
   assert.deepEqual(await corp(`/api/corp/${CORP}?sortBy=iskPerHour`), byHourAt30k);
   assert.deepEqual(await corp(`/api/corp/${CORP}?sortBy=iskPerHour&lpPerHour=100`), byRatio);
+
+  await app.close();
+  db.close();
+});
+
+// The page's LP/day column shows sellable_lp_per_day, and sortBy=lpPerDay orders by it.
+const byLpPerDay = ["Amulet Gamma", "Steel Plates", "Surgical Probe"];
+
+test("a list sorted by LP/day follows the LP a day the market takes at any LP/hour rate, cached and live", () => {
+  const db = seeded();
+  const order = (query: OfferQuery): string[] => names(listOfferCalcs(db, { hideSuspicious: true, sortBy: "lpPerDay", ...query }));
+
+  // runs=1 computes live with the default economics; without it the persisted calc rows are read.
+  for (const path of [{}, { runs: 1 }]) {
+    const label = "runs" in path ? "live" : "cached";
+    assert.deepEqual(order({ ...path }), byLpPerDay, label);
+    // The rate moves ISK/hour and its order (the ratio's at 100 LP/hour), not the LP a day.
+    for (const lpPerHour of [100, 30_000, 60_000]) assert.deepEqual(order({ ...path, lpPerHour }), byLpPerDay, `${label} ${lpPerHour}`);
+    // A row without volume history has no LP a day and closes the list.
+    assert.deepEqual(order({ ...path, hideSuspicious: false }), [...byLpPerDay, "Unlisted Module"], label);
+  }
+
+  db.close();
+});
+
+test("the SQL and JS LP/day sort values are the figure the rows carry, and a row without one sorts last", () => {
+  // An offer that costs no LP has no LP a day, whatever its market trades.
+  const freeSample: ItemSpec = { offerId: 5, typeId: 1005, name: "Free Sample", lpCost: 0, iskCost: 1_000_000, quantity: 1, sell: 5_000_000, buy: 4_000_000, bookQty: 5, volume: 40 };
+  const db = seeded([...items, freeSample]);
+  const bases: Basis[] = ["best", "instantSell", "patientSell"];
+  for (const basis of bases) {
+    const sqlValues = new Map(
+      (
+        db
+          .prepare(`SELECT calc.offer_id, (${sortExpr("lpPerDay", basis)}) AS value FROM calc JOIN offers o ON o.offer_id=calc.offer_id`)
+          .all(...sortBindings("lpPerDay", 45_000)) as Array<{ offer_id: number; value: number | null }>
+      ).map((entry) => [entry.offer_id, entry.value])
+    );
+    const live = listOfferCalcs(db, { hideSuspicious: false, sortBy: "lpPerDay", basis, runs: 1 });
+    const cached = listOfferCalcs(db, { hideSuspicious: false, sortBy: "lpPerDay", basis });
+    assert.equal(live.length, 5);
+    for (const row of live) {
+      const label = `${row.offer_name} ${basis}`;
+      assert.equal(sqlValues.get(row.offer_id), row.sellable_lp_per_day, `${label}: SQL sort value vs the row`);
+      assert.equal(sortValue(row, "lpPerDay", basis, 30_000), row.sellable_lp_per_day, `${label}: JS sort value vs the row`);
+    }
+    // The two rows without a figure close the list: the one with an ISK/LP first (the tie-break),
+    // then the offer that costs no LP and so has no ISK/LP either.
+    assert.deepEqual(names(live), [...byLpPerDay, "Unlisted Module", "Free Sample"], `${basis}: live`);
+    assert.deepEqual(names(cached), names(live), `${basis}: cached order vs live order`);
+    const figures = new Map(live.map((row) => [row.offer_name, row.sellable_lp_per_day]));
+    assertClose(figures.get("Surgical Probe"), 327.4275, "probe");
+    assert.equal(figures.get("Amulet Gamma"), 390_000);
+    assert.equal(figures.get("Steel Plates"), 43_200);
+    assert.equal(figures.get("Unlisted Module"), null);
+    assert.equal(figures.get("Free Sample"), null);
+  }
+  // The LP/day sort reads no LP/hour rate.
+  assert.deepEqual(sortBindings("lpPerDay", 45_000), []);
+
+  db.close();
+});
+
+test("the LP/day list is materialized, keyed without the LP/hour rate, and served by the routes", async () => {
+  clearResponseCaches();
+  const db = seeded();
+  const key = (query: OfferQuery): string => responseCacheKey("/api/offers/top", canonicalOfferQuery(query));
+  assert.equal(key({ sortBy: "lpPerDay" }), "/api/offers/top sortBy=lpPerDay");
+  assert.equal(key({ sortBy: "lpPerDay", lpPerHour: 100 }), "/api/offers/top sortBy=lpPerDay");
+
+  type Row = { offer_name: string; isk_per_lp: number; isk_per_hour: number; sellable_lp_per_day: number };
+  const stored = readMaterializedResponse(db, key({ sortBy: "lpPerDay" }));
+  assert.ok(stored, "the recompute materializes the LP/day list");
+  const storedRows = (JSON.parse(stored.body.toString("utf8")) as { rows: Row[] }).rows;
+  const live = listOfferCalcs(db, { hideSuspicious: true, sortBy: "lpPerDay", lpPerHour: 30_000, runs: 1 });
+  assert.deepEqual(names(storedRows), byLpPerDay);
+  assert.deepEqual(
+    storedRows.map((row) => [row.offer_name, row.isk_per_hour, row.sellable_lp_per_day]),
+    live.map((row) => [row.offer_name, row.isk_per_hour, row.sellable_lp_per_day])
+  );
+
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  await registerCorpRoutes(app, db, createLiveComputeBudget());
+  const list = async (url: string): Promise<Row[]> => {
+    const response = await app.inject(url);
+    assert.equal(response.statusCode, 200, url);
+    return (response.json() as { rows: Row[] }).rows;
+  };
+  // The request parameter is read, and the rate changes isk_per_hour without changing the order.
+  const atDefault = await list("/api/offers/top?sortBy=lpPerDay");
+  const atSlow = await list("/api/offers/top?sortBy=lpPerDay&lpPerHour=100");
+  assert.deepEqual(names(atDefault), byLpPerDay);
+  assert.deepEqual(names(atSlow), byLpPerDay);
+  for (const row of atSlow) assert.equal(row.isk_per_hour, row.isk_per_lp * 100, row.offer_name);
+  for (let index = 1; index < atDefault.length; index += 1) {
+    assert.ok(atDefault[index - 1]!.sellable_lp_per_day >= atDefault[index]!.sellable_lp_per_day, `row ${index + 1}`);
+  }
+  // A name the server does not know is not a sort: the list is the default one.
+  assert.deepEqual(names(await list("/api/offers/top?sortBy=lpPerWeek")), byRatio);
+
+  // The CSV and a corporation's list are ordered the same way.
+  const csvFirstRow = (await app.inject("/api/offers/top.csv?sortBy=lpPerDay")).body.split("\n")[1] ?? "";
+  assert.match(csvFirstRow, /Amulet Gamma/);
+  assert.deepEqual(names(await list(`/api/corp/${CORP}?sortBy=lpPerDay`)), byLpPerDay);
+
+  await app.close();
+  db.close();
+});
+
+test("the CSV export carries ISK/hour at the request's rate and the LP a day, after the columns it had", async () => {
+  clearResponseCaches();
+  const db = seeded();
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+
+  // No cell of this fixture holds a comma, so a line splits on commas.
+  const csv = async (url: string, headers: Record<string, string> = {}) => {
+    const response = await app.inject({ url, headers });
+    const [header = "", ...lines] = response.body.trimEnd().split("\n");
+    const columns = header.split(",");
+    const rows = lines.map((line) => {
+      const cells = line.split(",");
+      assert.equal(cells.length, columns.length, line);
+      return Object.fromEntries(columns.map((column, index) => [column, cells[index] ?? ""])) as Record<string, string>;
+    });
+    return { status: response.statusCode, etag: String(response.headers.etag), body: response.body, columns, rows };
+  };
+  type Row = { offer_name: string; isk_per_hour: number | null; sellable_lp_per_day: number | null };
+  const json = async (url: string): Promise<Row[]> => ((await app.inject(url)).json() as { rows: Row[] }).rows;
+  const cell = (value: number | null): string => (value === null ? "" : String(value));
+
+  // The 17 columns of the export keep their positions; the two new ones follow flags.
+  const atDefault = await csv("/api/offers/top.csv");
+  assert.equal(atDefault.status, 200);
+  assert.deepEqual(atDefault.columns, [
+    "rank",
+    "offer_id",
+    "corp",
+    "stores",
+    "risk_tier",
+    "access_risk_tier",
+    "offer",
+    "lp_cost",
+    "isk_cost",
+    "isk_per_lp",
+    "isk_per_lp_instant",
+    "isk_per_lp_patient",
+    "roi_instant",
+    "avg_daily_volume_28d",
+    "days_to_fill",
+    "cargo_m3",
+    "flags",
+    "isk_per_hour",
+    "sellable_lp_per_day"
+  ]);
+
+  // Each rate's CSV holds the figures of that rate's JSON list, row for row.
+  for (const rate of ["", "lpPerHour=100", "lpPerHour=60000"]) {
+    const exported = await csv(`/api/offers/top.csv?${rate}`);
+    const listed = await json(`/api/offers/top?${rate}`);
+    assert.deepEqual(exported.rows.map((row) => row.offer), byRatio, rate);
+    assert.deepEqual(
+      exported.rows.map((row) => [row.offer, row.isk_per_hour, row.sellable_lp_per_day]),
+      listed.map((row) => [row.offer_name, cell(row.isk_per_hour), cell(row.sellable_lp_per_day)]),
+      rate
+    );
+  }
+  // At 100 LP/hour no market is too small: ISK/LP times 100. At the default the probe is capped
+  // at the 327.4275 LP a day its market takes. The LP a day is the same at every rate.
+  const atSlow = await csv("/api/offers/top.csv?lpPerHour=100");
+  for (const row of atSlow.rows) assert.equal(Number(row.isk_per_hour), Number(row.isk_per_lp) * 100, row.offer);
+  const probe = (rows: Array<Record<string, string>>) => rows.find((row) => row.offer === "Surgical Probe")!;
+  assertClose(Number(probe(atDefault.rows).isk_per_hour), Number(probe(atDefault.rows).isk_per_lp) * 327.4275, "the probe at the default rate");
+  assertClose(Number(probe(atSlow.rows).sellable_lp_per_day), 327.4275, "the probe's LP a day");
+  assert.deepEqual(
+    atSlow.rows.map((row) => row.sellable_lp_per_day),
+    atDefault.rows.map((row) => row.sellable_lp_per_day)
+  );
+
+  // The default-rate export is the materialized body; another rate has its own body and ETag,
+  // and the ETag of one rate does not revalidate the other.
+  const stored = readMaterializedResponse(db, responseCacheKey("/api/offers/top.csv", canonicalOfferQuery({})));
+  assert.ok(stored, "the recompute materializes the CSV");
+  assert.equal(atDefault.body, stored.body.toString("utf8"));
+  assert.notEqual(atSlow.body, atDefault.body);
+  assert.notEqual(atSlow.etag, atDefault.etag);
+  assert.equal((await csv("/api/offers/top.csv?lpPerHour=100", { "if-none-match": atDefault.etag })).status, 200);
+  assert.equal((await csv("/api/offers/top.csv?lpPerHour=100", { "if-none-match": atSlow.etag })).status, 304);
+  assert.equal((await csv("/api/offers/top.csv", { "if-none-match": atDefault.etag })).status, 304);
+  // Naming the default rate is the default request.
+  const named = await csv("/api/offers/top.csv?lpPerHour=30000");
+  assert.equal(named.etag, atDefault.etag);
+  assert.equal(named.body, atDefault.body);
+
+  // A row without volume history has neither figure: two empty cells.
+  const all = await csv("/api/offers/top.csv?hideSuspicious=false");
+  const unlisted = all.rows.find((row) => row.offer === "Unlisted Module");
+  assert.ok(unlisted, "the row without history is in the unfiltered export");
+  assert.equal(unlisted.isk_per_hour, "");
+  assert.equal(unlisted.sellable_lp_per_day, "");
 
   await app.close();
   db.close();

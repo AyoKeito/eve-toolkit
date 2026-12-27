@@ -161,10 +161,11 @@ test("index page exposes concept-faithful above-fold table without movers", () =
   assert.doesNotMatch(html, /data-cell="risk"/);
   assert.doesNotMatch(html, /data-cell="health"/);
   assert.doesNotMatch(html, />Health<\/th>/);
-  assert.match(html, /colspan="13"/);
-  assert.doesNotMatch(html, /colspan="14"/);
+  assert.match(html, /colspan="14"/);
+  assert.doesNotMatch(html, /colspan="13"/);
   assert.doesNotMatch(html, /colspan="15"/);
-  assert.doesNotMatch(appJs, /colspan="14"/);
+  // The script takes every colspan from the columns that are shown.
+  assert.doesNotMatch(appJs, /colspan="\d+"/);
   assert.doesNotMatch(html, /class="[^"]*\bterminal-controls\b/);
   assert.doesNotMatch(html, /class="[^"]*\bterminal-icon\b/);
   assert.doesNotMatch(html, /class="[^"]*\bmenu-icon\b/);
@@ -308,6 +309,10 @@ test("leaderboard table columns expose explanatory hover tooltips", () => {
     [
       "volume",
       "28-day average daily Jita market volume for the primary output item."
+    ],
+    [
+      "lpPerDay",
+      "LP a day whose output the market buys on the active valuation basis, from the 28-day average daily volume. ISK/hr counts at most this much LP."
     ]
   ]);
 
@@ -330,12 +335,40 @@ test("leaderboard shows sold-per-day market volume instead of volume days", () =
   assert.match(mobileCss, /content:\s*attr\(data-label\)/);
 });
 
+test("leaderboard shows the LP a day each offer's market takes, beside Sold/day, and sorts by it", () => {
+  assert.match(sortHeader("lpPerDay"), /<th data-col="lpDay" data-sort="lpPerDay">/);
+  assert.match(sortHeader("lpPerDay"), />LP\/day</);
+  assert.match(html, /<option value="lpPerDay">LP\/day<\/option>/);
+  assert.match(html, /data-cell="lpDay" data-label="LP\/day"/);
+  assert.match(html, /data-column-toggle="lpDay" \/> LP\/day<\/label>/);
+  // A new visitor sees it, right after Sold/day.
+  assert.ok(!defaultHiddenColumns.includes("lpDay"));
+  assert.equal(tableColumnKeys.indexOf("lpDay"), tableColumnKeys.indexOf("supply") + 1);
+
+  // The cell is the figure the server sends, as a whole number like the LP column.
+  assert.match(appJs, /cells\.lpDay\.textContent = isk\(row\.sellable_lp_per_day\);/);
+  assert.match(appJs, /cells\.lpDay\.title = lpPerDayTitle\(row\);/);
+  // Its tooltip names the share of the volume behind it and gives a small seller's part, or says
+  // why the row has no figure (ui-model.js lpPerDayState).
+  assert.match(
+    appJs,
+    /The market takes the output of about \$\{isk\(state\.lpPerDay\)\} LP a day \(\$\{volumeShareText\(row\)\}\)\. \$\{Math\.round\(SMALL_SELLER_SHARE \* 100\)\}% of that is \$\{isk\(state\.smallShare\)\} LP a day\./
+  );
+  assert.match(appJs, /No LP a day: this offer costs no LP\./);
+  assert.match(appJs, /No LP a day: the output has no market volume in the last 28 days\./);
+
+  // The About page has a section for it, with the sort's API name.
+  assert.match(aboutHtml, /<summary>The LP\/day column<\/summary>/);
+  assert.match(aboutHtml, /<code>sortBy=lpPerDay<\/code>/);
+  assert.match(aboutHtml, /The 5% is a rule of thumb/);
+});
+
 test("phone leaderboard cards keep four key metrics and collapse filters by default", () => {
   // card grid: offer + corp header, ISK/LP, ROI, ISK/hr, Sold/day, flags
   assert.match(mobileCss, /grid-template-areas:[\s\S]*"ratio roi"[\s\S]*"rate supply"/);
   // the other numeric columns are desktop-only; without an explicit hide the legacy
   // 1%-width column rule shrinks them to unreadable 12px slivers
-  for (const cellName of ["rank", "lp", "isk", "instant", "patient", "cargo"]) {
+  for (const cellName of ["rank", "lp", "isk", "instant", "patient", "cargo", "lpDay"]) {
     assert.match(mobileCss, new RegExp(`\\.data-row td\\[data-cell="${cellName}"\\]`), cellName);
   }
   // the polish layer's 5-column detail grid must not leak into phones
@@ -367,7 +400,7 @@ test("dense filters and status chips expose explanatory hover tooltips", () => {
   }
 });
 
-test("volume filter defaults to showing low-volume rows", () => {
+test("the ranking filters for daily units and LP/day are optional", () => {
   const scopeBlock = htmlBlock(/<section class="filter-group">\s*<label>\s*Search item[\s\S]*?<\/section>/);
   const rankingBlock = htmlBlock(/<section class="filter-group">\s*<h2>Ranking<\/h2>[\s\S]*?<\/section>/);
 
@@ -376,6 +409,9 @@ test("volume filter defaults to showing low-volume rows", () => {
   assert.doesNotMatch(rankingBlock, /id="minVolume"[^>]*value="0"/);
   assert.match(rankingBlock, /class="[^"]*\branking-limits\b/);
   assert.match(rankingBlock, /id="lpPerHour"[\s\S]*id="minVolume"/);
+  assert.match(rankingBlock, /Min LP\/day\s*<input id="minLpPerDay" name="minLpPerDay" type="number" min="0" step="any" placeholder="Any"/);
+  assert.doesNotMatch(rankingBlock, /id="minLpPerDay"[^>]*value=/);
+  assert.match(appJs, /const controls = \[[^\]]*"minLpPerDay"/);
   assert.match(rankingBlock, /<input id="maxM3" name="maxM3" type="number" min="0" step="1" placeholder="Any"/);
   assert.match(rankingBlock, /<input id="lpBudget" name="lpBudget" type="number" min="0" step="1000" placeholder="Any"/);
   assert.match(rankingBlock, /<input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any"/);
@@ -933,6 +969,7 @@ test("the filter panel keeps four controls in view and folds the rest behind Adv
     "iskBudget",
     "lpPerHour",
     "minVolume",
+    "minLpPerDay",
     "jita44Only",
     "hideSuspicious",
     "hideVanity",
@@ -962,7 +999,7 @@ test("the filter panel keeps four controls in view and folds the rest behind Adv
   assert.match(appJs, /details\.open = readSetting\(advancedFiltersOpenKey\) === "1";/);
 });
 
-test("the table shows nine columns to a new visitor and the Columns menu offers the rest", () => {
+test("the table shows ten columns to a new visitor and the Columns menu offers the rest", () => {
   // A header and its body cells carry the same key, in table order.
   const headerKeys = [...htmlBlock(/<thead>[\s\S]*?<\/thead>/).matchAll(/<th data-col="([^"]+)"/g)].map((match) => match[1]);
   const cellKeys = [...htmlBlock(/<template id="rowTemplate">[\s\S]*?<\/template>/).matchAll(/<td data-cell="([^"]+)"/g)].map((match) => match[1]);

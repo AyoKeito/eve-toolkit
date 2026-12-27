@@ -318,7 +318,7 @@ function cachedCandidates(
     clauses.push("COALESCE(calc.cargo_m3, 0)<=?");
     params.push(query.maxM3);
   }
-  // The next two mirror rowMatchesQuery (still the authoritative check) from the persisted
+  // These filters mirror rowMatchesQuery (still the authoritative check) from the persisted
   // columns, so a selective filter does not page the whole catalog through calculateOffer.
   if (hideVanity) {
     clauses.push("calc.is_vanity=0");
@@ -329,6 +329,12 @@ function cachedCandidates(
   if (query.minVolume !== undefined && query.minVolume > 0) {
     clauses.push("COALESCE(calc.avg_daily_volume_28d, 0)>=?");
     params.push(query.minVolume);
+  }
+  const basis = valuationBasis(query);
+  if (query.minLpPerDay !== undefined && query.minLpPerDay > 0) {
+    // Use the LP/day column's value whatever the sort. NULL fails a positive minimum.
+    clauses.push(`(${sortExpr("lpPerDay", basis)})>=?`);
+    params.push(query.minLpPerDay);
   }
   if ((query.bpc ?? "none") === "manufacture") {
     // Blueprints-only manufacturer mode — scan only manufacture rows so the
@@ -346,7 +352,6 @@ function cachedCandidates(
     params.push(`{offer_name product_names} : ${fts}`);
   }
 
-  const basis = valuationBasis(query);
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   return prepareCached(db, `
     SELECT calc.offer_id, (${sortExpr(sortBy, basis)}) AS sort_value, calc.isk_per_lp_instant AS tie_value
@@ -414,6 +419,8 @@ function rowMatchesQuery(
   if (corpNeedle && !row.corp_name.toLowerCase().includes(corpNeedle)) {
     return false;
   }
+
+  if (query.minLpPerDay !== undefined && (row.sellable_lp_per_day ?? 0) < query.minLpPerDay) return false;
 
   if (query.minVolume !== undefined) {
     const primary = row.sales_targets[0];

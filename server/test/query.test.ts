@@ -98,13 +98,15 @@ test("parseOfferQuery accepts level 5 mission visibility modes", () => {
 test("parseOfferQuery defaults volume filtering off and accepts opt-in guardrails", () => {
   const defaulted = parseOfferQuery({ query: {} } as never);
   const relaxed = parseOfferQuery({
-    query: { minVolume: "100", maxM3: "500", jita44Only: "true", bpc: "all" }
+    query: { minVolume: "100", minLpPerDay: "12500.5", maxM3: "500", jita44Only: "true", bpc: "all" }
   } as never);
 
   assert.equal(defaulted.minVolume, 0);
+  assert.equal(defaulted.minLpPerDay, 0);
   assert.equal(defaulted.maxM3, undefined);
   assert.equal(defaulted.jita44Only, false);
   assert.equal(relaxed.minVolume, 100);
+  assert.equal(relaxed.minLpPerDay, 12_500.5);
   assert.equal(relaxed.maxM3, 500);
   assert.equal(relaxed.jita44Only, true);
   assert.equal(relaxed.bpc, "all");
@@ -260,6 +262,7 @@ test("canonicalOfferQuery clamps each value to the range the calc reads", () => 
   assert.equal(canonicalOfferQuery({ lpBudget: -1 }).lpBudget, 0);
   assert.equal(canonicalOfferQuery({ iskBudget: -5e9 }).iskBudget, 0);
   assert.equal(canonicalOfferQuery({ minVolume: -2 }).minVolume, 0);
+  assert.equal(canonicalOfferQuery({ minLpPerDay: -2 }).minLpPerDay, 0);
   assert.equal(canonicalOfferQuery({ minLp: 0 }).minLp, undefined);
   assert.equal(canonicalOfferQuery({ minLp: 5000 }).minLp, 5000);
   assert.equal(canonicalOfferQuery({ runs: 1 }).runs, undefined);

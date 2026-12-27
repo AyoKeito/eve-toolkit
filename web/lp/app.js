@@ -10,6 +10,7 @@ import {
   initiallyExpandedKey,
   iskPerHourState,
   isNoValue,
+  lpPerDayState,
   matchOwnerSearch,
   offerIskPerLp,
   offerRoi,
@@ -20,12 +21,13 @@ import {
   parseHiddenColumns,
   resolveLinkedOwner,
   resultsSummaryText,
+  SMALL_SELLER_SHARE,
   tableColumnKeys,
   visibleColumnCount
 } from "./ui-model.js";
 import { apiErrorMessage, apiFetch, initializeDiagnostics, responseError } from "./diagnostics.js";
 import { debounce } from "/shared/utils.js";
-import { isk, pctFormat, ratio } from "./format.js";
+import { isk, iskPerLp, pctFormat, ratio } from "./format.js";
 import { renderFlags, riskFlag, vanityFlag } from "./flags.js";
 import { detailBlock } from "./detail-drawer.js";
 import { initializeFloatingScrollbar, initializeFloatingTableHeader, scheduleTableChrome } from "./floating-table.js";
@@ -41,6 +43,7 @@ const controls = [
   "level5Missions",
   "basis",
   "minVolume",
+  "minLpPerDay",
   "sortBy",
   "runs",
   "maxM3",
@@ -192,6 +195,12 @@ function controlDefaultValue(input) {
   return input.dataset.defaultValue ?? input.defaultValue ?? "";
 }
 
+// Inactive minimums should neither count as changed nor follow a shared link.
+function hasCustomValue(input) {
+  if (input.id === "minVolume" || input.id === "minLpPerDay") return input.valueAsNumber > 0;
+  return input.value !== "" && input.value !== controlDefaultValue(input);
+}
+
 // A display choice remembered in this browser: the Advanced fold and the Columns menu. A
 // browser that blocks site storage throws on any localStorage access; the choice then lasts
 // for this page view only.
@@ -237,7 +246,7 @@ function advancedChangedCount() {
       if (effectiveLpPerHour(input.value) !== DEFAULT_LP_PER_HOUR) changed += 1;
     } else if (id === "sortBy") {
       if (input.value !== "iskPerLp") changed += 1;
-    } else if (input.value !== "" && input.value !== controlDefaultValue(input)) {
+    } else if (hasCustomValue(input)) {
       changed += 1;
     }
   }
@@ -619,7 +628,7 @@ function buildParams() {
       if (rate !== DEFAULT_LP_PER_HOUR) params.set(id, String(rate));
       continue;
     }
-    if (input.value !== "" && input.value !== controlDefaultValue(input)) params.set(id, input.value);
+    if (hasCustomValue(input)) params.set(id, input.value);
   }
   params.set("n", String(rowLimit));
   return params;
@@ -686,8 +695,31 @@ function setText(id, value) {
 // Both ISK/LP values of a row, as the tooltip of its ISK/LP cell: the Buy and Sell columns
 // are hidden until the visitor asks for them in the Columns menu.
 function iskPerLpTitle(row) {
-  const part = (label, value) => `${label}: ${isNoValue(value) ? "no value" : `${ratio(value)} ISK/LP`}`;
+  const part = (label, value) => `${label}: ${isNoValue(value) ? "no value" : `${iskPerLp(value)} ISK/LP`}`;
   return `${part("As a sell order", row.isk_per_lp_patient)}. ${part("Into buy orders", row.isk_per_lp_instant)}.`;
+}
+
+// The share of the daily volume behind a row's LP a day (sellable_lp_per_day), in words.
+// sellable_volume_share is the share the row's way of selling can take. It comes from a measured
+// sell-order share when the row has one, and is half otherwise.
+function volumeShareText(row) {
+  return isNoValue(row.sell_order_share) || isNoValue(row.sellable_volume_share)
+    ? "assumed half of the 28-day daily volume"
+    : `${Math.round(row.sellable_volume_share * 100)}% of the 28-day daily volume, measured from trade prices`;
+}
+
+// The tooltip of a row's LP/day cell, by its lpPerDayState: the share of the volume behind the
+// figure and what a small seller's part of it comes to, or why the row has no figure.
+function lpPerDayTitle(row) {
+  const state = lpPerDayState(row);
+  switch (state.kind) {
+    case "noLp":
+      return "No LP a day: this offer costs no LP.";
+    case "noVolume":
+      return "No LP a day: the output has no market volume in the last 28 days.";
+    default:
+      return `The market takes the output of about ${isk(state.lpPerDay)} LP a day (${volumeShareText(row)}). ${Math.round(SMALL_SELLER_SHARE * 100)}% of that is ${isk(state.smallShare)} LP a day.`;
+  }
 }
 
 // The tooltip of a row's ISK/hr cell, by its iskPerHourState. A capped cell needs one: it shows
@@ -699,12 +731,7 @@ function iskPerHourTitle(row, state, lpPerHour) {
     case "noVolume":
       return "No hourly rate: the output has no market volume in the last 28 days.";
     case "capped": {
-      // sellable_volume_share is the share of the volume the row's way of selling can take. It
-      // comes from a measured sell-order share when the row has one, and is half otherwise.
-      const share =
-        isNoValue(row.sell_order_share) || isNoValue(row.sellable_volume_share)
-          ? "assumed half of the 28-day daily volume"
-          : `${Math.round(row.sellable_volume_share * 100)}% of the 28-day daily volume, measured from trade prices`;
+      const share = volumeShareText(row);
       return `Capped by sales. The market takes the output of about ${isk(row.sellable_lp_per_day)} LP a day (${share}), less than one hour at ${isk(lpPerHour)} LP/hour. This is what that day of sales pays.`;
     }
     default:
@@ -771,10 +798,10 @@ function renderRows(rows) {
     cells.offer.replaceChildren(cellText(row.offer_name));
     cells.lp.textContent = isk(row.lp_cost);
     cells.isk.textContent = isk(row.isk_cost);
-    cells.iskPerLp.textContent = ratio(offerIskPerLp(row, $("basis")?.value));
+    cells.iskPerLp.textContent = iskPerLp(offerIskPerLp(row, $("basis")?.value));
     cells.iskPerLp.title = iskPerLpTitle(row);
-    cells.instant.textContent = ratio(row.isk_per_lp_instant);
-    cells.patient.textContent = ratio(row.isk_per_lp_patient);
+    cells.instant.textContent = iskPerLp(row.isk_per_lp_instant);
+    cells.patient.textContent = iskPerLp(row.isk_per_lp_patient);
     const roiValue = offerRoi(row, $("basis")?.value);
     cells.roi.textContent = isNoValue(roiValue) ? "-" : pctFormat.format(roiValue);
     const hourState = iskPerHourState(row, lpPerHour);
@@ -788,6 +815,8 @@ function renderRows(rows) {
     }
     cells.cargo.textContent = ratio(row.cargo_m3);
     cells.supply.textContent = formatDailyVolume(row.avg_daily_volume_28d);
+    cells.lpDay.textContent = isk(row.sellable_lp_per_day);
+    cells.lpDay.title = lpPerDayTitle(row);
     cells.flags.append(renderFlags(row.flags, cargoFlag(row), vanityFlag(row), riskFlag(row.access_risk_tier)));
     dataRow.title = "Click to expand offer details.";
 

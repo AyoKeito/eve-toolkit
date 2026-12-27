@@ -199,6 +199,7 @@
               <option value="roi">ROI</option>
               <option value="iskPerHour">ISK/hr</option>
               <option value="volume">Sold/day</option>
+              <option value="lpPerDay">LP/day</option>
             </select>
           </label>
           <div class="grid-two ranking-limits">
@@ -221,14 +222,18 @@
               <input id="iskBudget" name="iskBudget" type="number" min="0" step="1000000" placeholder="Any" title="Optional ISK cap: each row uses the most runs (up to 10,000) whose full capital, priced by walking the order books, fits. Rows with an input nobody sells are left out. A run count whose buy-order sale, required input or build material needs more than the saved top 50 orders gets the Insufficient depth flag, and Hide suspicious then hides the row, so a large budget shortens the list. A sell-order listing is valued at the cheapest ask and never gets that flag." />
             </label>
           </div>
+          <label>
+            LP/hour
+            <input id="lpPerHour" name="lpPerHour" type="number" min="1000" step="1000" value="30000" placeholder="30000" title="Calculate ISK/hr from the active valuation basis and your LP earning rate. A blank, zero or negative rate uses the 30000 default." />
+          </label>
           <div class="grid-two ranking-limits">
-            <label>
-              LP/hour
-              <input id="lpPerHour" name="lpPerHour" type="number" min="1000" step="1000" value="30000" placeholder="30000" title="Calculate ISK/hr from the active valuation basis and your LP earning rate. A blank, zero or negative rate uses the 30000 default." />
-            </label>
             <label>
               Min sold 28d
               <input id="minVolume" name="minVolume" type="number" min="0" step="10" placeholder="Any" title="Hide rows below this 28-day average daily market volume." />
+            </label>
+            <label>
+              Min LP/day
+              <input id="minLpPerDay" name="minLpPerDay" type="number" min="0" step="any" placeholder="Any" title="Hide offers below this LP/day estimate for the selected valuation. A positive minimum also hides offers without an estimate." />
             </label>
           </div>
         </section>
@@ -354,6 +359,7 @@
                 <label class="column-toggle"><input type="checkbox" data-column-toggle="iskHour" /> ISK/hr</label>
                 <label class="column-toggle"><input type="checkbox" data-column-toggle="cargo" /> m3</label>
                 <label class="column-toggle"><input type="checkbox" data-column-toggle="supply" /> Sold/day</label>
+                <label class="column-toggle"><input type="checkbox" data-column-toggle="lpDay" /> LP/day</label>
                 <label class="column-toggle"><input type="checkbox" data-column-toggle="flags" /> Flags</label>
               </div>
               <div class="column-menu-actions">
@@ -381,6 +387,7 @@
                 <th data-col="iskHour" data-sort="iskPerHour" class="isk-hour"><button class="sort-header" type="button" title="ISK per hour at your LP/hour on the active valuation basis. A row counts at most what its market takes in a day.">ISK/hr<span class="sort-indicator"></span></button></th>
                 <th data-col="cargo" class="volume-header" title="Packaged cargo volume for the products.">m3</th>
                 <th data-col="supply" data-sort="volume"><button class="sort-header" type="button" title="28-day average daily Jita market volume for the primary output item.">Sold/day<span class="sort-indicator"></span></button></th>
+                <th data-col="lpDay" data-sort="lpPerDay"><button class="sort-header" type="button" title="LP a day whose output the market buys on the active valuation basis, from the 28-day average daily volume. ISK/hr counts at most this much LP.">LP/day<span class="sort-indicator"></span></button></th>
                 <th data-col="flags" class="flags-header" title="Liquidity, price-quality, cargo-volume, access-risk, vanity, and stale-data warnings.">Flags</th>
               </tr>
             </thead>
@@ -404,10 +411,11 @@
         <td data-cell="iskHour" data-label="ISK/hr" class="isk-hour value-instant"></td>
         <td data-cell="cargo" data-label="m3" class="value-volume"></td>
         <td data-cell="supply" data-label="Sold/day" class="value-supply"></td>
+        <td data-cell="lpDay" data-label="LP/day" class="value-supply"></td>
         <td data-cell="flags" data-label="Flags"></td>
       </tr>
       <tr class="detail-row">
-        <td colspan="13"><div class="detail"></div></td>
+        <td colspan="14"><div class="detail"></div></td>
       </tr>
     </template>
 

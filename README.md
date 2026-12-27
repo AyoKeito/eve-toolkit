@@ -468,6 +468,9 @@ lock when another connection holds it.
   (`canonicalOfferQuery` in `server/src/api/query.ts` lists the rules). Uncached computations
   are charged to the client by the time they take: 10 s a minute per client (an IPv6 client per
   /64). Past that the answer is `429 live_compute_rate_limited` with `Retry-After`.
+  A positive `minLpPerDay` keeps offers whose `sellable_lp_per_day` at the selected valuation is
+  at least that amount. Rows without an estimate are excluded. This filter works independently
+  of `minVolume` (units per day) and the sort order. Both minimums default to zero (off).
   Three parameters pick an owner, and only one applies: `corp=<corp_id>` beats
   `faction=<faction_id>`, which beats the name search `corpSearch`; the others are dropped from
   the cache key. `faction` lists the offers of every corporation in that faction that
@@ -489,7 +492,9 @@ lock when another connection holds it.
   parameter such as `acc=5`; they group 1,806 store rows from all 49 Caldari State corporations,
   up to 49 in one row. With `showDuplicateStores=true` they took 9 ms and 82 ms and held 13
   distinct offers.
-- `GET /api/offers/top.csv`: the same result as CSV.
+- `GET /api/offers/top.csv`: the same result as CSV. Its last two columns are `isk_per_hour`, at the
+  request's `lpPerHour` (30000 when none is given), and `sellable_lp_per_day`. Both are empty for a
+  row without 28-day market volume, and `isk_per_hour` also for a contract-priced row.
 - `GET /api/offers/:id`: a full calculation breakdown.
 - `GET /api/corps`: corporation picker options: `rows`, one per listed corporation, and
   `factions`, one per faction with at least one listed corporation (`faction_id`, `name`,

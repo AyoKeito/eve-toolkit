@@ -19,6 +19,7 @@ export type SortBy =
   | "patient"
   | "roi"
   | "iskPerHour"
+  | "lpPerDay"
   | "volume"
   | "daysOfSupply";
 export type SortDir = "asc" | "desc";
@@ -34,6 +35,7 @@ export interface OfferQuery extends Partial<FeeParams> {
   minLp?: number;
   maxRiskTier?: RiskTier;
   minVolume?: number;
+  minLpPerDay?: number;
   maxM3?: number;
   jita44Only?: boolean;
   hideSuspicious?: boolean;

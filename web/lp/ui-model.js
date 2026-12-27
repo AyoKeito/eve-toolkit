@@ -48,6 +48,22 @@ export function offerRoi(row, basisValue = "best") {
   return values.length ? Math.max(...values) : null;
 }
 
+// The part of a market's daily LP the LP/day tooltip quotes beside the full figure: what a
+// seller who makes one sale in twenty converts. A rule of thumb, not a measurement.
+export const SMALL_SELLER_SHARE = 0.05;
+
+// What the LP/day cell of a row shows. The server computes the figure (sellableLpPerDay in
+// server/src/calc/offer-types.ts, sent as sellable_lp_per_day); this names its three cases.
+//   "value":    the row's side of the market takes the output of `lpPerDay` LP a day, and
+//               `smallShare` is SMALL_SELLER_SHARE of it.
+//   "noLp":     the offer costs no LP, so no amount of LP buys its output.
+//   "noVolume": the primary output has no 28-day market volume.
+export function lpPerDayState(row) {
+  const lpPerDay = finiteNumber(row?.sellable_lp_per_day);
+  if (lpPerDay !== null) return { kind: "value", lpPerDay, smallShare: lpPerDay * SMALL_SELLER_SHARE };
+  return { kind: row?.lp_cost > 0 ? "noVolume" : "noLp", lpPerDay: null, smallShare: null };
+}
+
 // Must equal DEFAULT_LP_PER_HOUR in server/src/calc/offer-types.ts and the lpPerHour
 // input's value in index.html.
 export const DEFAULT_LP_PER_HOUR = 30000;
@@ -485,7 +501,7 @@ export function initiallyExpandedKey(rows, userKey) {
 
 // The leaderboard's columns in table order: the data-cell of a body cell and the data-col of
 // its header (index.html).
-export const tableColumnKeys = ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "flags"];
+export const tableColumnKeys = ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "lpDay", "flags"];
 
 // Rank, offer and corporation say which row it is and always show. The Columns menu offers
 // the rest.

@@ -1040,20 +1040,20 @@ td:nth-child(3) {
   width: 220px;
 }
 
-th:nth-child(n + 4):nth-child(-n + 12),
-td:nth-child(n + 4):nth-child(-n + 12) {
+th:nth-child(n + 4):nth-child(-n + 13),
+td:nth-child(n + 4):nth-child(-n + 13) {
   width: 1%;
   padding-inline: 6px;
   text-align: right;
   white-space: nowrap;
 }
 
-th:nth-child(13),
-td:nth-child(13) {
+th:nth-child(14),
+td:nth-child(14) {
   width: 164px;
 }
 
-td:nth-child(13) {
+td:nth-child(14) {
   white-space: normal;
   overflow: visible;
 }
@@ -1071,6 +1071,7 @@ td:nth-child(13) {
   [data-hidden-cols~="iskHour"] :is(th[data-col="iskHour"], td[data-cell="iskHour"]),
   [data-hidden-cols~="cargo"] :is(th[data-col="cargo"], td[data-cell="cargo"]),
   [data-hidden-cols~="supply"] :is(th[data-col="supply"], td[data-cell="supply"]),
+  [data-hidden-cols~="lpDay"] :is(th[data-col="lpDay"], td[data-cell="lpDay"]),
   [data-hidden-cols~="flags"] :is(th[data-col="flags"], td[data-cell="flags"]) {
     display: none;
   }

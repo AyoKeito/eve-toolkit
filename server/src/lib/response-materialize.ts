@@ -91,6 +91,7 @@ export function normalizeOfferQuery(query: OfferQuery): Record<string, string | 
   if (query.minLp !== undefined) out.minLp = query.minLp;
   if (query.maxRiskTier !== undefined && query.maxRiskTier !== "NULLSEC") out.maxRiskTier = query.maxRiskTier;
   if (query.minVolume !== undefined && query.minVolume !== 0) out.minVolume = query.minVolume;
+  if (query.minLpPerDay !== undefined && query.minLpPerDay > 0) out.minLpPerDay = query.minLpPerDay;
   if (query.maxM3 !== undefined) out.maxM3 = query.maxM3;
   if (query.jita44Only) out.jita44Only = true;
   if (query.hideSuspicious === false) out.hideSuspicious = false;
@@ -182,7 +183,11 @@ export function offerRowsToCsv(rows: OfferSummary[]): string {
     "avg_daily_volume_28d",
     "days_to_fill",
     "cargo_m3",
-    "flags"
+    "flags",
+    // Added after flags so every earlier column keeps its position: a spreadsheet that reads
+    // the export by column letter still reads the same figures.
+    "isk_per_hour",
+    "sellable_lp_per_day"
   ];
   return `${[
     headers.join(","),
@@ -204,7 +209,9 @@ export function offerRowsToCsv(rows: OfferSummary[]): string {
         row.avg_daily_volume_28d,
         row.days_to_fill,
         row.cargo_m3,
-        row.flags.map((flag) => flag.code).join("|")
+        row.flags.map((flag) => flag.code).join("|"),
+        row.isk_per_hour,
+        row.sellable_lp_per_day
       ]
         .map(csvCell)
         .join(",")
@@ -326,7 +333,7 @@ function uniqueStoreOptions(options: StoreOptionRow[]): StoreOptionRow[] {
 
 /** Sorts whose default-view first page (n=100) is materialized on every recompute. The hot price
  * tier is ranked from these lists (calc/hot-tier.ts). */
-export const materializedSorts100: readonly SortBy[] = ["iskPerLp", "instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume"];
+export const materializedSorts100: readonly SortBy[] = ["iskPerLp", "instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume", "lpPerDay"];
 /** Sorts also materialized at n=200 and n=500. */
 export const materializedSortsDeep: readonly SortBy[] = ["iskPerLp", "instant", "patient", "volume"];
 

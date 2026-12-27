@@ -193,6 +193,7 @@ test("canonical offer cache key drops defaults and lpPerHour", () => {
     n: 100,
     basis: "best",
     minVolume: 0,
+    minLpPerDay: 0,
     hideSuspicious: true,
     hideVanity: true,
     hideNoSecurity: true,
@@ -215,6 +216,7 @@ test("canonical offer cache key drops defaults and lpPerHour", () => {
   });
 
   assert.equal(explicit, bare);
+  assert.equal(responseCacheKey("/api/offers/top", { minLpPerDay: 5000 }), "/api/offers/top minLpPerDay=5000");
   assert.equal(custom, "/api/offers/top bpc=all&hideNoSecurity=false&hideSuspicious=false&hideVanity=false&maxM3=500&minVolume=100&n=200&sortBy=patient");
 });
 
@@ -489,9 +491,11 @@ test("materializeCanonicalResponses writes hot sort variants for default filters
 
   materializeCanonicalResponses(db, generation);
   const keys = db.prepare("SELECT cache_key FROM response_cache ORDER BY cache_key").pluck().all() as string[];
-  for (const sortBy of ["instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume"]) {
+  for (const sortBy of ["instant", "patient", "lp", "isk", "roi", "iskPerHour", "volume", "lpPerDay"]) {
     assert.ok(keys.includes(`/api/offers/top sortBy=${sortBy}`), sortBy);
   }
+  // The LP/day list is a first page only: the page asks for 100 rows and nothing else sorts by it.
+  assert.ok(!keys.some((key) => /n=\d+&sortBy=lpPerDay/.test(key)));
   for (const sortBy of ["instant", "patient", "volume"]) {
     assert.ok(keys.includes(`/api/offers/top n=200&sortBy=${sortBy}`), sortBy);
     assert.ok(keys.includes(`/api/offers/top n=500&sortBy=${sortBy}`), sortBy);
@@ -1226,7 +1230,6 @@ test("v17 bodies that give either side half of the volume are not served after t
     assert.equal(readMaterializedResponse(db, key), null);
   }
   assert.doesNotMatch(computeGenerationEtag(generation), /-v17"$/);
-  assert.match(computeGenerationEtag(generation), /-v18"$/);
 
   // A browser revalidating a v17 list with its list ETag gets the new body, not a 304.
   const app = Fastify();
@@ -1242,6 +1245,106 @@ test("v17 bodies that give either side half of the volume are not served after t
   }
 
   await app.close();
+  db.close();
+});
+
+test("v18 CSV bodies without the ISK/hour and LP/day columns are not served after the deploy, and their ETags do not revalidate", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  const generation = bumpComputeGeneration(db);
+  // What the last v18 compute materialized for the export: 17 columns, flags last.
+  const v18Etag = `W/"gen-${generation}-v18"`;
+  const v18Header =
+    "rank,offer_id,corp,stores,risk_tier,access_risk_tier,offer,lp_cost,isk_cost,isk_per_lp,isk_per_lp_instant,isk_per_lp_patient,roi_instant,avg_daily_volume_28d,days_to_fill,cargo_m3,flags";
+  const key = responseCacheKey("/api/offers/top.csv", canonicalOfferQuery({}));
+  db.prepare(`
+    INSERT INTO response_cache(cache_key, generation, content_type, body, body_brotli, etag, computed_at)
+    VALUES (?, ?, 'text/csv; charset=utf-8', ?, NULL, ?, 'now')
+  `).run(
+    key,
+    generation,
+    Buffer.from(`${v18Header}\n1,1000035000001,Caldari Navy,1,HIGHSEC,HIGHSEC,Surgical Warp Disrupt Probe,150,50000,35426.33,,35426.33,10.6,436.57,1.93,100,\n`),
+    v18Etag
+  );
+  assert.equal(readMaterializedResponse(db, key), null);
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v18"$/);
+
+  // A browser revalidating the v18 export gets the new one: the old columns, then the two new.
+  // A v18 CSV ETag was made from the key alone; a v19 one also carries the LP/hour rate.
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  const csvEtag = responseEtag(generation, offerListEtagInput(key, {}));
+  const v18CsvEtag = responseEtag(generation, key).replace(/-v\d+-/, "-v18-");
+  assert.notEqual(v18CsvEtag, csvEtag);
+  const response = await app.inject({ url: "/api/offers/top.csv", headers: { "if-none-match": v18CsvEtag } });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.etag, csvEtag);
+  assert.equal(response.body, `${v18Header},isk_per_hour,sellable_lp_per_day\n`);
+
+  await app.close();
+  db.close();
+});
+
+test("minimum LP/day ignores v19 cached lists and separates filtered JSON and CSV from the defaults", async () => {
+  clearResponseCaches();
+  const db = new Database(":memory:");
+  migrate(db);
+  seedDetailOffer(db);
+  db.prepare("INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days) VALUES (15681, 100, 3000000, 28)").run();
+  recomputeAndPersist(db);
+  const generation = currentComputeGeneration(db);
+  const key = responseCacheKey("/api/offers/top", {});
+  assert.ok(readMaterializedResponse(db, key));
+  db.prepare("UPDATE response_cache SET etag=? WHERE cache_key=?").run(`W/"gen-${generation}-v19"`, key);
+  assert.equal(readMaterializedResponse(db, key), null);
+  assert.match(computeGenerationEtag(generation), /-v20"$/);
+
+  const app = Fastify();
+  await registerOfferRoutes(app, db, createLiveComputeBudget());
+  for (const url of ["/api/offers/top", "/api/offers/top.csv"]) {
+    const all = await app.inject(url);
+    assert.match(all.body, /Federation Navy Stasis Webifier/);
+    assert.equal((await app.inject(`${url}?minLpPerDay=0`)).headers.etag, all.headers.etag);
+    const included = await app.inject(`${url}?minLpPerDay=50000`);
+    assert.match(included.body, /Federation Navy Stasis Webifier/);
+    const excluded = await app.inject({
+      url: `${url}?minLpPerDay=50000.1`,
+      headers: { "if-none-match": String(included.headers.etag) }
+    });
+    assert.equal(excluded.statusCode, 200);
+    assert.doesNotMatch(excluded.body, /Federation Navy Stasis Webifier/);
+  }
+  await app.close();
+  db.close();
+});
+
+test("the LP/day minimum follows valuation before limiting cached and live lists", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedDetailOffer(db);
+  // A webifier at 1,000 LP per unit trades 75,000 LP/day on sell orders and 25,000 on buy orders.
+  // The five-pack costs 2,000 LP per unit. Its unpriced input leaves no ratio, so the LP/day
+  // column uses the sell-order share on every basis. The last offer has no volume history.
+  db.exec(`
+    INSERT INTO history(type_id, avg_daily_volume_28d, days, sell_order_share_28d, sell_share_days)
+    VALUES (15681, 100, 28, 0.75, 28);
+    INSERT INTO types(type_id, name) VALUES (20, 'Unpriced input'), (30, 'No history');
+    INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json)
+    VALUES (2, 1000120, 10000, 0, 'now', '{}'), (3, 1000120, 5000, 0, 'now', '{}');
+    INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (2, 15681, 5), (3, 30, 1);
+    INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (2, 20, 1);
+  `);
+  recomputeAndPersist(db);
+  for (const path of [{}, { runs: 1 }]) {
+    const list = (query: OfferQuery) => listOfferCalcs(db, { ...path, hideSuspicious: false, lpPerHour: 100, ...query });
+    assert.equal(list({ minLpPerDay: 0 }).length, 3);
+    assert.equal(list({ minLpPerDay: 1 }).length, 2);
+    assert.equal(list({ minLpPerDay: 75_000, basis: "patientSell" }).length, 2);
+    assert.deepEqual(list({ minLpPerDay: 75_000, basis: "instantSell" }).map((row) => row.offer_id), [2]);
+    assert.deepEqual(list({ minLpPerDay: 150_000, n: 1 }).map((row) => row.offer_id), [2]);
+    assert.equal(list({ minLpPerDay: 75_000, minVolume: 101 }).length, 0);
+  }
   db.close();
 });
 
@@ -1433,16 +1536,25 @@ test("CSV export keeps negative numbers numeric while still guarding formulas", 
     avg_daily_volume_28d: 32.3928571428571,
     days_to_fill: null,
     cargo_m3: 1,
-    flags: [{ code: "LOW_VOLUME", severity: "warn" }]
+    flags: [{ code: "LOW_VOLUME", severity: "warn" }],
+    isk_per_hour: -25308965.5,
+    sellable_lp_per_day: 327.4275
   } as unknown as OfferSummary;
   const second = { ...row, rank: 2, corp_name: "+Formula Corp", offer_name: "@SUM(A1)", roi_instant: -12 } as OfferSummary;
 
   const lines = offerRowsToCsv([row, second]).split("\n");
   assert.equal(
     lines[1],
-    `1,1000035004167,"'-1+1",1,HIGHSEC,HIGHSEC,"'=HYPERLINK(""http://example.test"")",1500,1500000,-843.632183908046,-883.471264367816,-1.5e+21,-0.53,32.3928571428571,,1,LOW_VOLUME`
+    `1,1000035004167,"'-1+1",1,HIGHSEC,HIGHSEC,"'=HYPERLINK(""http://example.test"")",1500,1500000,-843.632183908046,-883.471264367816,-1.5e+21,-0.53,32.3928571428571,,1,LOW_VOLUME,-25308965.5,327.4275`
   );
   assert.match(lines[2], /^2,1000035004167,"'\+Formula Corp",1,HIGHSEC,HIGHSEC,"'@SUM\(A1\)",.*,-12,/);
+  // A row without an hourly rate or a volume history leaves both new cells empty.
+  const blank = { ...row, isk_per_hour: null, sellable_lp_per_day: null } as OfferSummary;
+  assert.match(offerRowsToCsv([blank]).split("\n")[1] ?? "", /,LOW_VOLUME,,$/);
+  assert.equal(
+    lines[0],
+    "rank,offer_id,corp,stores,risk_tier,access_risk_tier,offer,lp_cost,isk_cost,isk_per_lp,isk_per_lp_instant,isk_per_lp_patient,roi_instant,avg_daily_volume_28d,days_to_fill,cargo_m3,flags,isk_per_hour,sellable_lp_per_day"
+  );
 });
 
 test("server gates proxy trust and host binding behind environment variables", () => {

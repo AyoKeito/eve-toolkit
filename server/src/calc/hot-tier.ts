@@ -12,8 +12,8 @@ export const hotTierTypeBudget = 500;
  * The list size the hot tier covers. The leaderboard page always asks for n=100
  * (web/lp/app.js buildParams), so the first 100 rows of each materialized sort are the rows
  * users see. The deeper n=200/n=500 lists are API-only and stay on the hourly cold tier.
- * Measured on a production copy (2026-12-03): the market types behind the eight n=100 lists
- * are 426 distinct types.
+ * Measured on a production copy (2026-12-08): the market types behind the nine n=100 lists
+ * are 485 distinct types, 448 without the LP/day list.
  */
 export const hotTierListSize = 100;
 

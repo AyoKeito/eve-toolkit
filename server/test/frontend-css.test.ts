@@ -189,9 +189,10 @@ test("desktop CSS removes the risk column and keeps flags readable", () => {
   assert.match(style, /table\s*\{[\s\S]*table-layout:\s*auto/);
   assert.match(style, /table\s*\{[\s\S]*width:\s*max-content[\s\S]*min-width:\s*100%/);
   assert.doesNotMatch(style, /table\s*\{[\s\S]*min-width:\s*1546px/);
-  assert.equal(columnWidth(13), 164);
+  assert.equal(columnWidth(14), 164);
   assert.doesNotMatch(style, /\.risk-cell\s*\{/);
-  assert.doesNotMatch(style, /th:nth-child\(14\),\s*td:nth-child\(14\)/);
+  assert.doesNotMatch(style, /th:nth-child\(13\),\s*td:nth-child\(13\)/);
+  assert.doesNotMatch(style, /th:nth-child\(15\),\s*td:nth-child\(15\)/);
 });
 
 test("desktop CSS provides pinned horizontal scroll and sticky row identity columns", () => {
@@ -287,13 +288,13 @@ test("desktop CSS sizes numeric leaderboard columns by intrinsic content", () =>
   assert.equal(columnWidth(1), 44);
   assert.equal(columnWidth(2), 300);
   assert.equal(columnWidth(3), 220);
-  assert.equal(columnWidth(13), 164);
+  assert.equal(columnWidth(14), 164);
   assert.match(
     style,
-    /th:nth-child\(n \+ 4\):nth-child\(-n \+ 12\),\s*td:nth-child\(n \+ 4\):nth-child\(-n \+ 12\)\s*\{[\s\S]*width:\s*1%[\s\S]*white-space:\s*nowrap/
+    /th:nth-child\(n \+ 4\):nth-child\(-n \+ 13\),\s*td:nth-child\(n \+ 4\):nth-child\(-n \+ 13\)\s*\{[\s\S]*width:\s*1%[\s\S]*white-space:\s*nowrap/
   );
 
-  for (let column = 4; column <= 12; column += 1) {
+  for (let column = 4; column <= 13; column += 1) {
     assert.doesNotMatch(
       style,
       new RegExp(`th:nth-child\\(${column}\\),\\s*td:nth-child\\(${column}\\)\\s*\\{[\\s\\S]*?width:\\s*\\d+px`),
@@ -305,7 +306,7 @@ test("desktop CSS sizes numeric leaderboard columns by intrinsic content", () =>
 test("desktop CSS keeps compact numeric columns from wrapping", () => {
   assert.match(
     style,
-    /th:nth-child\(n \+ 4\):nth-child\(-n \+ 12\),\s*td:nth-child\(n \+ 4\):nth-child\(-n \+ 12\)\s*\{[\s\S]*padding-inline:\s*6px[\s\S]*text-align:\s*right[\s\S]*white-space:\s*nowrap/
+    /th:nth-child\(n \+ 4\):nth-child\(-n \+ 13\),\s*td:nth-child\(n \+ 4\):nth-child\(-n \+ 13\)\s*\{[\s\S]*padding-inline:\s*6px[\s\S]*text-align:\s*right[\s\S]*white-space:\s*nowrap/
   );
   assert.doesNotMatch(style, /th:nth-child\(12\),\s*td:nth-child\(12\)\s*\{[\s\S]*width:\s*96px/);
 });
@@ -450,7 +451,7 @@ test("flag chips wrap in dense leaderboard rows instead of clipping", () => {
 test("desktop CSS includes non-shifting skeleton rows for loading state", () => {
   assert.match(style, /\.skeleton-row\s+td\s*\{/);
   assert.match(style, /\.skeleton-bar\s*\{/);
-  assert.equal(columnWidth(13), 164);
+  assert.equal(columnWidth(14), 164);
 });
 
 test("desktop CSS keeps cached rows visible while marking refresh state", () => {

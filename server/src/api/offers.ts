@@ -115,15 +115,19 @@ export async function registerOfferRoutes(app: FastifyInstance, db: Db, liveComp
     const key = responseCacheKey("/api/offers/top.csv", query);
     const contentDisposition = "attachment; filename=lp-offers.csv";
     const generation = currentComputeGeneration(db);
-    // CSV has no lpPerHour rewrite, so the query-shape key fully determines the body (the key
-    // carries the rate under the ISK/hour sort, the one order that reads it).
-    const etag = responseEtag(generation, key);
+    // The isk_per_hour column is priced at the request's LP/hour rate, and a CSV body is not
+    // rewritten per request like a JSON one (sendCachedResponse). So the rate is part of what
+    // names the body: it is in the ETag and in the cache key, and the materialized CSV, built
+    // at the default rate, answers a request at that rate only.
+    const rateKey = offerListEtagInput(key, query);
+    const etag = responseEtag(generation, rateKey);
     const notModified = sendNotModifiedIfFresh(request, reply, etag);
     if (notModified) return notModified;
-    const materialized = readMaterializedResponse(db, key);
+    const atDefaultRate = query.lpPerHour === undefined || query.lpPerHour === DEFAULT_LP_PER_HOUR;
+    const materialized = atDefaultRate ? readMaterializedResponse(db, key) : null;
     if (materialized) return sendCachedResponse(request, reply, materialized, { contentDisposition, etag });
 
-    const cacheKey = `${generation}:${key}`;
+    const cacheKey = `${generation}:${rateKey}`;
     const client = requestClientKey(request);
     let snapshot: MarketSnapshot | undefined;
     if (!listResponseCache.has(cacheKey)) {

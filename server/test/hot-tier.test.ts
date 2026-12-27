@@ -46,16 +46,18 @@ test("rankHotTierTypes counts a shared type once, skips types without market ord
 });
 
 test("hot tier budget fits the first page of every materialized sort", () => {
-  // Measured on a production copy (2026-12-03): the market types behind the top 100 rows of the
-  // eight n=100 sorts are 426 distinct types. The budget must hold them.
-  assert.equal(materializedSorts100.length, 8);
+  // Measured on a production copy (2026-12-08): the market types behind the top 100 rows of the
+  // nine n=100 sorts are 485 distinct types (448 before the LP/day sort was added). The budget
+  // must hold them.
+  assert.equal(materializedSorts100.length, 9);
+  assert.equal(new Set(materializedSorts100).size, 9);
   assert.ok(materializedSortsDeep.every((sortBy) => materializedSorts100.includes(sortBy)));
   assert.equal(hotTierListSize, 100);
-  assert.ok(hotTierTypeBudget >= 426);
+  assert.ok(hotTierTypeBudget >= 485);
 });
 
 test("hot tier is ranked from the n=100 lists only, so the deep API-only lists do not take its budget", () => {
-  // What materializeCanonicalResponses reports, in its call order: n=100 for all eight sorts,
+  // What materializeCanonicalResponses reports, in its call order: n=100 for all nine sorts,
   // then n=200 and n=500 for the four deep sorts. Offer 1 heads every first page; offer 2 only
   // appears from row 101 of the deep lists.
   const materialized: MaterializedList[] = [];

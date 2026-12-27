@@ -255,6 +255,11 @@ export const DEFAULT_LP_PER_HOUR: number;
 export function effectiveLpPerHour(value: string | number | null | undefined): number;
 export type IskPerHourState = "contract" | "noVolume" | "none" | "capped" | "full";
 export function iskPerHourState(row: OfferRow | null | undefined, lpPerHour: number): IskPerHourState;
+export const SMALL_SELLER_SHARE: number;
+export type LpPerDayState =
+  | { kind: "value"; lpPerDay: number; smallShare: number }
+  | { kind: "noLp" | "noVolume"; lpPerDay: null; smallShare: null };
+export function lpPerDayState(row: OfferRow | null | undefined): LpPerDayState;
 export function accessTierLabel(tier: string | null | undefined): "Highsec" | "Lowsec" | "Nullsec" | "Unknown";
 export function matchOwnerSearch(
   corps: CorpOption[] | null | undefined,

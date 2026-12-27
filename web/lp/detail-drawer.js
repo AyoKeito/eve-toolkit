@@ -1,6 +1,6 @@
 import { escapeHtml } from "./diagnostics.js";
 import { accessTierLabel, isNoValue, multibuyText, profitLedger, summarizeDetailDrawer } from "./ui-model.js";
-import { compact, isk, numericFormat, ratio, ratioFormat } from "./format.js";
+import { compact, isk, iskPerLp, numericFormat, ratio, ratioFormat } from "./format.js";
 import { iconChip } from "./flags.js";
 
 // The expandable per-offer detail drawer: LP store facts, product/source/required/build
@@ -228,7 +228,7 @@ export function profitSectionHtml(row, summary) {
   if (!ledger) return null;
   const lpLabel = ledger.lpCost === null ? "" : `${isk(ledger.lpCost)} LP`;
   const cellHtml = (line, cell) => {
-    const text = cell.unknown ? costTotal(null, true) : cell.value === null ? "-" : line.key === "ratio" ? ratio(cell.value) : compact(cell.value);
+    const text = cell.unknown ? costTotal(null, true) : cell.value === null ? "-" : line.key === "ratio" ? iskPerLp(cell.value) : compact(cell.value);
     // A loss is red on both result lines; a gain is green on the net and the accent on the ratio.
     const tone = cell.value === null || (line.key !== "net" && line.key !== "ratio") ? "" : cell.value < 0 ? ' class="loss"' : line.key === "net" ? ' class="gain"' : "";
     return `<span role="cell"${tone}>${text}</span>`;

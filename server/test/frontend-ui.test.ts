@@ -23,6 +23,8 @@ import {
   healthStatusLineClass,
   initiallyExpandedKey,
   iskPerHourState,
+  lpPerDayState,
+  SMALL_SELLER_SHARE,
   matchOwnerSearch,
   offerIskPerLp,
   offerRoi,
@@ -91,6 +93,34 @@ test("formatDailyVolume renders whole-number daily volume labels", () => {
   assert.equal(formatDailyVolume(23_040.4), "23K/d");
   assert.equal(formatDailyVolume(746_410.9), "746K/d");
   assert.equal(formatDailyVolume(null), "-");
+});
+
+// The table's cells are right-aligned. 500.5 under 500.25 puts the decimal point one digit to
+// the right of the one above it, so the ISK/LP and ROI columns print trailing zeros.
+test("ISK/LP prints two decimals and ROI one, so a column's decimal points line up", async () => {
+  const format = await importWebModule("web/lp/format.js");
+  const iskPerLp = format.iskPerLp as (value: number | null | undefined) => string;
+  const pctFormat = format.pctFormat as Intl.NumberFormat;
+
+  assert.match(iskPerLp(500.5), /^500[.,]50$/);
+  assert.match(iskPerLp(500.25), /^500[.,]25$/);
+  assert.match(iskPerLp(3242), /^3\D?242[.,]00$/);
+  assert.match(iskPerLp(-4763.333), /^-4\D?763[.,]33$/);
+  assert.match(iskPerLp(0), /^0[.,]00$/);
+  for (const missing of [null, undefined, Number.NaN]) assert.equal(iskPerLp(missing), "-");
+
+  assert.match(pctFormat.format(1), /^100[.,]0\s?%$/);
+  assert.match(pctFormat.format(0.4761), /^47[.,]6\s?%$/);
+  assert.match(pctFormat.format(-0.12), /^-12[.,]0\s?%$/);
+
+  // The three ISK/LP columns, the ISK/LP cell's tooltip and the drawer's ISK per LP line all
+  // use it: the same figure reads the same wherever the page shows it.
+  const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
+  assert.match(appJs, /cells\.iskPerLp\.textContent = iskPerLp\(offerIskPerLp\(/);
+  assert.match(appJs, /cells\.instant\.textContent = iskPerLp\(row\.isk_per_lp_instant\);/);
+  assert.match(appJs, /cells\.patient\.textContent = iskPerLp\(row\.isk_per_lp_patient\);/);
+  assert.match(appJs, /function iskPerLpTitle\(row\) \{[\s\S]*?\$\{iskPerLp\(value\)\} ISK\/LP/);
+  assert.match(appJs, /cells\.roi\.textContent = isNoValue\(roiValue\) \? "-" : pctFormat\.format\(roiValue\);/);
 });
 
 test("cargoFlag marks heavy and very heavy rows by packaged volume", () => {
@@ -829,6 +859,9 @@ test("the profit block prints the sum as a table with a Buy and a Sell column", 
   assert.match(plain.lines[4]!.slice(1).join(" "), /^-22[.,]32M -22[.,]32M$/);
   assert.match(plain.lines[5]!.slice(1).join(" "), /^3[.,]88M 12[.,]33M$/);
   assert.match(plain.lines[6]!.slice(1).join(" "), /^554[.,]32 1\D?761[.,]19$/);
+  // The ratio keeps its trailing zeros, as the table's ISK/LP columns do.
+  const roundRatios = table({ ...ammatarNavyCapRecharger, isk_per_lp_instant: 500.5, isk_per_lp_patient: 3242 });
+  assert.match(roundRatios.lines[6]!.slice(1).join(" "), /^500[.,]50 3\D?242[.,]00$/);
   // Every line and both columns say what they are.
   assert.equal(plain.$('.profit-table [role="rowheader"]:not([title])').length, 0);
   assert.match(plain.$('[role="columnheader"]').eq(1).attr("title") ?? "", /buy orders/);
@@ -1299,6 +1332,22 @@ test("the ISK/hr cell names why a figure is missing or capped", () => {
   assert.equal(iskPerHourState({ isk_per_lp: null, isk_per_hour: null, sellable_lp_per_day: 500 } as OfferRow, 30_000), "none");
   // A row from before the server sent sellable_lp_per_day is not called capped.
   assert.equal(iskPerHourState({ isk_per_lp: 1_200, isk_per_hour: 36_000_000 } as OfferRow, 30_000), "full");
+});
+
+test("lpPerDayState gives the LP a day and a small seller's part of it, or why a row has none", () => {
+  assert.equal(SMALL_SELLER_SHARE, 0.05);
+  // Mid-grade Amulet Delta on 2026-12-08: 25,000 LP an implant, and half of the 1,455 sold in
+  // 28 days is the output of 649,553.57 LP a day.
+  const delta = { offer_name: "Mid-grade Amulet Delta", lp_cost: 25_000, sellable_lp_per_day: 649_553.57 } as OfferRow;
+  assert.deepEqual(lpPerDayState(delta), { kind: "value", lpPerDay: 649_553.57, smallShare: 649_553.57 * 0.05 });
+  assert.equal(Math.round(lpPerDayState(delta).smallShare ?? 0), 32_478);
+
+  // No 28-day market volume: the offer costs LP, and nothing says how much of it sells.
+  assert.deepEqual(lpPerDayState({ lp_cost: 1_000, sellable_lp_per_day: null } as OfferRow), { kind: "noVolume", lpPerDay: null, smallShare: null });
+  assert.equal(lpPerDayState({ lp_cost: 500 } as OfferRow).kind, "noVolume", "a row without the field");
+  assert.equal(lpPerDayState({ lp_cost: 500, sellable_lp_per_day: Number.NaN } as OfferRow).kind, "noVolume");
+  // An offer that costs no LP has no figure, whatever its market trades.
+  assert.deepEqual(lpPerDayState({ lp_cost: 0, sellable_lp_per_day: null } as OfferRow), { kind: "noLp", lpPerDay: null, smallShare: null });
 });
 
 test("the ROI cell shows the value the server sorts sortBy=roi by, for zero-LP and normal offers on every basis", () => {
@@ -1936,14 +1985,14 @@ test("the row the user opened during a load stays open when the network rows rep
 });
 
 test("the Columns menu's saved choice is a list of optional column keys; anything else means the defaults", () => {
-  assert.deepEqual(tableColumnKeys, ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "flags"]);
+  assert.deepEqual(tableColumnKeys, ["rank", "offer", "corp", "lp", "isk", "iskPerLp", "instant", "patient", "roi", "iskHour", "cargo", "supply", "lpDay", "flags"]);
   // Rank, offer and corporation always show.
   assert.deepEqual(optionalColumnKeys, tableColumnKeys.slice(3));
   assert.deepEqual(defaultHiddenColumns, ["instant", "patient", "roi", "cargo"]);
   assert.ok(defaultHiddenColumns.every((key) => optionalColumnKeys.includes(key)));
-  // A new visitor sees nine columns; "Show all" gives the thirteen.
-  assert.equal(visibleColumnCount(defaultHiddenColumns), 9);
-  assert.equal(visibleColumnCount([]), 13);
+  // A new visitor sees ten columns; "Show all" gives the fourteen.
+  assert.equal(visibleColumnCount(defaultHiddenColumns), 10);
+  assert.equal(visibleColumnCount([]), 14);
 
   // The saved list comes back in table order, without repeats.
   assert.deepEqual(parseHiddenColumns('["roi","instant"]'), ["instant", "roi"]);

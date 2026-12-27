@@ -562,6 +562,35 @@ test("the stored rows, the SQL ISK/hour sort and the live rows agree on the shar
     }
   }
 
+  // The LP/day sort reads the same share: its SQL value and its JS value are the row's figure.
+  for (const basis of bases) {
+    const sqlValues = new Map(
+      (
+        db
+          .prepare(`SELECT calc.offer_id, (${sortExpr("lpPerDay", basis)}) AS value FROM calc JOIN offers o ON o.offer_id=calc.offer_id`)
+          .all() as Array<{ offer_id: number; value: number | null }>
+      ).map((entry) => [entry.offer_id, entry.value])
+    );
+    const live = listOfferCalcs(db, { hideSuspicious: false, sortBy: "lpPerDay", basis, runs: 1 });
+    const cached = listOfferCalcs(db, { hideSuspicious: false, sortBy: "lpPerDay", basis });
+    assert.deepEqual(
+      live.map((row) => row.offer_name),
+      ["Amulet Gamma", "Tight Spread Module", "Steel Plates", "Surgical Probe"],
+      `${basis}: LP/day order`
+    );
+    assert.deepEqual(
+      cached.map((row) => row.offer_name),
+      live.map((row) => row.offer_name),
+      `${basis}: cached LP/day order vs live`
+    );
+    for (const row of live) {
+      const label = `${row.offer_name} ${basis} LP/day`;
+      assert.ok(typeof row.sellable_lp_per_day === "number", label);
+      assert.equal(sqlValues.get(row.offer_id), row.sellable_lp_per_day, `${label}: SQL sort value vs the row`);
+      assert.equal(sortValue(row, "lpPerDay", basis, 30_000), row.sellable_lp_per_day, `${label}: JS sort value vs the row`);
+    }
+  }
+
   // At 500,000 LP/hour every row is capped, so the order is the order of a day of sales, and
   // the side matters: the plates take 17,280 LP a day as a listing and 69,120 into buy orders.
   const names = (basis: Basis) => listOfferCalcs(db, { hideSuspicious: false, sortBy: "iskPerHour", basis, lpPerHour: 500_000 }).map((row) => row.offer_name);

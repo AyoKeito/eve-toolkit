@@ -63,7 +63,12 @@ import { prepareCached } from "./prepare-cache.js";
 // can take (sellable_volume_share). days_to_fill, the queue-aware SLOW_FILL and
 // sellable_lp_per_day use them where a v17 body used half the volume on either side, and the page
 // reads both fields to say whether a rate was measured or assumed.
-const responsePayloadVersion = 18;
+// Bumped 18 -> 19: the CSV export carries isk_per_hour and sellable_lp_per_day as two columns
+// after flags, and its ETag carries the LP/hour rate isk_per_hour is priced at. A v18 CSV body
+// has 17 columns, and a v18 CSV ETag is the same at every rate.
+// Bumped 19 -> 20: list and CSV keys include a positive minLpPerDay. A v19 response
+// ignored that filter and could include offers below the requested minimum.
+const responsePayloadVersion = 20;
 
 export interface ComputeDirtyMarker {
   seq: number;
