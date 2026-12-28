@@ -2,9 +2,10 @@ import { inReadTransaction, type Db } from "../db.js";
 import { escapeLike } from "../api/query.js";
 import { namesGroupBefore } from "../lib/offer-grouping.js";
 import { prepareCached } from "../lib/prepare-cache.js";
+import { calcNeedsRefresh } from "../lib/compute-generation.js";
 import { sqlPlaceholders } from "../lib/sql.js";
 import { compareOfferRows, defaultSortByForBasis, offerOrderBySql, sortBindings, sortExpr, sortLpPerHour } from "./offer-sort.js";
-import { ftsPrefixQuery, searchMatcher, type SearchableOffer } from "./offer-search.js";
+import { ftsPrefixQuery, searchMatcher, searchTokens, type SearchableOffer } from "./offer-search.js";
 import { suspicious } from "./flags.js";
 import { getMarketSnapshot, type MarketSnapshot } from "./market-snapshot.js";
 import { riskAllowed, type RiskTier } from "./risk.js";
@@ -21,10 +22,10 @@ import {
   type SortBy
 } from "./offer-types.js";
 import {
+  buildMaterialQuote,
   calculateOffer,
   calcRowsExist,
   createOfferCalcMemo,
-  getHistory,
   getPrice,
   SELL_VARIANT_OFFSET,
   withStoreOptions,
@@ -38,10 +39,6 @@ import {
 function level5MissionsMode(query: OfferQuery): Level5MissionsMode {
   if (query.level5Missions) return query.level5Missions;
   return query.hasLevel5Agent ? "only" : "show";
-}
-
-function hideNoSecurityCorps(query: OfferQuery): boolean {
-  return query.hideNoSecurity ?? true;
 }
 
 // The list is always ordered descending (query.sortDir is ignored): offerOrderBySql in
@@ -165,7 +162,7 @@ function cacheEligible(query: OfferQuery): boolean {
 
 /**
  * Builds the WHERE clauses and bound params shared between the live path
- * (baseOfferIds, which reads om.required_standing / om.is_fw / c.lp_source_tier)
+ * (baseOfferIds, which reads om.required_standing / c.lp_source_tier)
  * and the cached path (cachedCandidates, which reads calc.* equivalents).
  *
  * Per-mode column map:
@@ -173,8 +170,7 @@ function cacheEligible(query: OfferQuery): boolean {
  *   corp_id         | o.corp_id=?                            | calc.corp_id=?
  *   faction         | o.corp_id IN (listed corps of faction) | calc.corp_id IN (listed corps of faction)
  *   maxStanding     | (om.required_standing IS NULL OR ...)  | (calc.required_standing IS NULL OR ...)
- *   includeFW       | COALESCE(om.is_fw, 0)=0               | calc.is_fw=0
- *   includeSpecial  | c.lp_source_tier!='SPECIAL'           | calc.lp_source_tier!='SPECIAL'
+ *   standardLpOnly  | c.lp_source_tier!='SPECIAL'           | calc.lp_source_tier!='SPECIAL'
  *
  * One owner filter applies: corp, else faction, else the corporation name search
  * (`corpNeedle`, corpNameNeedle). The faction filter takes the corporations /api/corps lists
@@ -218,20 +214,12 @@ export function buildCoreFilterClauses(
     );
     params.push(query.maxStanding);
   }
-  // An explicit corp/faction selection scopes results to that one owner, so show
-  // its full catalog regardless of the global discovery toggles — FW militias,
-  // SPECIAL stores, and no-security corps alike. Without this, picking e.g. the
-  // 24th Imperial Crusade (an FW, no-security-agent militia) returns an empty
-  // table unless the user also flips includeFW on and hideNoSecurity off. SPECIAL
-  // already relaxed this way; FW and no-security now match it.
+  // An explicit owner selection shows its catalog even if the global store filters exclude it.
   const corpScoped = query.corp !== undefined || query.faction !== undefined || Boolean(corpNeedle);
-  if (!query.includeFW && !corpScoped) {
-    clauses.push(source === "live" ? "COALESCE(om.is_fw, 0)=0" : "calc.is_fw=0");
-  }
-  if (!query.includeSpecial && !corpScoped) {
+  if (query.standardLpOnly && !corpScoped) {
     clauses.push(source === "live" ? "c.lp_source_tier!='SPECIAL'" : "calc.lp_source_tier!='SPECIAL'");
   }
-  if (hideNoSecurityCorps(query) && !corpScoped) {
+  if (query.hideNoSecurity && !corpScoped) {
     clauses.push("c.has_l4_l5_security_agent=1");
   }
   const level5Mode = level5MissionsMode(query);
@@ -244,6 +232,11 @@ export function buildCoreFilterClauses(
   return { clauses, params };
 }
 
+/** Both the cached list and the live build shortcut depend on current classifications. */
+function hasCurrentCalc(db: Db): boolean {
+  return calcRowsExist(db) && !calcNeedsRefresh(db);
+}
+
 function baseOfferIds(db: Db, query: OfferQuery): number[] {
   const { clauses, params } = buildCoreFilterClauses(query, "live", corpNameNeedle(query));
 
@@ -254,10 +247,9 @@ function baseOfferIds(db: Db, query: OfferQuery): number[] {
   // classified as non-manufacture are filtered out in SQL, but an offer fetched since
   // the last recompute (present in `offers`, absent from `calc`) still passes through
   // to calculateOffer + rowMatchesQuery — which remains the authoritative buildables
-  // filter — rather than being silently hidden until the next compute. No join before
-  // the first compute populates calc; rowMatchesQuery alone filters then.
+  // filter. Skip the shortcut during the initial build or an upgrade.
   let manufactureJoin = "";
-  if (query.bpc === "manufacture" && calcRowsExist(db)) {
+  if (query.bpc === "manufacture" && hasCurrentCalc(db)) {
     manufactureJoin = "LEFT JOIN calc cm ON cm.offer_id=o.offer_id";
     clauses.push("(cm.offer_id IS NULL OR cm.has_manufactured_bpc=1)");
   }
@@ -405,7 +397,7 @@ function rowMatchesQuery(
   }
   const corpNeedle = corpNameNeedle(query)?.toLowerCase();
   if (
-    !query.includeSpecial &&
+    query.standardLpOnly &&
     query.corp === undefined &&
     query.faction === undefined &&
     !corpNeedle &&
@@ -425,10 +417,7 @@ function rowMatchesQuery(
   if (query.minLpPerDay !== undefined && (row.sellable_lp_per_day ?? 0) < query.minLpPerDay) return false;
 
   if (query.minVolume !== undefined) {
-    const primary = row.sales_targets[0];
-    if (!primary) return false;
-    const history = getHistory(db, primary.type_id, memo);
-    if ((history?.avg_daily_volume_28d ?? 0) < query.minVolume) return false;
+    if (!row.sales_targets.length || (row.avg_daily_volume_28d ?? 0) < query.minVolume) return false;
   }
 
   if (query.maxM3 !== undefined && row.cargo_m3 > query.maxM3) {
@@ -436,9 +425,11 @@ function rowMatchesQuery(
   }
 
   if (query.jita44Only) {
-    const sellPricedLines = [...row.sales_targets, ...row.input_lines, ...row.build_lines];
-    if (sellPricedLines.length === 0) return false;
-    if (sellPricedLines.some((line) => getPrice(db, line.type_id, memo)?.sell_min_at_jita_44 !== 1)) return false;
+    if (row.contract_priced) return false;
+    const marketLines = [...row.sales_targets, ...row.input_lines];
+    if (marketLines.length === 0 && row.build_lines.length === 0) return false;
+    if (marketLines.some((line) => getPrice(db, line.type_id, memo)?.sell_min_at_jita_44 !== 1)) return false;
+    if (row.build_lines.some((line) => buildMaterialQuote(db, line, memo)?.sell_min_at_jita_44 !== 1)) return false;
   }
 
   return !query.hideSuspicious || !suspicious(row.flags);
@@ -469,7 +460,9 @@ function listCachedOfferCalcs(
 ): OfferCalc[] | null {
   if (!cacheEligible(query)) return null;
   return inReadTransaction(db, () =>
-    calcRowsExist(db) ? cachedOfferCalcsInTransaction(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch, snapshot, paging) : null
+    hasCurrentCalc(db)
+      ? cachedOfferCalcsInTransaction(db, query, maxRiskTier, sortBy, hideVanity, matchesSearch, snapshot, paging)
+      : null
   );
 }
 
@@ -556,6 +549,7 @@ export function listOfferCalcs(
   snapshot: MarketSnapshot = getMarketSnapshot(db),
   paging: CachedListPaging = {}
 ): OfferCalc[] {
+  if (query.bpc === undefined && query.search && searchTokens(query.search).length > 0) query = { ...query, bpc: "all" };
   const maxRiskTier = query.maxRiskTier ?? "NULLSEC";
   const basis = valuationBasis(query);
   const sortBy = query.sortBy ?? defaultSortByForBasis(basis);

@@ -1,6 +1,7 @@
 import {
   cargoFlag,
   corpListFromResponse,
+  createOfferFilterViews,
   DEFAULT_LP_PER_HOUR,
   defaultHiddenColumns,
   duplicateStoresDisabledReason,
@@ -55,8 +56,7 @@ const controls = [
   "hideVanity",
   "hideNoSecurity",
   "bpc",
-  "includeFW",
-  "includeSpecial",
+  "standardLpOnly",
   "showDuplicateStores",
   "acc",
   "bro",
@@ -87,7 +87,7 @@ const duplicateStoresTitle = duplicateStoresToggle?.title ?? "";
 // Every key under "eve-lp-offers:" that the current cache index does not list is deleted
 // at start-up, including the unbounded v4 entries older pages wrote.
 const rowsCacheOwnedPrefix = "eve-lp-offers:";
-const rowsCachePrefix = "eve-lp-offers:v6:";
+const rowsCachePrefix = "eve-lp-offers:v7:";
 // Measured n=100 bodies are 0.36M (default) to 0.81M (sortBy=isk) UTF-16 units, so this
 // keeps the last 2 to 5 filter states in well under half of Chrome's 5.24M-unit quota.
 const rowsCacheMaxEntries = 6;
@@ -191,7 +191,36 @@ function setInitialFilterPanel() {
   setFilterPanelCollapsed(collapsed);
 }
 
+const selectOfferView = createOfferFilterViews();
+let viewDefaults;
+
+// Permalink values win on load. While typing, switch only on entry or exit, so
+// editing a search term keeps any filters the user has just selected.
+function syncOfferFilterView(params) {
+  const previous = params ? undefined : {
+    bpc: $("bpc").value,
+    hideSuspicious: $("hideSuspicious").checked,
+    standardLpOnly: $("standardLpOnly").checked,
+    hideNoSecurity: $("hideNoSecurity").checked
+  };
+  const view = selectOfferView($("search").value, $("mode").value === "manufacturer", previous);
+  if (!view) return;
+  viewDefaults = view.defaults;
+  for (const [id, value] of Object.entries(view.values)) {
+    if (params?.has(id)) continue;
+    if (id === "bpc") $(id).value = value;
+    else $(id).checked = value;
+  }
+  syncBpcFilter();
+  syncQualityToggleButtons();
+}
+
+function checkboxDefault(input) {
+  return viewDefaults?.[input.id] ?? input.defaultChecked;
+}
+
 function controlDefaultValue(input) {
+  if (input.id === "bpc") return viewDefaults?.bpc ?? "none";
   return input.dataset.defaultValue ?? input.defaultValue ?? "";
 }
 
@@ -241,7 +270,7 @@ function advancedChangedCount() {
     const input = $(id);
     if (!input || !details.contains(input)) continue;
     if (input.type === "checkbox") {
-      if (input.checked !== input.defaultChecked) changed += 1;
+      if (input.checked !== checkboxDefault(input)) changed += 1;
     } else if (id === "lpPerHour") {
       if (effectiveLpPerHour(input.value) !== DEFAULT_LP_PER_HOUR) changed += 1;
     } else if (hasCustomValue(input)) {
@@ -289,11 +318,16 @@ function applyHiddenColumns(hidden, { persist = false } = {}) {
 
 function readParams() {
   const params = new URLSearchParams(window.location.search);
+  if (!params.has("standardLpOnly") && /^(false|0|off|no)$/i.test(params.get("includeSpecial"))) {
+    params.set("standardLpOnly", "true");
+  }
+  if (["build", "make"].includes(params.get("bpc"))) params.set("bpc", "manufacture");
+  if (!["none", "sell", "manufacture", "all"].includes(params.get("bpc"))) params.delete("bpc");
   for (const id of controls) {
     const input = $(id);
     if (!input) continue;
     if (input.type === "checkbox") {
-      input.checked = params.has(id) ? params.get(id) === "true" : input.defaultChecked;
+      input.checked = params.has(id) ? /^(true|1|on|yes)$/i.test(params.get(id)) : input.defaultChecked;
     } else if (id === "maxRiskTier" && params.has(id)) {
       input.value = params.get(id) === "WORMHOLE" ? "NULLSEC" : params.get(id);
     } else if (params.has(id)) {
@@ -305,8 +339,7 @@ function readParams() {
   syncRiskTierFilter();
   syncLevel5MissionFilter();
   syncBasisFilter();
-  syncBpcFilter();
-  syncQualityToggleButtons();
+  syncOfferFilterView(params);
   syncMfgMode();
   syncCorpSearchFromId();
 }
@@ -334,15 +367,14 @@ function resetFilters() {
   $("maxRiskTier").value = defaultMaxRiskTier;
   $("level5Missions").value = "show";
   $("basis").value = "best";
-  $("bpc").value = "none";
+  mfgModePrevState = null;
   $("corpSearch").value = "";
   resolveCorpSelection();
   $("sortBy").value = "iskPerLp";
   syncRiskTierFilter();
   syncLevel5MissionFilter();
   syncBasisFilter();
-  syncBpcFilter();
-  syncQualityToggleButtons();
+  syncOfferFilterView(new URLSearchParams());
   syncMfgMode();
   loadRows().catch(renderLoadError);
 }
@@ -432,6 +464,7 @@ function syncCorpSearchFromId() {
   factionInput.value = linked.factionId;
   if (linked.text || document.activeElement !== corpSearch) corpSearch.value = linked.text;
   renderCorpSearchStatus(linked.status);
+  syncStoreRestrictions();
   syncDuplicateStoresToggle();
   return changed;
 }
@@ -452,8 +485,23 @@ function resolveCorpSelection() {
   corpInput.value = match.corp ? String(match.corp.corp_id) : "";
   factionInput.value = match.faction ? String(match.faction.faction_id) : "";
   renderCorpSearchStatus(ownerSearchStatus(match, corpListState));
+  syncStoreRestrictions();
   syncDuplicateStoresToggle();
   return corpInput.value !== previousCorpId || factionInput.value !== previousFactionId;
+}
+
+// An explicit owner overrides both global store restrictions. Keep the choices
+// for when the picker is cleared, just like the duplicate-store option below.
+function syncStoreRestrictions() {
+  const scoped = Boolean($("corp").value || $("faction").value);
+  for (const id of ["standardLpOnly", "hideNoSecurity"]) {
+    const button = document.querySelector(`[data-quality-toggle="${id}"]`);
+    if (!button) continue;
+    button.dataset.originalTitle ??= button.title;
+    if (scoped) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+    button.title = scoped ? "Selecting a corporation or faction overrides this store filter." : button.dataset.originalTitle;
+  }
 }
 
 // A corporation list cannot change with "Show duplicate stores" (duplicateStoresDisabledReason), so
@@ -572,8 +620,7 @@ function syncMfgMode() {
   updateMfgRibbonSummary();
 }
 
-// Controls the standalone mode bundles; snapshotted on entry so exit restores
-// whatever the user had set (e.g. a manual bpc=sell) instead of hard-resetting.
+// The ribbon's economics are separate from the store, warning and blueprint filters.
 let mfgModePrevState = null;
 
 // Toggle the standalone mode. Entering bundles the serious-builder defaults
@@ -585,18 +632,15 @@ function setMfgMode(on) {
   if (on) {
     mfgModePrevState = {
       noMarketFees: $("noMarketFees").checked,
-      bpc: $("bpc").value,
       facility: $("facility").value,
       costIndex: $("costIndex").value
     };
     $("noMarketFees").checked = true;
-    $("bpc").value = "manufacture";
     $("facility").value = "null-t2";
   } else {
     const prev = mfgModePrevState;
     mfgModePrevState = null;
     $("noMarketFees").checked = prev ? prev.noMarketFees : false;
-    $("bpc").value = prev ? prev.bpc : "none";
     $("facility").value = prev ? prev.facility : "npc";
     $("costIndex").value = prev ? prev.costIndex : controlDefaultValue($("costIndex"));
   }
@@ -604,7 +648,7 @@ function setMfgMode(on) {
   const ribbon = $("mfgRibbon");
   if (ribbon) ribbon.hidden = !on;
   $("toggleMfgMode")?.setAttribute("aria-pressed", String(on));
-  syncBpcFilter();
+  syncOfferFilterView();
   syncNoMarketFees();
   updateMfgRibbonSummary();
 }
@@ -616,7 +660,7 @@ function buildParams() {
     const input = $(id);
     if (!input) continue;
     if (input.type === "checkbox") {
-      if (input.checked !== input.defaultChecked) params.set(id, String(input.checked));
+      if (input.checked !== checkboxDefault(input)) params.set(id, String(input.checked));
       continue;
     }
     if (id === "lpPerHour") {
@@ -626,7 +670,8 @@ function buildParams() {
       if (rate !== DEFAULT_LP_PER_HOUR) params.set(id, String(rate));
       continue;
     }
-    if (hasCustomValue(input)) params.set(id, input.value);
+    // Keep the build selection explicit for older clients that only understand bpc.
+    if (hasCustomValue(input) || (id === "bpc" && $("mode").value === "manufacturer")) params.set(id, input.value);
   }
   params.set("n", String(rowLimit));
   return params;
@@ -956,6 +1001,10 @@ for (const id of controls) {
   if (!input) continue;
   input.addEventListener("input", debouncedLoad);
   input.addEventListener("change", debouncedLoad);
+}
+
+for (const event of ["input", "change"]) {
+  $("search").addEventListener(event, () => syncOfferFilterView());
 }
 
 $("lpPerHour")?.addEventListener("change", normalizeLpPerHourInput);

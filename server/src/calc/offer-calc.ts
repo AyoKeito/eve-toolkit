@@ -5,6 +5,7 @@ import { freshContractPrice, getContractPrice } from "./contract-prices.js";
 import { listingValue, walkCost, walkOrders, type OrderLevel } from "./depth.js";
 import type { MarketSnapshot } from "./market-snapshot.js";
 import { feeRates } from "./fees.js";
+import { isPositiveFinite } from "./num.js";
 import {
   effectivePatientNet,
   emptyFillEstimate,
@@ -114,6 +115,14 @@ interface RatioStatements {
   calcRowsExist: ReturnType<Db["prepare"]>;
 }
 
+type SellQuote = Pick<PriceRow, "sell_min" | "sell_order_count" | "sell_top_qty_share" | "sell_min_at_jita_44">;
+
+interface BuildBook {
+  levels: OrderLevel[];
+  /** A separate quality assessment for minerals sourced entirely from the hub. */
+  jita?: SellQuote;
+}
+
 export interface OfferCalcMemo {
   price: Map<number, PriceRow | null>;
   history: Map<number, HistoryRow | null>;
@@ -124,6 +133,7 @@ export interface OfferCalcMemo {
   adjustedPrice: Map<number, number | null>;
   /** Order-book levels keyed by `${type_id}:${side}` (post-fallback). */
   book: Map<string, OrderLevel[]>;
+  buildBooks: Map<number, BuildBook>;
   /** Blueprint recipe per blueprint type_id; null caches the no-recipe result. */
   recipe: Map<number, BlueprintRecipe | null>;
   /** Types whose sell book actually came from the contract-ask fallback. */
@@ -233,6 +243,7 @@ export function createOfferCalcMemo(snapshot?: MarketSnapshot): OfferCalcMemo {
     contractPrice: new Map(),
     adjustedPrice: new Map(),
     book: new Map(),
+    buildBooks: new Map(),
     recipe: new Map(),
     contractPricedBooks: new Set(),
     snapshot
@@ -270,7 +281,7 @@ function getTypeName(db: Db, typeId: number, memo: OfferCalcMemo): string {
   return row?.name ?? `Type ${typeId}`;
 }
 
-function getVanityType(db: Db, typeId: number, fallbackName: string, memo: OfferCalcMemo): VanityTypeInput {
+function getTypeInfo(db: Db, typeId: number, fallbackName: string, memo: OfferCalcMemo): VanityTypeInput {
   const cached = memo.vanityType.get(typeId);
   if (cached) return cached;
   let row: VanityTypeInput | undefined;
@@ -386,6 +397,49 @@ function computeBook(db: Db, typeId: number, side: "sell" | "buy", memo: OfferCa
   return [];
 }
 
+const mineralGroupId = 18;
+
+function isJitaOrder(level: OrderLevel): boolean {
+  return level.is_jita44 === 1 || level.location_id === 60003760;
+}
+
+/**
+ * Buy build minerals at Jita 4-4 first. Only the remainder can draw on the
+ * regional book. Switching the entire purchase to cheap remote orders when Jita
+ * runs short would let a larger job cost less and break the ISK budget search.
+ * Neither a required input nor a sale of the same type should inherit this book.
+ */
+function buildMaterialBook(db: Db, typeId: number, memo: OfferCalcMemo): BuildBook {
+  const cached = memo.buildBooks.get(typeId);
+  if (cached) return cached;
+  const levels = getBook(db, typeId, "sell", memo);
+  const book: BuildBook = { levels };
+  if (getTypeInfo(db, typeId, "", memo).group_id === mineralGroupId) {
+    const local = levels.filter((level) => isJitaOrder(level) && isPositiveFinite(level.qty) && isPositiveFinite(level.price));
+    const first = local[0];
+    if (first) {
+      // The persisted book is already ordered by ask price within each location.
+      book.levels = [...local, ...levels.filter((level) => !isJitaOrder(level))];
+      book.jita = {
+        sell_min: first.price,
+        sell_order_count: local.length,
+        sell_top_qty_share: first.qty / local.reduce((sum, level) => sum + level.qty, 0),
+        sell_min_at_jita_44: 1
+      };
+    }
+  }
+  memo.buildBooks.set(typeId, book);
+  return book;
+}
+
+/** Both the Jita filter and the market flags describe the orders the build actually used. */
+export function buildMaterialQuote(db: Db, line: BreakdownLine, memo: OfferCalcMemo): SellQuote | null {
+  const { jita } = buildMaterialBook(db, line.type_id, memo);
+  if (jita && line.walk.orders.every(isJitaOrder)) return jita;
+  const regional = getPrice(db, line.type_id, memo);
+  return jita && regional ? { ...regional, sell_min_at_jita_44: 0 } : regional;
+}
+
 function getRecipe(db: Db, blueprintTypeId: number, memo: OfferCalcMemo): BlueprintRecipe | null {
   if (memo.recipe.has(blueprintTypeId)) return memo.recipe.get(blueprintTypeId) ?? null;
   const value = memo.snapshot
@@ -395,11 +449,12 @@ function getRecipe(db: Db, blueprintTypeId: number, memo: OfferCalcMemo): Bluepr
   return value;
 }
 
-/** True when the type has no usable market price — the precondition for valuing
- * it from contract asks instead. */
-function lacksMarketPrice(db: Db, typeId: number, memo: OfferCalcMemo): boolean {
-  const price = getPrice(db, typeId, memo);
-  return !price || ((price.sell_min === null || price.sell_min <= 0) && (price.buy_max === null || price.buy_max <= 0));
+/** An LP copy and a market-traded original share a type ID. Keep the copy's
+ * per-run ask separate from the ordinary books, even within a shared memo. */
+function copySaleAsk(db: Db, typeId: number, variant: OfferVariant, memo: OfferCalcMemo): ContractPriceHit | null {
+  if (variant !== "sell" || !getRecipe(db, typeId, memo)) return null;
+  const ask = getContractPriceMemo(db, typeId, memo);
+  return ask?.is_bpc === 1 && isPositiveFinite(ask.ask_min) ? ask : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,15 +470,8 @@ function asNumber(value: unknown, fallback: number): number {
   return fallback;
 }
 
-function lineCost(
-  db: Db,
-  typeId: number,
-  name: string,
-  quantity: number,
-  side: "sell" | "buy",
-  memo: OfferCalcMemo
-): BreakdownLine {
-  const walk = walkOrders(getBook(db, typeId, side, memo), quantity);
+function lineCost(typeId: number, name: string, quantity: number, levels: OrderLevel[]): BreakdownLine {
+  const walk = walkOrders(levels, quantity, "highest");
   return { type_id: typeId, name, quantity, walk };
 }
 
@@ -454,24 +502,37 @@ interface LegSellBook {
   hasSellOrders: boolean;
 }
 
+type CostLegLabel = "Required input" | "Build material";
+
 /** Market-quality flags of one leg. */
-function lineQualityFlags(db: Db, line: BreakdownLine, label: string, memo: OfferCalcMemo, sellBook: LegSellBook): QualityFlag[] {
+function lineQualityFlags(
+  db: Db,
+  line: BreakdownLine,
+  label: CostLegLabel | "Output",
+  memo: OfferCalcMemo,
+  sellBook: LegSellBook
+): QualityFlag[] {
   const price = getPrice(db, line.type_id, memo);
+  const sell = label === "Build material" ? buildMaterialQuote(db, line, memo) : price;
   const history = getHistory(db, line.type_id, memo);
   return qualityFlags({
     productQty: line.quantity,
     avgDailyVolume28d: history?.avg_daily_volume_28d ?? null,
     historyDays: history?.days ?? 0,
     medianPrice28d: history?.median_price_28d ?? null,
-    sellMin: price?.sell_min ?? null,
+    sellMin: sell?.sell_min ?? null,
     buyMax: price?.buy_max ?? null,
-    sellOrderCount: price?.sell_order_count ?? 0,
-    sellTopQtyShare: price?.sell_top_qty_share ?? null,
-    sellMinAtJita44: price?.sell_min_at_jita_44 === 1,
+    sellOrderCount: sell?.sell_order_count ?? 0,
+    sellTopQtyShare: sell?.sell_top_qty_share ?? null,
+    sellMinAtJita44: sell?.sell_min_at_jita_44 === 1,
     queueAheadQty: sellBook.queueAheadQty,
     sellOrderShare: history?.sell_order_share_28d ?? null,
     hasSellOrders: sellBook.hasSellOrders
-  }).map((flag) => ({ ...flag, message: `${label} ${line.name}: ${flag.message}` }));
+  }).map((flag) => {
+    if (label === "Output" && flag.code === "LOW_VOLUME") flag.warningGroup = "outputDemand";
+    flag.message = `${label} ${line.name}: ${flag.message}`;
+    return flag;
+  });
 }
 
 /** The contract asks a leg is priced from, or null when it has market orders or no price at all.
@@ -491,7 +552,7 @@ function contractPricedLegAsks(typeId: number, memo: OfferCalcMemo): ContractPri
 function materialCostLineFlags(
   db: Db,
   lines: BreakdownLine[],
-  label: string,
+  label: CostLegLabel,
   pricedCapital: number,
   memo: OfferCalcMemo
 ): QualityFlag[] {
@@ -521,30 +582,23 @@ function materialCostLineFlags(
     flags.push({
       code: "OFF_HUB",
       severity: "warn",
-      message: `${label} ${offHubNames[0]}: Cheapest sell order is not at Jita 4-4.`
+      message: label === "Build material"
+        ? `${label} ${offHubNames[0]}: The build uses sell orders outside Jita 4-4.`
+        : `${label} ${offHubNames[0]}: Cheapest sell order is not at Jita 4-4.`
     });
   } else if (offHubNames.length > 1) {
     flags.push({
       code: "OFF_HUB",
       severity: "strong",
-      message: `${offHubNames.length} ${costLegLabelPlural(label)} have cheapest sell orders outside Jita 4-4: ${offHubNames.join(", ")}.`
+      message: `${offHubNames.length} ${costLegLabelPlural(label)} use sell orders outside Jita 4-4: ${offHubNames.join(", ")}.`
     });
   }
 
   return flags;
 }
 
-function costLegLabelPlural(label: string): string {
-  if (label === "Required input") return "required inputs";
-  if (label === "Build material") return "build materials";
-  return `${label.toLowerCase()}s`;
-}
-
-/** True when a recipe-bearing blueprint can be sold directly instead of built:
- * it has no market price of its own (a seeded BPO's sell_min is not the LP copy's
- * value) and a fresh contract ask exists. */
-function directBpcSellable(db: Db, typeId: number, memo: OfferCalcMemo): boolean {
-  return lacksMarketPrice(db, typeId, memo) && getContractPriceMemo(db, typeId, memo) !== null;
+function costLegLabelPlural(label: CostLegLabel): string {
+  return label === "Required input" ? "required inputs" : "build materials";
 }
 
 /** A sales target before its buy-order walk. */
@@ -584,7 +638,7 @@ function planTargetsAndMaterials(
 
   for (const product of products) {
     const recipe = getRecipe(db, product.type_id, memo);
-    const directSellable = recipe !== null && directBpcSellable(db, product.type_id, memo);
+    const directSellable = copySaleAsk(db, product.type_id, variant, memo) !== null;
 
     // The "(sell)" variant flips every recipe-bearing product to a direct contract
     // sale of the blueprint itself; it only exists when all of them are sellable.
@@ -654,7 +708,7 @@ function buildTargetsAndMaterials(
       type_id: target.type_id,
       name: target.name,
       quantity: target.quantity,
-      walk: walkOrders(getBook(db, target.type_id, "buy", memo), target.quantity),
+      walk: walkOrders(copySaleAsk(db, target.type_id, variant, memo) ? [] : getBook(db, target.type_id, "buy", memo), target.quantity),
       source_type_id: target.source_type_id,
       source_name: target.source_name,
       is_bpc: target.is_bpc
@@ -723,10 +777,10 @@ function costLegsForRuns(
     facility.meMult
   );
   const inputLines = requiredItems.map((item) =>
-    lineCost(db, item.type_id, item.type_name, item.quantity * runs, "sell", memo)
+    lineCost(item.type_id, item.type_name, item.quantity * runs, getBook(db, item.type_id, "sell", memo))
   );
   const buildLines = materials.map((material) =>
-    lineCost(db, material.type_id, getTypeName(db, material.type_id, memo), material.quantity, "sell", memo)
+    lineCost(material.type_id, getTypeName(db, material.type_id, memo), material.quantity, buildMaterialBook(db, material.type_id, memo).levels)
   );
   const iskCost = offer.isk_cost * runs;
   const inputCost = legsCost(inputLines);
@@ -773,13 +827,13 @@ function capitalAtRuns(
   let inputCost = 0;
   for (const item of requiredItems) {
     const quantity = item.quantity * runs;
-    const walk = walkCost(getBook(db, item.type_id, "sell", memo), quantity);
+    const walk = walkCost(getBook(db, item.type_id, "sell", memo), quantity, "highest");
     if (quantity > 0 && walk.filled === 0) return null;
     inputCost += walk.total;
   }
   let buildCost = 0;
   for (const material of materials) {
-    const walk = walkCost(getBook(db, material.type_id, "sell", memo), material.quantity);
+    const walk = walkCost(buildMaterialBook(db, material.type_id, memo).levels, material.quantity, "highest");
     if (material.quantity > 0 && walk.filled === 0) return null;
     buildCost += walk.total;
   }
@@ -807,8 +861,8 @@ function offerHasVanityTarget(db: Db, products: OfferItem[], targets: SalesTarge
     });
   }
   for (const target of targets) {
-    candidates.set(target.type_id, getVanityType(db, target.type_id, target.name, memo));
-    candidates.set(target.source_type_id, getVanityType(db, target.source_type_id, target.source_name, memo));
+    candidates.set(target.type_id, getTypeInfo(db, target.type_id, target.name, memo));
+    candidates.set(target.source_type_id, getTypeInfo(db, target.source_type_id, target.source_name, memo));
   }
   return [...candidates.values()].some(isVanityType);
 }
@@ -1005,10 +1059,13 @@ export function calculateOffer(
   // A seller who lists has to match the cheapest ask to be bought first, so every unit of a
   // listing is valued at the cheapest ask (owner's decision, 2026-12-04). Nothing is taken
   // from the book, so the listing has no depth to run out of.
-  const patientTargets: ListingTarget[] = targets.map((target) => ({
-    ...target,
-    walk: listingValue(getBook(db, target.type_id, "sell", memo), target.quantity)
-  }));
+  const patientTargets: ListingTarget[] = targets.map((target) => {
+    const copy = copySaleAsk(db, target.type_id, variant, memo);
+    const asks = copy ? [{ price: copy.ask_min, qty: target.quantity }] : getBook(db, target.type_id, "sell", memo);
+    return { ...target, walk: listingValue(asks, target.quantity) };
+  });
+  const contractPriced = (target: SalesTarget | ListingTarget): boolean =>
+    copySaleAsk(db, target.type_id, variant, memo) !== null || memo.contractPricedBooks.has(target.type_id);
 
   const productValueInstant = targets.reduce((sum, target) => sum + target.walk.total_value, 0);
   // Contract-priced value skips the percentage market fees: item-exchange contracts pay a flat
@@ -1026,7 +1083,7 @@ export function calculateOffer(
       continue;
     }
     listedValue += value;
-    if (memo.contractPricedBooks.has(target.type_id)) contractValuePatient += value;
+    if (contractPriced(target)) contractValuePatient += value;
   }
   // An output with no ask at all cannot be valued as a listing: the patient value is unknown, not 0.
   const productValuePatient = unlistedTargets.length > 0 ? null : listedValue;
@@ -1044,7 +1101,6 @@ export function calculateOffer(
   // Contract-priced targets have no bid book — public contracts are ask-only.
   // When every output is contract-priced the instant channel does not exist,
   // and pretending it nets -isk_cost would just rank honest rows as losses.
-  const contractPriced = (target: SalesTarget): boolean => memo.contractPricedBooks.has(target.type_id);
   const hasInstantChannel = targets.length === 0 || targets.some((target) => !contractPriced(target));
   // The consumed BPC was paid for in LP, not ISK: it is neither deducted from net
   // profit nor counted as deployed capital. The alternative of selling it instead
@@ -1060,7 +1116,10 @@ export function calculateOffer(
   const saleFeesInstant = productValueInstant * fees.salesTaxRate;
   const primaryTarget = targets[0];
   const primaryPatient = patientTargets[0];
-  const primaryHistory = primaryTarget ? getHistory(db, primaryTarget.type_id, memo) : null;
+  // A copy's market history and queue belong to the original. Only the built
+  // product's history is relevant, for NICHE_DEMAND below.
+  const primaryCopy = primaryTarget && copySaleAsk(db, primaryTarget.type_id, variant, memo);
+  const primaryHistory = primaryTarget && !primaryCopy ? getHistory(db, primaryTarget.type_id, memo) : null;
   const avgDailyVolume = primaryHistory?.avg_daily_volume_28d ?? null;
   // How much of that volume is bought from sell orders: measured from the output's trade prices,
   // or null when it is not, and the estimates below then assume half.
@@ -1069,7 +1128,7 @@ export function calculateOffer(
   // at that price. With no ask there is nothing to queue behind and no listing price.
   const listPrice = primaryPatient?.walk.avg_price ?? null;
   const fill: FillEstimate =
-    primaryPatient && listPrice !== null
+    primaryPatient && !primaryCopy && listPrice !== null
       ? estimateDaysToFill(
           getBook(db, primaryPatient.type_id, "sell", memo),
           listPrice,
@@ -1147,9 +1206,9 @@ export function calculateOffer(
     ...materialCostLineFlags(db, inputLines, "Required input", pricedCapital, memo),
     ...materialCostLineFlags(db, buildLines, "Build material", pricedCapital, memo)
   ];
-  const contractPricedRow = patientTargets.some((target) => memo.contractPricedBooks.has(target.type_id));
+  const contractPricedRow = patientTargets.some(contractPriced);
   for (const target of patientTargets) {
-    if (!memo.contractPricedBooks.has(target.type_id)) continue;
+    if (!contractPriced(target)) continue;
     const contract = memo.contractPrice.get(target.type_id);
     if (!contract) continue;
     flags.push({
@@ -1249,7 +1308,7 @@ export function calculateOffer(
     roi_patient: roiPatient,
     days_of_supply: daysOfSupply,
     days_to_fill: fill.daysToFill,
-    fill_queue_ahead: primaryPatient ? fill.queueAhead : null,
+    fill_queue_ahead: primaryPatient && !primaryCopy ? fill.queueAhead : null,
     avg_daily_volume_28d: avgDailyVolume,
     sell_order_share: sellOrderShare,
     cargo_m3: cargo,

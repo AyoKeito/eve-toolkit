@@ -112,6 +112,9 @@ function sortBy(value: string | undefined): SortBy | undefined {
 
 export function parseOfferQuery(request: FastifyRequest): OfferQuery {
   const query = request.query as QueryRecord;
+  const search = first(query.search);
+  const searching = search !== undefined && searchTokens(search).length > 0;
+  const defaultBpc = first(query.mode) === "manufacturer" ? "manufacture" : searching ? "all" : undefined;
   return {
     n: int(first(query.n)),
     basis: basis(first(query.basis)),
@@ -125,11 +128,12 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     minLpPerDay: num(first(query.minLpPerDay)) ?? 0,
     maxM3: num(first(query.maxM3)),
     jita44Only: bool(first(query.jita44Only)) ?? false,
-    hideSuspicious: bool(first(query.hideSuspicious)) ?? true,
+    hideSuspicious: bool(first(query.hideSuspicious)) ?? !searching,
     hideVanity: bool(first(query.hideVanity)) ?? true,
-    hideNoSecurity: bool(first(query.hideNoSecurity)) ?? true,
-    bpc: bpcMode(first(query.bpc)),
-    includeSpecial: bool(first(query.includeSpecial)),
+    hideNoSecurity: bool(first(query.hideNoSecurity)) ?? false,
+    bpc: bpcMode(first(query.bpc)) ?? defaultBpc,
+    // Older links used the opposite switch. An omitted switch now includes every LP source.
+    standardLpOnly: bool(first(query.standardLpOnly)) ?? (bool(first(query.includeSpecial)) === false),
     level5Missions: level5Missions(first(query.level5Missions)) ?? (bool(first(query.hasLevel5Agent)) ? "only" : "show"),
     hasLevel5Agent: bool(first(query.hasLevel5Agent)),
     showDuplicateStores: bool(first(query.showDuplicateStores)),
@@ -143,13 +147,12 @@ export function parseOfferQuery(request: FastifyRequest): OfferQuery {
     factionStand: num(first(query.factionStand)),
     corpStand: num(first(query.corpStand)),
     maxStanding: num(first(query.maxStanding)),
-    includeFW: bool(first(query.includeFW)),
     runs: boundedInt(first(query.runs), 1, MAX_RUNS),
     lpBudget: num(first(query.lpBudget)),
     iskBudget: num(first(query.iskBudget)),
     lpPerHour: positiveRate(num(first(query.lpPerHour)), DEFAULT_LP_PER_HOUR),
     sortBy: sortBy(first(query.sortBy)),
-    search: first(query.search),
+    search,
     corpSearch: first(query.corpSearch)
   };
 }
@@ -256,7 +259,7 @@ function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
  * |                               | the JS filter lower-cases both sides); empty drops it                 |
  * | showDuplicateStores           | dropped when a corp id is given (a corp list never groups); kept with |
  * |                               | a faction id, whose list groups like the full list                    |
- * | includeFW, includeSpecial,    | defaults when the query is owner-scoped (ownerScoped): an owner scope |
+ * | standardLpOnly,               | defaults when the query is owner-scoped (ownerScoped): an owner scope |
  * | hideNoSecurity                | shows that owner's full catalog whatever they say                     |
  *
  * Repeated parameters are already one value (parseOfferQuery reads the first), unknown ones are
@@ -267,6 +270,12 @@ function applyEconomicsRules(out: OfferQuery, facilityRead: boolean): void {
 export function canonicalOfferQuery(query: OfferQuery): OfferQuery {
   const out: OfferQuery = { ...query };
   if (out.n !== undefined) out.n = clamp(out.n, 1, MAX_OFFER_LIST_SIZE);
+  out.search = canonicalSearch(out.search);
+  // Resolve the implicit build rows before deciding whether facility settings affect the list.
+  if (out.search) {
+    out.bpc ??= "all";
+    out.hideSuspicious ??= false;
+  }
   applyEconomicsRules(out, out.bpc === "manufacture" || out.bpc === "all");
   if (out.maxStanding !== undefined && out.maxStanding >= 10) out.maxStanding = undefined;
   if (out.minVolume !== undefined) out.minVolume = Math.max(0, out.minVolume);
@@ -274,15 +283,13 @@ export function canonicalOfferQuery(query: OfferQuery): OfferQuery {
   if (out.minLp !== undefined && out.minLp <= 0) out.minLp = undefined;
 
   out.sortBy = canonicalSortBy(out.sortBy, out.basis ?? "best");
-  out.search = canonicalSearch(out.search);
   if (out.corp !== undefined) out.faction = undefined;
   const corpNeedle = out.corpSearch?.trim().replace(/[A-Z]+/g, (letters) => letters.toLowerCase());
   out.corpSearch = out.corp === undefined && out.faction === undefined && corpNeedle ? corpNeedle : undefined;
   if (out.corp !== undefined) out.showDuplicateStores = undefined;
   if (ownerScoped(out)) {
-    out.includeFW = undefined;
-    out.includeSpecial = undefined;
-    out.hideNoSecurity = true;
+    out.standardLpOnly = false;
+    out.hideNoSecurity = false;
   }
   return out;
 }

@@ -41,14 +41,13 @@ export interface OfferQuery extends Partial<FeeParams> {
   hideSuspicious?: boolean;
   hideVanity?: boolean;
   hideNoSecurity?: boolean;
-  /** Blueprint-copy row mode. Default "sell". */
+  /** Item searches include both kinds of copy by default. The ordinary leaderboard hides both. */
   bpc?: BpcMode;
-  includeSpecial?: boolean;
+  standardLpOnly?: boolean;
   level5Missions?: Level5MissionsMode;
   hasLevel5Agent?: boolean;
   showDuplicateStores?: boolean;
   maxStanding?: number;
-  includeFW?: boolean;
   runs?: number;
   lpBudget?: number;
   iskBudget?: number;

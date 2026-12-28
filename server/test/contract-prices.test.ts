@@ -15,7 +15,7 @@ import {
   rollupAsks
 } from "../src/calc/contract-prices.js";
 import { suspicious } from "../src/calc/flags.js";
-import { calculateOffer, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
+import { calculateOffer, createOfferCalcMemo, listOfferCalcs, recomputeAndPersist, SELL_VARIANT_OFFSET, summarizeOfferCalc } from "../src/calc/ratio.js";
 import { insertBlueprintRecipe } from "./blueprint-recipe-fixture.js";
 
 function ask(unitPrice: number, isBpc = false, runs: number | null = null) {
@@ -181,7 +181,7 @@ test("calculateOffer values contract-only products on the patient basis with no 
     "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (?, 3, 1700000000, 1780000000, 1, 1, ?)"
   ).run(57144, new Date().toISOString());
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, lpPerHour: 30000 });
+  const row = calculateOffer(db, 1, { hideVanity: false, lpPerHour: 30000 });
   assert.ok(row);
 
   // Patient basis = lowest surviving ask with NO sales tax / broker fee (flat
@@ -245,7 +245,7 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
   // Base row: the manufacture conversion (arrow-free name). Net profit keeps
   // total-realization math; the consumed BPC is paid for in LP, so its contract
   // value is excluded from net profit, capital_required/ROI, and the drawer.
-  const manufacture = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const manufacture = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(manufacture);
   assert.equal(manufacture.offer_name, "Caldari Navy Co-Processor Blueprint (manufacture)");
   assert.equal(manufacture.sales_targets[0]?.type_id, 15677);
@@ -266,7 +266,7 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
 
   // Sell variant at offer_id + SELL_VARIANT_OFFSET: direct contract sale of the
   // BPC, fee-free patient value, flagged, default-visible (is_bpc false).
-  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, includeSpecial: true, lpPerHour: 30000 });
+  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, lpPerHour: 30000 });
   assert.ok(sell);
   assert.equal(sell.offer_id, 1 + SELL_VARIANT_OFFSET);
   assert.equal(sell.offer_name, "Caldari Navy Co-Processor Blueprint (sell)");
@@ -296,7 +296,7 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
   // The manufacture conversion sells a market-traded product: it keeps its
   // hourly extrapolation and never carries the contract-channel marker.
   assert.equal(manufacture.contract_priced, false);
-  const manufactureWithRate = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, lpPerHour: 30000 });
+  const manufactureWithRate = calculateOffer(db, 1, { hideVanity: false, lpPerHour: 30000 });
   assert.ok(manufactureWithRate);
   assert.notEqual(manufactureWithRate.isk_per_hour, null);
 
@@ -305,7 +305,6 @@ test("a contract-priced BPC offer yields both a (manufacture) row and a (sell) v
     listOfferCalcs(db, {
       all: true,
       hideVanity: false,
-      includeSpecial: true,
       hideSuspicious: false,
       hideNoSecurity: false,
       ...(bpc === undefined ? {} : { bpc })
@@ -351,7 +350,6 @@ test("manufacturer mode (bpc=manufacture) is buildables-only: plain direct-item 
     listOfferCalcs(db, {
       all: true,
       hideVanity: false,
-      includeSpecial: true,
       hideSuspicious: false,
       hideNoSecurity: false,
       bpc
@@ -380,7 +378,6 @@ test("manufacturer mode (bpc=manufacture) is buildables-only: plain direct-item 
   const cachedManufacture = listOfferCalcs(db, {
     bpc: "manufacture",
     hideVanity: false,
-    includeSpecial: true,
     hideSuspicious: false,
     hideNoSecurity: false
   })
@@ -422,8 +419,8 @@ test("the (sell) variant does not exist without a fresh contract price", () => {
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 15676, 1)").run();
 
-  assert.equal(calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, includeSpecial: true }), null);
-  const manufacture = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  assert.equal(calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false }), null);
+  const manufacture = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(manufacture);
   // No contract price: no opportunity cost in capital either. Capital is the build cost
   // alone, 100x Tritanium at 5 ISK.
@@ -452,13 +449,82 @@ test("(sell) rows suppress ROI even when the LP-store ISK fee makes capital posi
     "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (15676, 4, 50000000, 52000000, 1, 1, ?)"
   ).run(new Date().toISOString());
 
-  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, includeSpecial: true });
+  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false });
   assert.ok(sell);
   assert.equal(sell.capital_required, 1_000_000); // the token ISK fee, positive
   assert.equal(sell.net_profit_patient, 49_000_000); // 50M contract value - 1M fee
   assert.equal(sell.roi_patient, null); // ~4900% if not suppressed
   assert.equal(sell.roi_instant, null);
 
+  db.close();
+});
+
+test("LP copies use per-run contract asks even with original bids, asks and history for the same type", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  db.exec(`
+    INSERT INTO corporations(corp_id, name, risk_tier, lp_source_tier) VALUES (1000125, 'CONCORD', 'HIGHSEC', 'SPECIAL');
+    INSERT INTO types(type_id, name) VALUES (34, 'Tritanium');
+  `);
+  const beacons = [
+    { type: 60514, name: "CONCORD Rogue Analysis Beacon", ask: 7_400_000, order: null },
+    { type: 92182, name: "CONCORD-Carrier Rogue Analysis Beacon", ask: 7_540_000, order: 999_000_000 }
+  ];
+  for (const { type, name, ask: unit, order } of beacons) {
+    db.prepare("INSERT INTO types(type_id, name) VALUES (?, ?), (?, ?)").run(type, name + " Blueprint", type + 1, name);
+    insertBlueprintRecipe(db, type, type + 1, [{ type_id: 34, quantity: 1 }]);
+    db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (?, 1000125, 9000, 20000000, 'now', '{}')").run(type);
+    db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (?, ?, 5)").run(type, type);
+    db.prepare("INSERT INTO prices(type_id, sell_min, buy_max, sell_order_count, buy_order_count, sell_min_at_jita_44) VALUES (?, ?, 175000, ?, 1, ?)")
+      .run(type, order, order ? 1 : 0, order ? 1 : 0);
+    const book = db.prepare("INSERT INTO prices_book(type_id, side, rank, price, qty, location_id, is_jita44) VALUES (?, ?, 0, ?, 100, 60003760, 1)");
+    book.run(type, "buy", 175_000);
+    if (order) book.run(type, "sell", order);
+    db.prepare("INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days) VALUES (?, 100, 175000, 28)").run(type);
+    db.prepare("INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (?, 3, ?, ?, 1, 5, ?)")
+      .run(type, unit, unit, new Date().toISOString());
+  }
+  // An unrelated offer requires the original. It must still pay its market price
+  // when the memo already holds the price of a copy.
+  db.exec(`
+    INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (99999, 1000125, 10, 0, 'now', '{}');
+    INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (99999, 34, 1);
+    INSERT INTO offer_required_items(offer_id, type_id, quantity) VALUES (99999, 92182, 1);
+  `);
+  const memo = createOfferCalcMemo();
+  const sellIds = [];
+  for (const { type, ask: unit } of beacons) {
+    const id = type + SELL_VARIANT_OFFSET;
+    sellIds.push(id);
+    const row = calculateOffer(db, id, { lpPerHour: 30000, realisticPatient: true }, memo);
+    assert.ok(row);
+    assert.equal(row.sales_targets[0]?.walk.ask?.location_id, null);
+    assert.deepEqual(row.instant_targets[0]?.walk.orders, []);
+    assert.equal(row.product_value_patient, 5 * unit);
+    assert.equal(row.sale_fees_patient, 0);
+    assert.equal(row.isk_per_lp_patient, (5 * unit - 20_000_000) / 9_000);
+    assert.equal(row.net_profit_instant, null);
+    assert.equal(row.isk_per_lp_instant, null);
+    assert.equal(row.avg_daily_volume_28d, null);
+    assert.equal(row.days_to_fill, null);
+    assert.equal(row.fill_queue_ahead, null);
+    assert.equal(row.sellable_lp_per_day, null);
+    assert.equal(row.isk_per_hour, null);
+    assert.deepEqual(row.flags.map((flag) => flag.code), ["CONTRACT_PRICED"]);
+  }
+  const input = calculateOffer(db, 99999, {}, memo);
+  assert.equal(input?.input_cost, 999_000_000);
+  assert.ok(!input?.flags.some((flag) => flag.code === "CONTRACT_PRICED_INPUT"));
+  recomputeAndPersist(db);
+  for (const path of [{}, { runs: 2 }]) {
+    const query = { ...path, bpc: "sell", search: "beacon" } as const;
+    assert.deepEqual(listOfferCalcs(db, query).map((row) => row.offer_id).sort(), sellIds);
+    assert.deepEqual(listOfferCalcs(db, { ...query, minVolume: 1 }), []);
+    assert.deepEqual(listOfferCalcs(db, { ...query, jita44Only: true }), []);
+  }
+  db.exec("UPDATE contract_prices SET is_bpc=0 WHERE type_id=60514");
+  db.exec("UPDATE contract_prices SET updated_at='2001-01-01' WHERE type_id=92182");
+  for (const id of sellIds) assert.equal(calculateOffer(db, id), null, "original and stale contract asks cannot price a copy");
   db.close();
 });
 
@@ -477,7 +543,7 @@ test("calculateOffer prefers real market data over contract asks when both exist
     "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (100, 5, 99999, 99999, 0, NULL, ?)"
   ).run(new Date().toISOString());
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
   assert.equal(row.product_value_patient, 2000);
   assert.equal(row.flags.some((flag) => flag.code === "CONTRACT_PRICED"), false);
@@ -510,7 +576,6 @@ test("contract-priced rows sort last by ISK/hour but keep their real ISK/LP rank
     hideVanity: false,
     hideSuspicious: false,
     hideNoSecurity: false,
-    includeSpecial: true,
     lpPerHour: 30000
   };
   const byHour = listOfferCalcs(db, { ...query, sortBy: "iskPerHour" }).map((row) => row.offer_name);
@@ -528,7 +593,6 @@ test("contract-priced rows sort last by ISK/hour but keep their real ISK/LP rank
     hideVanity: false,
     hideSuspicious: false,
     hideNoSecurity: false,
-    includeSpecial: true,
     lpPerHour: 30000,
     sortBy: "iskPerHour"
   }).map((row) => row.offer_name);

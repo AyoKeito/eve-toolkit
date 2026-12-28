@@ -536,21 +536,36 @@ lock when another connection holds it.
   `409 refresh_busy` at once while a CLI data command or another recompute (scheduled, startup or
   `npm run compute`) holds its lock. Requires `X-Admin-Token`.
 
-LP surfaces exclude SDE corporations without an earnable LP source. The two pirate insurgency
-militias, Malakim Zealots and Commando Guri, count as earnable although they have no agents:
-their LP comes from insurgency sites. Default leaderboard guardrails show all risk tiers,
-standard LP only, `minVolume=0`, suspicious/vanity/blueprint-copy rows hidden, corporations
-without a normal level 4 or 5 Security agent hidden (`hideNoSecurity`), and Jita-4-4-only
-disabled unless requested. `hideNoSecurity` is what keeps the four empire militias and the two
-pirate militias off the default list: none of the six has such an agent. The faction warfare
-filter (`includeFW`) hides nothing, because no fetcher or import sets `offer_meta.is_fw`.
-Selecting a specific corporation or faction relaxes the discovery guardrails and returns that
-owner's full catalog.
+The leaderboard, item search and Manufacturer mode include all stores with an earnable LP
+source by default. This includes CONCORD, DED, ORE, the empire militias and the pirate
+insurgency militias Malakim Zealots and Commando Guri. The last two have no agents and pay LP
+for insurgency sites. **Standard LP only** (`standardLpOnly=true`) excludes special sources
+such as CONCORD and DED. **Sec L4+** (`hideNoSecurity=true`) requires a level 4 or 5 Security
+agent. Selecting an owner bypasses both filters. Older links using `includeSpecial=false`
+still select standard LP only. The retired `includeFW` parameter has no effect.
+
+The ordinary leaderboard shows all access tiers with `minVolume=0`, **No warns** and
+**No vanity** enabled, blueprint copies hidden and Jita-only pricing off. An item search
+with at least one term defaults to `bpc=all` and `hideSuspicious=false`. Manufacturer mode
+defaults to `bpc=manufacture` even during a search. Explicit BPC and warning selections
+override these defaults. The page restores the previous filters when leaving each view.
+
+A direct sale of a blueprint copy requires a fresh `is_bpc=1` contract quote per run.
+Originals can share the same type ID. Their bids, asks and trading history provide no price
+or volume estimate for the copy. Build minerals (SDE group 18) use saved Jita 4-4 asks
+first, then other orders in The Forge for any shortfall. If the saved orders run out,
+the calculator estimates missing units at the highest ask used and flags insufficient depth.
+Costs, ISK budget limits, the Jita filter and warnings all use that sourcing rule. Other
+inputs retain regional pricing.
+
 Rows below 100 units and 250M ISK of average daily market volume get `LOW_VOLUME`.
 A known `sellable_lp_per_day` below 30,000 on the selected valuation basis adds
-`LOW_LP_PER_DAY`, regardless of `minLpPerDay` or `lpPerHour`. Each counts as one warning.
-With both warnings, the default **No warns** filter hides the row.
-A row whose required input or build material has no Jita sell orders and no fresh
+`LOW_LP_PER_DAY`, regardless of `minLpPerDay` or `lpPerHour`. Both flags stay visible.
+When both describe the output, **No warns** counts them once. Low volume on a required
+input or build material counts independently. A strong flag or two independent warnings
+hide the row while **No warns** is on.
+
+A row whose required input or build material has no regional sell orders and no fresh
 public-contract ask (read within the last 30 days) gets the strong `UNPRICED_INPUT` flag, shows
 its cost and profit as unknown instead of pricing that leg at 0, and is hidden with the other
 suspicious rows. An output with no sell order and no contract ask has no

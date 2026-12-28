@@ -233,9 +233,10 @@ function* buildSnapshotSteps(db: Db, token: string): Generator<void, MarketSnaps
 
   const contractPrice = new Map<number, ContractPriceRow>();
   yield* eachRow<ContractPriceRow & { type_id: number }>(
-    db.prepare("SELECT type_id, ask_min, ask_median, ask_count, updated_at FROM contract_prices").iterate(),
+    db.prepare("SELECT type_id, is_bpc, ask_min, ask_median, ask_count, updated_at FROM contract_prices").iterate(),
     (row) =>
       contractPrice.set(row.type_id, {
+        is_bpc: row.is_bpc,
         ask_min: row.ask_min,
         ask_median: row.ask_median,
         ask_count: row.ask_count,

@@ -182,6 +182,8 @@ export function rebuildContractPrices(db: Db, now = new Date()): number {
 }
 
 export interface ContractPriceRow {
+  /** Only a copy rollup quotes an LP blueprint per run. */
+  is_bpc: number;
   ask_min: number;
   ask_median: number;
   ask_count: number;
@@ -194,7 +196,8 @@ export interface ContractPriceRow {
 export function freshContractPrice(row: ContractPriceRow | null | undefined, now = new Date()): ContractPriceRow | null {
   if (!row) return null;
   const freshCutoff = now.getTime() - contractPriceFreshDays * 24 * 60 * 60 * 1000;
-  if (Date.parse(row.updated_at) < freshCutoff) return null;
+  const updatedAt = Date.parse(row.updated_at);
+  if (!Number.isFinite(updatedAt) || updatedAt < freshCutoff) return null;
   return row;
 }
 
@@ -202,7 +205,7 @@ export function freshContractPrice(row: ContractPriceRow | null | undefined, now
  * (is_bpc=1) ask_min/ask_median are PER RUN, matching the offer-quantity-as-runs
  * convention of LP blueprint offers. */
 export function getContractPrice(db: Db, typeId: number, now = new Date()): ContractPriceRow | null {
-  const row = prepareCached(db, "SELECT ask_min, ask_median, ask_count, updated_at FROM contract_prices WHERE type_id=?")
+  const row = prepareCached(db, "SELECT is_bpc, ask_min, ask_median, ask_count, updated_at FROM contract_prices WHERE type_id=?")
     .get(typeId) as ContractPriceRow | undefined;
   return freshContractPrice(row, now);
 }

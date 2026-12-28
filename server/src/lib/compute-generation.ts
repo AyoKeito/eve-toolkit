@@ -70,7 +70,9 @@ import { prepareCached } from "./prepare-cache.js";
 // ignored that filter and could include offers below the requested minimum.
 // Bumped 20 -> 21: v20 rows lack LOW_LP_PER_DAY and can pass No warns despite
 // having another warning alongside daily demand below 30,000 LP.
-const responsePayloadVersion = 21;
+// v22 includes every LP store by default, broadens item searches and revises demand flags,
+// copy-contract valuations and manufacturing mineral costs.
+const responsePayloadVersion = 22;
 
 export interface ComputeDirtyMarker {
   seq: number;
@@ -119,9 +121,20 @@ export function responseEtag(generation: number, signature: string): string {
   return `W/"gen-${Math.max(0, Math.trunc(generation))}-v${responsePayloadVersion}-${hash}"`;
 }
 
+/**
+ * The candidate index carries prices, sell variants and warning counts. Invalidating
+ * only the response bodies would still filter and rank against the previous rules.
+ * The marker is published in the same transaction as the generation and search index.
+ */
+export function calcNeedsRefresh(db: Db): boolean {
+  const generation = currentComputeGeneration(db);
+  return generation > 0 && readKvString(db, "calc_payload_etag") !== computeGenerationEtag(generation);
+}
+
 export function bumpComputeGeneration(db: Db): number {
   const next = readKvNumber(db, "compute_generation") + 1;
   writeKv(db, "compute_generation", String(next));
+  writeKv(db, "calc_payload_etag", computeGenerationEtag(next));
   return next;
 }
 

@@ -31,6 +31,8 @@ export interface QualityFlag {
   code: QualityFlagCode;
   severity: FlagSeverity;
   message: string;
+  /** Signals for the same risk stay visible but count once toward No warns. */
+  warningGroup?: "outputDemand";
 }
 
 export interface FlagInputs {
@@ -87,6 +89,7 @@ export function lowLpPerDayFlag(lpPerDay: number | null): QualityFlag | null {
   return {
     code: "LOW_LP_PER_DAY",
     severity: "warn",
+    warningGroup: "outputDemand",
     message: "Estimated demand on this side of the market is below 30,000 LP/day."
   };
 }
@@ -257,12 +260,19 @@ export function contractPricedInputFlag(leg: string, asks: ContractAsks): Qualit
 export function countFlags(flags: QualityFlag[]): { warn: number; strong: number } {
   let warn = 0;
   let strong = 0;
+  let countedOutputDemand = false;
   for (const flag of flags) {
     // NICHE_DEMAND only ever rides along with CONTRACT_PRICED, annotating the
     // same contract-only sales channel with demand math. Counting both would
     // make every such pair suspicious-by-construction and bury the rows the
     // BPC filter just opted into.
     if (flag.code === "NICHE_DEMAND") continue;
+    // LP/day uses the primary output's trading volume. A scarce material or
+    // required input is a separate risk even if it also has LOW_VOLUME.
+    if (flag.severity === "warn" && flag.warningGroup === "outputDemand") {
+      if (countedOutputDemand) continue;
+      countedOutputDemand = true;
+    }
     if (flag.severity === "warn") warn++;
     else if (flag.severity === "strong") strong++;
   }

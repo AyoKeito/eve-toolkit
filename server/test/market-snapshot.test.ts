@@ -99,7 +99,7 @@ function buildFixture(): Db {
   return db;
 }
 
-const QUERY = { hideVanity: false, includeSpecial: true };
+const QUERY = { hideVanity: false };
 
 /** Strips per-run computed_at fields so two calc passes compare byte-identical. */
 function stripComputedAt(value: unknown): unknown {

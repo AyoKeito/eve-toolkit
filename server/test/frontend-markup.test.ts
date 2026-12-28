@@ -392,17 +392,17 @@ test("phone leaderboard cards keep four key metrics and collapse filters by defa
 
 test("dense filters and status chips expose explanatory hover tooltips", () => {
   for (const tooltip of [
-    "Search item and offer names in the loaded leaderboard.",
+    "Search item and offer names across LP stores. Searches include warned offers and blueprint copies by default.",
     "Type a corporation or faction name, then pick a matching LP store owner.",
     "Hide rows below this 28-day average daily market volume.",
     "Hide rows above this packaged cargo volume.",
     "Runs scales LP, ISK, input, build, and market-depth calculations.",
     "Calculate ISK/hr from the active valuation basis and your LP earning rate. A blank, zero or negative rate uses the 30000 default.",
-    "Require every output, required input, and build material sell price to have its cheapest order in Jita 4-4.",
-    "Hide rows with strong warnings or multiple warning flags.",
+    "Require Jita 4-4 prices for every output, required input and build material.",
+    "Hide rows with a strong warning or two independent warnings. Low output volume and low LP/day count together.",
     "Exclude skins and other vanity offers from the leaderboard.",
-    "Hide corporations with no normal level 4 or 5 Security agents.",
-    "Include faction warfare LP-store offers.",
+    "Only show corporations with level 4 or 5 Security agents. This excludes militia and ORE stores.",
+    "Limit the ranking to standard LP stores. Excludes CONCORD and DED.",
     "Market prices: hot every 15 minutes, cold hourly.",
     "Choose which columns the table shows. The choice is remembered in this browser."
   ]) {
@@ -655,8 +655,7 @@ test("quality filters are visible labeled buttons backed by hidden checkbox stat
     "hideSuspicious",
     "hideVanity",
     "hideNoSecurity",
-    "includeFW",
-    "includeSpecial",
+    "standardLpOnly",
     "showDuplicateStores"
   ]) {
     assert.match(block, new RegExp(`<input id="${id}" name="${id}" type="checkbox"[^>]*hidden`), id);
@@ -667,8 +666,7 @@ test("quality filters are visible labeled buttons backed by hidden checkbox stat
     ["hideSuspicious", "No warns"],
     ["hideVanity", "No vanity"],
     ["hideNoSecurity", "Sec L4\\+"],
-    ["includeFW", "FW"],
-    ["includeSpecial", "Special"],
+    ["standardLpOnly", "Standard LP only"],
     ["showDuplicateStores", "Dupes"]
   ])) {
     assert.match(block, new RegExp(`data-quality-toggle="${id}"[\\s\\S]*?<span class="quality-label">${label}<\\/span>`), id);
@@ -677,8 +675,8 @@ test("quality filters are visible labeled buttons backed by hidden checkbox stat
   assert.match(block, /data-quality-toggle="hideVanity"[^>]*aria-label="Hide vanity"[^>]*aria-pressed="true"/);
   assert.match(block, /<input id="hideSuspicious" name="hideSuspicious" type="checkbox" checked hidden \/>/);
   assert.match(block, /data-quality-toggle="hideSuspicious"[^>]*aria-label="Hide suspicious"[^>]*aria-pressed="true"/);
-  assert.match(block, /<input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" checked hidden \/>/);
-  assert.match(block, /data-quality-toggle="hideNoSecurity"[^>]*aria-label="Hide no Security L4\+"[^>]*aria-pressed="true"/);
+  assert.match(block, /<input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" hidden \/>/);
+  assert.match(block, /data-quality-toggle="hideNoSecurity"[^>]*aria-label="Security L4\+ only"[^>]*aria-pressed="false"/);
   assert.match(appJs, /syncQualityToggleButtons/);
   assert.match(appJs, /data-quality-toggle/);
   assert.match(appJs, /dataset\.qualityToggle/);
@@ -692,16 +690,18 @@ test("quality filters expose a checked vanity exclusion control", () => {
   assert.match(flagsJs, /VANITY:\s*"sparkles"/);
 });
 
-test("quality filters expose a checked level 4 or 5 Security agent exclusion control", () => {
-  assert.match(html, /<input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" checked hidden \/>/);
-  assert.match(html, /data-quality-toggle="hideNoSecurity"[^>]*aria-label="Hide no Security L4\+"/);
+test("quality filters expose an optional level 4 or 5 Security agent control", () => {
+  assert.match(html, /<input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" hidden \/>/);
+  assert.match(html, /data-quality-toggle="hideNoSecurity"[^>]*aria-label="Security L4\+ only"/);
   assert.match(appJs, /"hideNoSecurity"/);
 });
 
-test("quality filters expose a special LP store opt-in control", () => {
-  assert.match(html, /<input id="includeSpecial" name="includeSpecial" type="checkbox" hidden \/>/);
-  assert.match(html, /data-quality-toggle="includeSpecial"[^>]*aria-label="Include special LP"/);
-  assert.match(appJs, /"includeSpecial"/);
+test("Standard LP only is optional and the FW and Special switches are gone", () => {
+  assert.match(html, /<input id="standardLpOnly" name="standardLpOnly" type="checkbox" hidden \/>/);
+  assert.match(html, /data-quality-toggle="standardLpOnly"[^>]*aria-label="Standard LP only"[^>]*aria-pressed="false"/);
+  assert.match(appJs, /"standardLpOnly"/);
+  assert.doesNotMatch(html, /includeSpecial|includeFW/);
+  assert.doesNotMatch(appJs, /includeFW/);
 });
 
 test("quality filters expose an opt-in Jita-priced rows control", () => {
@@ -737,7 +737,7 @@ test("quality filters no longer expose a level 5 agent checkbox", () => {
 
 test("leaderboard shows skeleton rows and reuses session-cached responses while fetching", () => {
   assert.match(appJs, /function renderLoadingRows/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v6:"/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v7:"/);
   assert.match(appJs, /const storage = window\.sessionStorage;/);
   assert.match(appJs, /await loadCachedThenNetwork\(\{\s*cache: rowCache,/);
   assert.match(appJs, /if \(cachedRows\) \{\s*showRows\(cachedRows\);\s*\} else \{\s*renderLoadingRows\(\);/);
@@ -983,8 +983,7 @@ test("the filter panel keeps four controls in view and folds the rest behind Adv
     "hideSuspicious",
     "hideVanity",
     "hideNoSecurity",
-    "includeFW",
-    "includeSpecial",
+    "standardLpOnly",
     "showDuplicateStores",
     "realisticPatient",
     "bpc",

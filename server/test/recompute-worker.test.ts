@@ -853,8 +853,6 @@ test(
       n: 1000,
       sortBy: "instant",
       maxRiskTier: "NULLSEC",
-      includeFW: true,
-      includeSpecial: true,
       hideNoSecurity: false,
       hideSuspicious: false,
       hideVanity: false,

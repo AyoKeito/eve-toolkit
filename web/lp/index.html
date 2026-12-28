@@ -116,7 +116,7 @@
           <section class="filter-group">
           <label>
             Search item
-            <input id="search" name="search" type="search" placeholder="Type item or offer..." title="Search item and offer names in the loaded leaderboard." />
+            <input id="search" name="search" type="search" placeholder="Type item or offer..." title="Search item and offer names across LP stores. Searches include warned offers and blueprint copies by default." />
           </label>
           <label>
             Corporation / Faction
@@ -230,18 +230,17 @@
             <input id="jita44Only" name="jita44Only" type="checkbox" hidden />
             <input id="hideSuspicious" name="hideSuspicious" type="checkbox" checked hidden />
             <input id="hideVanity" name="hideVanity" type="checkbox" checked hidden />
-            <input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" checked hidden />
-            <input id="includeFW" name="includeFW" type="checkbox" hidden />
-            <input id="includeSpecial" name="includeSpecial" type="checkbox" hidden />
+            <input id="hideNoSecurity" name="hideNoSecurity" type="checkbox" hidden />
+            <input id="standardLpOnly" name="standardLpOnly" type="checkbox" hidden />
             <input id="showDuplicateStores" name="showDuplicateStores" type="checkbox" hidden />
             <input id="realisticPatient" name="realisticPatient" type="checkbox" hidden />
           </div>
           <div class="quality-toggle-grid" role="group" aria-label="Quality filters">
-            <button type="button" data-quality-toggle="jita44Only" aria-label="Jita-priced only" title="Require every output, required input, and build material sell price to have its cheapest order in Jita 4-4." aria-pressed="false">
+            <button type="button" data-quality-toggle="jita44Only" aria-label="Jita-priced only" title="Require Jita 4-4 prices for every output, required input and build material." aria-pressed="false">
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 21s6-4.6 6-10a6 6 0 1 0-12 0c0 5.4 6 10 6 10Z" /><path d="m9.5 11 1.6 1.6 3.4-3.7" /></svg>
               <span class="quality-label">Jita</span>
             </button>
-            <button type="button" data-quality-toggle="hideSuspicious" aria-label="Hide suspicious" title="Hide rows with strong warnings or multiple warning flags." aria-pressed="true">
+            <button type="button" data-quality-toggle="hideSuspicious" aria-label="Hide suspicious" title="Hide rows with a strong warning or two independent warnings. Low output volume and low LP/day count together." aria-pressed="true">
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 2 20h20L12 3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>
               <span class="quality-label">No warns</span>
             </button>
@@ -249,17 +248,13 @@
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3l1.2 4.2L17 8.5l-3.8 1.3L12 14l-1.2-4.2L7 8.5l3.8-1.3L12 3Z" /><path d="M5 13l.7 2.3L8 16l-2.3.7L5 19l-.7-2.3L2 16l2.3-.7L5 13Z" /><path d="M19 14l.6 1.8 1.9.7-1.9.7L19 19l-.6-1.8-1.9-.7 1.9-.7L19 14Z" /></svg>
               <span class="quality-label">No vanity</span>
             </button>
-            <button type="button" data-quality-toggle="hideNoSecurity" aria-label="Hide no Security L4+" title="Hide corporations with no normal level 4 or 5 Security agents." aria-pressed="true">
+            <button type="button" data-quality-toggle="hideNoSecurity" aria-label="Security L4+ only" title="Only show corporations with level 4 or 5 Security agents. This excludes militia and ORE stores." aria-pressed="false">
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 5 3 8 7 10 4-2 7-5 7-10V6l-7-3Z" /><path d="M9 12h6" /><path d="M12 9v6" /></svg>
               <span class="quality-label">Sec L4+</span>
             </button>
-            <button type="button" data-quality-toggle="includeFW" aria-label="Include FW" title="Include faction warfare LP-store offers." aria-pressed="false">
-              <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 21V4" /><path d="M5 5h11l-2 4 2 4H5" /></svg>
-              <span class="quality-label">FW</span>
-            </button>
-            <button type="button" data-quality-toggle="includeSpecial" aria-label="Include special LP" title="Include special-source stores such as DED and CONCORD." aria-pressed="false">
+            <button type="button" data-quality-toggle="standardLpOnly" aria-label="Standard LP only" title="Limit the ranking to standard LP stores. Excludes CONCORD and DED." aria-pressed="false">
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 20 12 12 21 4 12 12 3Z" /><path d="M12 8v8" /><path d="M8 12h8" /></svg>
-              <span class="quality-label">Special</span>
+              <span class="quality-label">Standard LP only</span>
             </button>
             <button type="button" data-quality-toggle="showDuplicateStores" aria-label="Show duplicate stores" title="Show every corporation store row instead of grouping identical offer economics." aria-pressed="false">
               <svg class="quality-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 3 8l9 5 9-5-9-5Z" /><path d="M3 12l9 5 9-5" /><path d="M3 16l9 5 9-5" /></svg>

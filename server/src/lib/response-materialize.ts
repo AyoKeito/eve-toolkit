@@ -94,11 +94,13 @@ export function normalizeOfferQuery(query: OfferQuery): Record<string, string | 
   if (query.minLpPerDay !== undefined && query.minLpPerDay > 0) out.minLpPerDay = query.minLpPerDay;
   if (query.maxM3 !== undefined) out.maxM3 = query.maxM3;
   if (query.jita44Only) out.jita44Only = true;
-  if (query.hideSuspicious === false) out.hideSuspicious = false;
+  // The same switch can tighten an item search or relax the ordinary leaderboard.
+  const searching = Boolean(query.search);
+  if (query.hideSuspicious !== undefined && query.hideSuspicious === searching) out.hideSuspicious = query.hideSuspicious;
   if (query.hideVanity === false) out.hideVanity = false;
-  if (query.hideNoSecurity === false) out.hideNoSecurity = false;
-  if (query.bpc !== undefined && query.bpc !== "none") out.bpc = query.bpc;
-  if (query.includeSpecial) out.includeSpecial = true;
+  if (query.hideNoSecurity) out.hideNoSecurity = true;
+  if (query.bpc !== undefined && query.bpc !== (searching ? "all" : "none")) out.bpc = query.bpc;
+  if (query.standardLpOnly) out.standardLpOnly = true;
   if (query.level5Missions !== undefined && query.level5Missions !== "show") out.level5Missions = query.level5Missions;
   if (query.showDuplicateStores) out.showDuplicateStores = true;
   if (query.acc !== undefined && query.acc !== 0) out.acc = query.acc;
@@ -115,7 +117,6 @@ export function normalizeOfferQuery(query: OfferQuery): Record<string, string | 
   if (query.factionStand !== undefined && query.factionStand !== 0) out.factionStand = query.factionStand;
   if (query.corpStand !== undefined && query.corpStand !== 0) out.corpStand = query.corpStand;
   if (query.maxStanding !== undefined && query.maxStanding !== 0) out.maxStanding = query.maxStanding;
-  if (query.includeFW) out.includeFW = true;
   if (query.runs !== undefined) out.runs = query.runs;
   if (query.lpBudget !== undefined) out.lpBudget = query.lpBudget;
   if (query.iskBudget !== undefined) out.iskBudget = query.iskBudget;
@@ -372,12 +373,9 @@ function canonicalOfferRowsInOrder(db: Db, sortBy: SortBy, basis: Basis): Summar
     FROM calc
     JOIN offers o ON o.offer_id=(CASE WHEN calc.offer_id >= ${SELL_VARIANT_OFFSET} THEN calc.offer_id - ${SELL_VARIANT_OFFSET} ELSE calc.offer_id END)
     JOIN corporations corp ON corp.corp_id=calc.corp_id
-    WHERE calc.lp_source_tier!='SPECIAL'
-      AND calc.is_fw=0
-      AND calc.is_vanity=0
+    WHERE calc.is_vanity=0
       AND calc.is_suspicious=0
       AND corp.has_earnable_lp_source=1
-      AND corp.has_l4_l5_security_agent=1
       AND calc.has_manufactured_bpc=0
       AND calc.offer_id < ${SELL_VARIANT_OFFSET}
       AND COALESCE(calc.avg_daily_volume_28d, 0)>=0

@@ -516,7 +516,7 @@ select {
 
 .quality-toggle-grid {
   display: grid;
-  /* 8 toggles in two rows of four */
+  /* The longer Standard LP label spans two columns in the second row. */
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 3px;
 }
@@ -532,6 +532,10 @@ select {
   color: var(--muted);
   font-size: 10px;
   line-height: 1;
+}
+
+.quality-toggle-grid button[data-quality-toggle="standardLpOnly"] {
+  grid-column: span 2;
 }
 
 .quality-toggle-grid button[aria-pressed="true"] {

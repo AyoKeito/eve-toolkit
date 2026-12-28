@@ -46,7 +46,7 @@ test("calculateOffer keeps the source order metadata of the ask a listing is val
     VALUES (100, 'sell', 0, 12345, 1200000, 5, 60003760, 30000142, 1)
   `).run();
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
 
   assert.ok(row);
   assert.equal(row.sales_targets[0]?.walk.ask?.order_id, 12345);
@@ -114,7 +114,7 @@ test("noMarketFees zeroes sales tax and broker fee on the contract-sale listing 
 
   // Default market sale: the patient channel pays sales tax (7.5%) + broker (3%);
   // the instant channel hits the bid and pays sales tax only.
-  const market = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const market = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(market);
   assert.equal(market.fees.salesTaxRate, 0.075);
   assert.equal(market.fees.brokerFeeRate, 0.03);
@@ -126,7 +126,7 @@ test("noMarketFees zeroes sales tax and broker fee on the contract-sale listing 
   // pays neither fee and nets the gross. (Skill sliders floor at 3.375% tax / 1% broker and
   // can never reach this.) A contract cannot fill a buy order: selling into bids is still a
   // market sale and pays the full sales tax.
-  const contract = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, noMarketFees: true });
+  const contract = calculateOffer(db, 1, { hideVanity: false, noMarketFees: true });
   assert.ok(contract);
   assert.equal(contract.net_profit_patient, 60_000_000);
   assert.ok(Math.abs((contract.net_profit_instant ?? NaN) - 50_000_000 * (1 - 0.075)) < 1e-6); // 46.25M, not 50M
@@ -138,7 +138,7 @@ test("noMarketFees zeroes sales tax and broker fee on the contract-sale listing 
   assert.deepEqual(contract.patient_fees, { salesTaxRate: 0, brokerFeeRate: 0 });
 
   // Accounting V lowers the instant sale's tax to 3.375%; the contract listing stays fee-free.
-  const skilled = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, noMarketFees: true, acc: 5 });
+  const skilled = calculateOffer(db, 1, { hideVanity: false, noMarketFees: true, acc: 5 });
   assert.ok(skilled);
   assert.equal(skilled.net_profit_patient, 60_000_000);
   assert.ok(Math.abs((skilled.net_profit_instant ?? NaN) - 50_000_000 * (1 - 0.03375)) < 1e-6);
@@ -163,7 +163,7 @@ test("noMarketFees bypasses the cached calc rows persisted with default fees", (
 
   // A noMarketFees query must force the live path, not return the cached default-fee
   // net (53.7M). cacheEligible() treats noMarketFees as a custom-fee override.
-  const baseQuery = { hideVanity: false, hideSuspicious: false, hideNoSecurity: false, includeSpecial: true } as const;
+  const baseQuery = { hideVanity: false, hideSuspicious: false, hideNoSecurity: false } as const;
   const cached = listOfferCalcs(db, baseQuery);
   assert.equal(cached.length, 1);
   assert.ok(Math.abs((cached[0].net_profit_patient ?? NaN) - 60_000_000 * (1 - 0.075 - 0.03)) < 1e-6); // 53.7M, cached
@@ -195,7 +195,7 @@ test("a non-default facility forces the live path so ME and job cost apply", () 
 
   // Persist default-view rows (NPC facility, ME-0): build_cost = 500.
   recomputeAndPersist(db);
-  const baseQuery = { hideVanity: false, hideSuspicious: false, hideNoSecurity: false, includeSpecial: true, bpc: "manufacture" } as const;
+  const baseQuery = { hideVanity: false, hideSuspicious: false, hideNoSecurity: false, bpc: "manufacture" } as const;
   const cached = listOfferCalcs(db, baseQuery);
   assert.equal(cached.length, 1);
   assert.equal(cached[0].build_cost, 500); // ME-0 cached row
@@ -270,7 +270,7 @@ test("default offer list includes nullsec and legacy wormhole risk tiers when no
   insertPrice.run(200);
   insertPrice.run(300);
 
-  const rows = listOfferCalcs(db, { hideVanity: false, includeFW: true, n: 10 });
+  const rows = listOfferCalcs(db, { hideVanity: false, n: 10 });
 
   assert.deepEqual(rows.map((row) => row.corp_name).sort(), ["High Corp", "Low Corp", "Wormhole Corp"]);
 
@@ -685,7 +685,6 @@ test("default offer list takes ranked candidates from the precomputed calc table
     maxRiskTier: "HIGHSEC",
     minVolume: 0,
     hideVanity: false,
-    includeFW: true,
     sortBy: "instant",
     n: 1
   });
@@ -722,7 +721,6 @@ test("offer list ignores ascending sort direction requests", () => {
   const rows = listOfferCalcs(db, {
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     sortBy: "lp",
     sortDir: "asc",
     n: 2
@@ -768,7 +766,6 @@ test("offer list exposes and sorts by average daily market volume", () => {
     maxRiskTier: "HIGHSEC",
     minVolume: 0,
     hideVanity: false,
-    includeFW: true,
     sortBy: "volume",
     n: 2
   });
@@ -810,7 +807,6 @@ test("offer search matches item names without matching corporation names", () =>
   const rows = listOfferCalcs(db, {
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     search: "Search",
     n: 10
   });
@@ -869,7 +865,6 @@ test("global offer list groups identical store economics by default", () => {
   const grouped = listOfferCalcs(db, {
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10
   });
 
@@ -887,7 +882,6 @@ test("global offer list groups identical store economics by default", () => {
   const raw = listOfferCalcs(db, {
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     showDuplicateStores: true,
     n: 10
   });
@@ -933,7 +927,7 @@ function seedCachedOffers(
   }
 }
 
-const cachedListQuery = { maxRiskTier: "HIGHSEC", hideVanity: false, includeFW: true } as const;
+const cachedListQuery = { maxRiskTier: "HIGHSEC", hideVanity: false } as const;
 
 test("cached offer list merges every store of the group that fills the page", () => {
   const db = new Database(":memory:");
@@ -986,7 +980,7 @@ test("cached offer list keeps merging a page's last group past a tied row with d
   db.close();
 });
 
-test("default global offer list excludes special LP stores unless opted in", () => {
+test("default global list includes DED and Standard LP only excludes it on both paths", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -1032,16 +1026,12 @@ test("default global offer list excludes special LP stores unless opted in", () 
   insertCalc.run(1, 1, 1_000);
   insertCalc.run(2, 1000137, 10_000);
 
-  assert.deepEqual(
-    listOfferCalcs(db, { maxRiskTier: "HIGHSEC", hideVanity: false, n: 10 }).map((row) => row.offer_name),
-    ["Standard Module"]
-  );
-  assert.deepEqual(
-    listOfferCalcs(db, { maxRiskTier: "HIGHSEC", hideVanity: false, includeSpecial: true, n: 10 }).map(
-      (row) => row.offer_name
-    ),
-    ["Special Module", "Standard Module"]
-  );
+  for (const path of [{}, { runs: 1 }]) {
+    const query = { ...path, maxRiskTier: "HIGHSEC", hideVanity: false, n: 10 } as const;
+    assert.deepEqual(listOfferCalcs(db, query).map((row) => row.offer_name), ["Special Module", "Standard Module"]);
+    assert.deepEqual(listOfferCalcs(db, { ...query, standardLpOnly: true }).map((row) => row.offer_name), ["Standard Module"]);
+    assert.deepEqual(listOfferCalcs(db, { ...query, standardLpOnly: true, corp: 1000137 }).map((row) => row.offer_name), ["Special Module"]);
+  }
 
   db.close();
 });
@@ -1080,7 +1070,7 @@ test("BPC cost-leg quality issues contribute row flags", () => {
   insertHistory.run(200, 1_000_000, 3_000_000);
   insertHistory.run(300, 1_000_000, 1_000_000);
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
 
   assert.ok(row);
   assert.ok(row.flags.some((flag) => flag.code === "PRICE_SPIKE" && flag.message.includes("Manipulated Input")));
@@ -1112,7 +1102,7 @@ test("BPC calculations read normalized blueprint product and material tables", (
   insertPrice.run(101, 1_000_000, 1_000_000);
   insertPrice.run(300, 10_000, 10_000);
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
 
   assert.ok(row);
   assert.equal(row.sales_targets[0]?.type_id, 101);
@@ -1156,7 +1146,7 @@ test("required input off-hub flags collapse into one strong summary", () => {
   insertHistory.run(200, 2_000_000, 2_000_000);
   insertHistory.run(201, 2_000_000, 2_000_000);
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
 
   assert.ok(row);
   const offHubFlags = row.flags.filter((flag) => flag.code === "OFF_HUB");
@@ -1234,7 +1224,7 @@ test("recompute ranks the hot price tier from the rows the default leaderboard s
   db.close();
 });
 
-test("offer list hides corporations without level 4 or 5 Security agents by default", () => {
+test("Sec L4+ optionally hides corporations without level 4 or 5 Security agents", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -1260,34 +1250,24 @@ test("offer list hides corporations without level 4 or 5 Security agents by defa
   const defaultRows = listOfferCalcs(db, {
     maxRiskTier: "NULLSEC",
     hideVanity: false,
-    includeFW: true,
     showDuplicateStores: true,
     n: 10
   });
-  const optOutRows = listOfferCalcs(db, {
-    maxRiskTier: "NULLSEC",
-    hideVanity: false,
-    includeFW: true,
-    hideNoSecurity: false,
-    showDuplicateStores: true,
-    n: 10
-  });
-
-  assert.deepEqual(defaultRows.map((row) => row.corp_name), ["Security Navy"]);
-  assert.deepEqual(optOutRows.map((row) => row.corp_name).sort(), ["Outer Ring Excavations", "Security Navy"]);
+  const securityRows = listOfferCalcs(db, { hideNoSecurity: true, showDuplicateStores: true });
+  assert.deepEqual(defaultRows.map((row) => row.corp_name).sort(), ["Outer Ring Excavations", "Security Navy"]);
+  assert.deepEqual(securityRows.map((row) => row.corp_name), ["Security Navy"]);
 
   db.close();
 });
 
-test("explicit corp selection relaxes FW and no-security discovery filters", () => {
+test("militia offers are visible by default and an explicit owner overrides Sec L4+", () => {
   const db = new Database(":memory:");
   migrate(db);
 
   db.prepare(
     "INSERT INTO corporations(corp_id, name, risk_tier, has_l4_l5_security_agent) VALUES (1, 'Security Navy', 'HIGHSEC', 1)"
   ).run();
-  // FW militia with no level 4/5 Security agents — excluded from the global
-  // leaderboard by both the includeFW=off default and hideNoSecurity=on default.
+  // This militia has no level 4 or 5 Security agents.
   db.prepare(
     "INSERT INTO corporations(corp_id, name, risk_tier, has_l4_l5_security_agent) VALUES (2, '24th Imperial Crusade', 'HIGHSEC', 0)"
   ).run();
@@ -1305,19 +1285,19 @@ test("explicit corp selection relaxes FW and no-security discovery filters", () 
   insertPrice.run(100);
   insertPrice.run(200);
 
-  // Global leaderboard (default toggles): the FW, no-security militia is absent.
-  const globalRows = listOfferCalcs(db, { maxRiskTier: "NULLSEC", hideVanity: false, showDuplicateStores: true, n: 10 });
-  assert.deepEqual(globalRows.map((row) => row.corp_name), ["Security Navy"]);
-
-  // Scoping to that corp shows its catalog despite the default includeFW=off +
-  // hideNoSecurity=on toggles (regression: previously returned an empty table).
-  const corpRows = listOfferCalcs(db, { maxRiskTier: "NULLSEC", hideVanity: false, showDuplicateStores: true, corp: 2, n: 10 });
-  assert.deepEqual(corpRows.map((row) => row.corp_name), ["24th Imperial Crusade"]);
+  recomputeAndPersist(db);
+  for (const path of [{}, { runs: 1 }]) {
+    const names = (params: { corp?: number; hideNoSecurity?: boolean }) =>
+      listOfferCalcs(db, { ...path, ...params, showDuplicateStores: true }).map((row) => row.corp_name).sort();
+    assert.deepEqual(names({}), ["24th Imperial Crusade", "Security Navy"]);
+    assert.deepEqual(names({ hideNoSecurity: true }), ["Security Navy"]);
+    assert.deepEqual(names({ hideNoSecurity: true, corp: 2 }), ["24th Imperial Crusade"]);
+  }
 
   db.close();
 });
 
-test("recompute persists corporations without level 4 or 5 Security agents for opt-out queries", () => {
+test("recompute retains corporations without level 4 or 5 Security agents on the default board", () => {
   const db = new Database(":memory:");
   migrate(db);
 
@@ -1343,17 +1323,15 @@ test("recompute persists corporations without level 4 or 5 Security agents for o
   recomputeAndPersist(db);
 
   const persistedCorpIds = db.prepare("SELECT corp_id FROM calc ORDER BY corp_id").pluck().all();
-  const optOutRows = listOfferCalcs(db, {
+  const defaultRows = listOfferCalcs(db, {
     maxRiskTier: "NULLSEC",
-    hideNoSecurity: false,
     hideVanity: false,
-    includeFW: true,
     showDuplicateStores: true,
     n: 10
   });
 
   assert.deepEqual(persistedCorpIds, [1, 2]);
-  assert.deepEqual(optOutRows.map((row) => row.corp_name).sort(), ["Outer Ring Excavations", "Security Navy"]);
+  assert.deepEqual(defaultRows.map((row) => row.corp_name).sort(), ["Outer Ring Excavations", "Security Navy"]);
 
   db.close();
 });
@@ -1385,8 +1363,6 @@ test("offer list excludes corporations without earnable LP source before user fi
     maxRiskTier: "NULLSEC",
     hideNoSecurity: false,
     hideVanity: false,
-    includeFW: true,
-    includeSpecial: true,
     showDuplicateStores: true,
     n: 10
   });
@@ -1419,7 +1395,6 @@ test("level 5 mission filter can show only, hide, or show all level 5 agent corp
     level5Missions: "only",
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10,
     showDuplicateStores: true
   } as never);
@@ -1427,7 +1402,6 @@ test("level 5 mission filter can show only, hide, or show all level 5 agent corp
     level5Missions: "hide",
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10,
     showDuplicateStores: true
   } as never);
@@ -1435,7 +1409,6 @@ test("level 5 mission filter can show only, hide, or show all level 5 agent corp
     level5Missions: "show",
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10,
     showDuplicateStores: true
   } as never);
@@ -1494,9 +1467,9 @@ test("recompute materializes leaderboard fields and offer search FTS", () => {
   assert.match(String(row.product_signature), /100/);
   assert.match(String(row.required_signature), /200/);
   assert.deepEqual(JSON.parse(String(row.flags_json)).map((flag: { code: string }) => flag.code), ["LOW_VOLUME", "LOW_LP_PER_DAY"]);
-  assert.equal(row.warn_flag_count, 2);
+  assert.equal(row.warn_flag_count, 1);
   assert.equal(row.strong_flag_count, 0);
-  assert.equal(row.is_suspicious, 1);
+  assert.equal(row.is_suspicious, 0);
   // no persisted book -> queue 0; (0 + 1) / (0.5 * 1/day) = 2 days
   assert.equal(row.days_to_fill, 2);
 
@@ -1539,7 +1512,7 @@ test("cached offer list filters suspicious materialized rows before recalculatio
   insertCalc.run(1, "Suspicious Winner", "100", 1, 10_000);
   insertCalc.run(2, "Safe Runner Up", "200", 0, 5_000);
 
-  const rows = listOfferCalcs(db, { n: 1, hideSuspicious: true, hideVanity: false, includeFW: true });
+  const rows = listOfferCalcs(db, { n: 1, hideSuspicious: true, hideVanity: false });
 
   assert.deepEqual(rows.map((row) => row.offer_name), ["Safe Runner Up"]);
   db.close();
@@ -1601,7 +1574,6 @@ test("quality guardrails hide BPC conversions, thin volume, and off-hub sell leg
     minVolume: 100,
     jita44Only: true,
     hideVanity: false,
-    includeFW: true,
     bpc: "none"
   } as never);
   assert.deepEqual(guardedRows.map((row) => row.offer_name), ["Safe Direct"]);
@@ -1611,7 +1583,6 @@ test("quality guardrails hide BPC conversions, thin volume, and off-hub sell leg
     minVolume: 100,
     jita44Only: true,
     hideVanity: false,
-    includeFW: true,
     bpc: "all"
   } as never);
   assert.ok(includeBpcRows.some((row) => row.offer_name === "Blueprint Prize (manufacture)"));
@@ -1621,7 +1592,6 @@ test("quality guardrails hide BPC conversions, thin volume, and off-hub sell leg
     minVolume: 0,
     jita44Only: true,
     hideVanity: false,
-    includeFW: true,
     bpc: "none"
   } as never);
   assert.ok(includeThinRows.some((row) => row.offer_name === "Thin Volume Direct"));
@@ -1631,7 +1601,6 @@ test("quality guardrails hide BPC conversions, thin volume, and off-hub sell leg
     minVolume: 100,
     jita44Only: false,
     hideVanity: false,
-    includeFW: true,
     bpc: "none"
   } as never);
   assert.ok(includeOffHubRows.some((row) => row.offer_name === "Off Hub Input Offer"));
@@ -1665,7 +1634,7 @@ test("offer summaries omit full breakdown arrays while keeping drawer summary da
     VALUES (?, 1200000, 1000000, 10, 10, 1)
   `).run(100);
 
-  const row = listOfferCalcs(db, { maxRiskTier: "HIGHSEC", hideVanity: false, includeFW: true, n: 1 })[0];
+  const row = listOfferCalcs(db, { maxRiskTier: "HIGHSEC", hideVanity: false, n: 1 })[0];
   assert.ok(row);
   const summary = summarizeOfferCalc(row);
 
@@ -1706,7 +1675,6 @@ test("space risk filtering and flags use access risk instead of HQ risk", () => 
     maxRiskTier: "HIGHSEC",
     minVolume: 0,
     hideVanity: false,
-    includeFW: true,
     n: 1
   })[0] as ReturnType<typeof listOfferCalcs>[number] & { access_risk_tier: string };
 
@@ -1731,7 +1699,7 @@ test("patient profit applies broker fee exactly once (not doubled)", () => {
     VALUES (?, 2000000, 1800000, 10, 10, 1)
   `).run(100);
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
 
   const fees = row.fees;
@@ -1797,7 +1765,7 @@ test("summarizeOfferCalc sourceOrders excludes phantom tail orders, and a listin
     (100, 'buy', 0, 99002, 1000000, 1, 60003760, 30000142, 1)
   `).run();
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
 
   // The buy-order walk is short and extrapolates a phantom for the 2 missing units.
@@ -1831,7 +1799,7 @@ test("summarizeOfferCalc uses instant_targets walk when basis is instantSell", (
     VALUES (?, 1500000, 1000000, 10, 10, 1)
   `).run(100);
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
 
   // instant_targets use the buy-order walk (buy_max = 1000000)
@@ -1888,7 +1856,6 @@ test("search term with underscore matches literal underscore in offer name on th
     search: "test_mod",
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10
   });
 
@@ -1922,7 +1889,6 @@ test("percent in corpSearch does not act as SQL wildcard when filtering on the l
     corpSearch: "100%",
     maxRiskTier: "HIGHSEC",
     hideVanity: false,
-    includeFW: true,
     n: 10
   });
 
@@ -1956,7 +1922,6 @@ test("sortBy=roi with basis=patientSell ranks by roi_patient on the live path", 
     basis: "patientSell",
     sortBy: "roi",
     hideVanity: false,
-    includeFW: true,
     n: 2
   });
 

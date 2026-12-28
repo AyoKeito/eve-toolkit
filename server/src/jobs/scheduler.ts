@@ -9,7 +9,7 @@ import { fetchHistory } from "../fetchers/esi-history.js";
 import { countOutstandingKillmailDays, fetchKillmails } from "../fetchers/killmails.js";
 import { fetchLpOffers } from "../fetchers/esi-lp.js";
 import { fetchPrices } from "../fetchers/esi-prices.js";
-import { clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty, readKvString } from "../lib/compute-generation.js";
+import { calcNeedsRefresh, clearComputeDirtyIfUnchanged, markComputeDirty, readComputeDirty, readKvString } from "../lib/compute-generation.js";
 import { RefreshLockLostError, tryAcquireRefreshLock, withRefreshLock, type RefreshLockOwner } from "../lib/refresh-lock.js";
 import { errorMessage } from "../lib/parse.js";
 import {
@@ -359,7 +359,7 @@ export async function runStartupWarmup(db: Db, options: StartupWarmupOptions): P
   const nowMs = options.nowMs ?? Date.now();
   const ran: string[] = [];
   const skipped: string[] = [];
-  let recomputeNeeded = countRows(db, "calc") === 0;
+  let recomputeNeeded = countRows(db, "calc") === 0 || calcNeedsRefresh(db);
   let recomputedRows: number | null = null;
 
   if (!hasSdeImport(db) || countRows(db, "corporations") === 0 || countRows(db, "types") === 0) {

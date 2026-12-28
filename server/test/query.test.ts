@@ -49,20 +49,41 @@ test("parseOfferQuery hides suspicious rows by default and accepts explicit opt-
   assert.equal((disabled as { hideSuspicious?: boolean }).hideSuspicious, false);
 });
 
-test("parseOfferQuery hides corporations without level 4 or 5 Security agents by default and accepts opt-out", () => {
-  const defaulted = parseOfferQuery({ query: {} } as never);
-  const disabled = parseOfferQuery({ query: { hideNoSecurity: "false" } } as never);
-
-  assert.equal((defaulted as { hideNoSecurity?: boolean }).hideNoSecurity, true);
-  assert.equal((disabled as { hideNoSecurity?: boolean }).hideNoSecurity, false);
+test("store filters are opt-in, legacy Special links work and the retired FW switch has no effect", () => {
+  const parse = (query: Record<string, string | undefined>) => parseOfferQuery({ query } as never);
+  for (const query of [{}, { search: "capital" }, { mode: "manufacturer" }, { bpc: "manufacture" }] as const) {
+    const defaults = parse(query);
+    assert.equal(defaults.hideNoSecurity, false);
+    assert.equal(defaults.standardLpOnly, false);
+  }
+  assert.equal(parse({ hideNoSecurity: "true" }).hideNoSecurity, true);
+  assert.equal(parse({ standardLpOnly: "true" }).standardLpOnly, true);
+  assert.equal(parse({ includeSpecial: "false" }).standardLpOnly, true);
+  assert.equal(parse({ includeSpecial: "false", standardLpOnly: "false" }).standardLpOnly, false);
+  assert.equal(listKey({ includeSpecial: "true", includeFW: "false", hideNoSecurity: "false" }), listKey({}));
+  assert.equal(listKey({ includeFW: "true" }), listKey({}));
+  assert.equal(listKey({ includeSpecial: "false" }), listKey({ standardLpOnly: "true" }));
+  assert.equal(new Set([listKey({}), listKey({ standardLpOnly: "true" }), listKey({ hideNoSecurity: "true" })]).size, 3);
 });
 
-test("parseOfferQuery excludes special LP stores by default and accepts explicit opt-in", () => {
-  const defaulted = parseOfferQuery({ query: {} } as never);
-  const enabled = parseOfferQuery({ query: { includeSpecial: "true" } } as never);
-
-  assert.equal(defaulted.includeSpecial, undefined);
-  assert.equal(enabled.includeSpecial, true);
+test("search defaults include warned offers and both copy variants, with distinct keys for explicit filters", () => {
+  const search = "capital";
+  const request = (query: Record<string, string>) => offerQueryFromRequest({ query } as never);
+  const broad = request({ search, facility: "null-t2" });
+  assert.equal(broad.bpc, "all");
+  assert.equal(broad.hideSuspicious, false);
+  assert.equal(broad.facility, "null-t2");
+  assert.equal(request({ mode: "manufacturer", search }).bpc, "manufacture");
+  assert.equal(request({ mode: "manufacturer", search, bpc: "sell" }).bpc, "sell");
+  assert.equal(request({ mode: "manufacturer" }).hideSuspicious, true);
+  assert.equal(request({ search, bpc: "none", facility: "null-t2" }).facility, undefined);
+  assert.equal(listKey({ search: " -_ . " }), listKey({}));
+  assert.equal(listKey({ search }), listKey({ search: "CAPITAL", bpc: "all", hideSuspicious: "false" }));
+  assert.equal(new Set([
+    listKey({ search }), listKey({ search, bpc: "none" }), listKey({ search, bpc: "manufacture" }),
+    listKey({ search, hideSuspicious: "true" }), listKey({ search, standardLpOnly: "true" }),
+    listKey({ search, hideNoSecurity: "true" })
+  ]).size, 6);
 });
 
 test("parseOfferQuery groups duplicate store rows by default and accepts explicit opt-out", () => {
@@ -348,14 +369,14 @@ test("canonicalOfferQuery folds the owner scope: corp wins over a name search, a
   assert.equal(canonicalOfferQuery({ corpSearch: "   " }).corpSearch, undefined);
   // SQL LIKE folds ASCII case only, so a non-ASCII letter keeps its case.
   assert.equal(canonicalOfferQuery({ corpSearch: "ÄKTA" }).corpSearch, "Äkta");
-  const corp = canonicalOfferQuery({ corp: 1000035, corpSearch: "Federation", showDuplicateStores: true, includeFW: true, hideNoSecurity: false });
+  const corp = canonicalOfferQuery({ corp: 1000035, corpSearch: "Federation", showDuplicateStores: true, standardLpOnly: true, hideNoSecurity: true });
   assert.deepEqual(
-    [corp.corpSearch, corp.showDuplicateStores, corp.includeFW, corp.includeSpecial, corp.hideNoSecurity],
-    [undefined, undefined, undefined, undefined, true]
+    [corp.corpSearch, corp.showDuplicateStores, corp.standardLpOnly, corp.hideNoSecurity],
+    [undefined, undefined, false, false]
   );
   // Unscoped, the toggles are kept.
-  const open = canonicalOfferQuery({ includeFW: true, hideNoSecurity: false, showDuplicateStores: true });
-  assert.deepEqual([open.includeFW, open.hideNoSecurity, open.showDuplicateStores], [true, false, true]);
+  const open = canonicalOfferQuery({ standardLpOnly: true, hideNoSecurity: true, showDuplicateStores: true });
+  assert.deepEqual([open.standardLpOnly, open.hideNoSecurity, open.showDuplicateStores], [true, true, true]);
 });
 
 test("parseOfferQuery reads faction exactly as it reads corp", () => {
@@ -373,11 +394,11 @@ test("parseOfferQuery reads faction exactly as it reads corp", () => {
 });
 
 test("canonicalOfferQuery keeps one owner filter: corp over faction, faction over a name search", () => {
-  const scoped = { showDuplicateStores: true, includeFW: true, includeSpecial: true, hideNoSecurity: false };
+  const scoped = { showDuplicateStores: true, standardLpOnly: true, hideNoSecurity: true };
   const faction = canonicalOfferQuery({ faction: 500001, corpSearch: "Navy", ...scoped });
   assert.deepEqual(
-    [faction.faction, faction.corpSearch, faction.showDuplicateStores, faction.includeFW, faction.includeSpecial, faction.hideNoSecurity],
-    [500001, undefined, true, undefined, undefined, true],
+    [faction.faction, faction.corpSearch, faction.showDuplicateStores, faction.standardLpOnly, faction.hideNoSecurity],
+    [500001, undefined, true, false, false],
     "a faction drops the name search, keeps showDuplicateStores (its list groups), and relaxes the discovery toggles like a corp"
   );
   const corp = canonicalOfferQuery({ corp: 1000035, faction: 500004, corpSearch: "Navy", showDuplicateStores: true });

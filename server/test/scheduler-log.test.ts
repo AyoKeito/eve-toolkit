@@ -13,7 +13,7 @@ import { acquireRefreshLock, RefreshLockBusyError, RefreshLockLostError } from "
 import { killmailsWindowDays } from "../src/config.js";
 import { killmailWindowDays } from "../src/fetchers/killmails.js";
 import { migrate } from "../src/db.js";
-import { markComputeDirty, readComputeDirty } from "../src/lib/compute-generation.js";
+import { bumpComputeGeneration, markComputeDirty, readComputeDirty } from "../src/lib/compute-generation.js";
 import { createSchedulerLogger, runLoggedJob } from "../src/jobs/scheduler-log.js";
 import { fetcherSchedule } from "../src/jobs/schedule.js";
 
@@ -410,9 +410,15 @@ test("startup warmup skips when leaderboard data and fetchers are current", asyn
   };
 
   try {
+    bumpComputeGeneration(db);
     await runStartupWarmupExport()(db, { lockRoot, nowMs: Date.parse(now), deps });
-
     assert.deepEqual(calls, []);
+
+    // An upgrade must refresh pricing, warning counts and the candidate index
+    // even if all the underlying market fetchers are current.
+    db.exec("DELETE FROM kv WHERE key='calc_payload_etag'");
+    await runStartupWarmupExport()(db, { lockRoot, nowMs: Date.parse(now), deps });
+    assert.deepEqual(calls, ["compute"]);
   } finally {
     db.close();
     fs.rmSync(lockRoot, { recursive: true, force: true });

@@ -196,7 +196,8 @@ test("canonical offer cache key drops defaults and lpPerHour", () => {
     minLpPerDay: 0,
     hideSuspicious: true,
     hideVanity: true,
-    hideNoSecurity: true,
+    hideNoSecurity: false,
+    standardLpOnly: false,
     bpc: "none",
     maxRiskTier: "NULLSEC",
     sortBy: "iskPerLp",
@@ -207,7 +208,8 @@ test("canonical offer cache key drops defaults and lpPerHour", () => {
     n: 200,
     hideSuspicious: false,
     hideVanity: false,
-    hideNoSecurity: false,
+    hideNoSecurity: true,
+    standardLpOnly: true,
     bpc: "all",
     minVolume: 100,
     maxM3: 500,
@@ -217,7 +219,7 @@ test("canonical offer cache key drops defaults and lpPerHour", () => {
 
   assert.equal(explicit, bare);
   assert.equal(responseCacheKey("/api/offers/top", { minLpPerDay: 5000 }), "/api/offers/top minLpPerDay=5000");
-  assert.equal(custom, "/api/offers/top bpc=all&hideNoSecurity=false&hideSuspicious=false&hideVanity=false&maxM3=500&minVolume=100&n=200&sortBy=patient");
+  assert.equal(custom, "/api/offers/top bpc=all&hideNoSecurity=true&hideSuspicious=false&hideVanity=false&maxM3=500&minVolume=100&n=200&sortBy=patient&standardLpOnly=true");
 });
 
 test("manufacturer-mode overrides participate in the canonical cache key", () => {
@@ -1319,7 +1321,7 @@ test("minimum LP/day ignores v19 cached lists and separates filtered JSON and CS
   db.close();
 });
 
-test("one LP/day warning stays visible in lists, details and CSV, and v20 bodies and ETags expire", async () => {
+test("one LP/day warning stays visible in lists, details and CSV, and previous bodies and ETags expire", async () => {
   clearResponseCaches();
   const db = new Database(":memory:");
   migrate(db);
@@ -1346,17 +1348,17 @@ test("one LP/day warning stays visible in lists, details and CSV, and v20 bodies
   }
 
   const generation = currentComputeGeneration(db);
-  assert.match(computeGenerationEtag(generation), /-v21"$/);
+  assert.match(computeGenerationEtag(generation), /-v22"$/);
   const stale = JSON.parse(stored.body.toString("utf8")) as { rows: OfferSummary[] };
   stale.rows[0].flags = [];
   db.prepare("UPDATE response_cache SET etag=?, body=?, body_brotli=NULL WHERE cache_key=?").run(
-    `W/"gen-${generation}-v20"`, Buffer.from(JSON.stringify(stale)), key
+    `W/"gen-${generation}-v21"`, Buffer.from(JSON.stringify(stale)), key
   );
   assert.equal(readMaterializedResponse(db, key), null);
   const app = Fastify();
   await registerOfferRoutes(app, db, createLiveComputeBudget());
   const etag = responseEtag(generation, offerListEtagInput(key, {}));
-  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": etag.replace("-v21-", "-v20-") } });
+  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": etag.replace("-v22-", "-v21-") } });
   assert.equal(response.statusCode, 200);
   assert.equal(response.headers.etag, etag);
   assert.deepEqual(warnings(response.json().rows), expected);
@@ -1373,12 +1375,12 @@ test("one LP/day warning stays visible in lists, details and CSV, and v20 bodies
   db.close();
 });
 
-test("NO WARNS counts low LP/day alongside low volume on the requested sale side, cached and live", () => {
+test("No warns shows both output demand signals and counts them once on either sale side, cached and live", () => {
   for (const share of [0.25, 0.75]) {
     const db = new Database(":memory:");
     migrate(db);
     seedDetailOffer(db);
-    // At 80 units and 240M ISK a day LOW_VOLUME always applies. Only the side taking 20 units has two warnings.
+    // At 80 units and 240M ISK a day LOW_VOLUME always applies. The side taking 20 units has two signals for the same demand.
     db.prepare(`
       INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days, sell_order_share_28d, sell_share_days)
       VALUES (15681, 80, 3000000, 28, ?, 28)
@@ -1386,13 +1388,13 @@ test("NO WARNS counts low LP/day alongside low volume on the requested sale side
     recomputeAndPersist(db);
     const stored = readMaterializedResponse(db, responseCacheKey("/api/offers/top", {}));
     assert.ok(stored);
-    assert.equal(JSON.parse(stored.body.toString("utf8")).rows.length, share === 0.25 ? 0 : 1);
+    assert.equal(JSON.parse(stored.body.toString("utf8")).rows.length, 1);
     for (const path of [{}, { runs: 1 }]) {
       for (const basis of ["patientSell", "instantSell"] as const) {
         const low = (basis === "patientSell" ? share : 1 - share) === 0.25;
         const rows = listOfferCalcs(db, { ...path, basis, hideSuspicious: false });
         assert.deepEqual(rows[0]?.flags.map((flag) => flag.code).sort(), low ? ["LOW_LP_PER_DAY", "LOW_VOLUME"] : ["LOW_VOLUME"]);
-        assert.equal(listOfferCalcs(db, { ...path, basis, hideSuspicious: true }).length, low ? 0 : 1, `${basis} share=${share}`);
+        assert.equal(listOfferCalcs(db, { ...path, basis, hideSuspicious: true }).length, 1, `${basis} share=${share}`);
       }
     }
     db.close();

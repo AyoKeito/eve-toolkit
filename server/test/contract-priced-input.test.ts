@@ -23,7 +23,7 @@ type Db = Database.Database;
 const caldariNavy = 1_000_035;
 const transStellar = 1_000_094;
 const fixtureNow = "2026-12-05T12:00:00.000Z";
-const allRows = { hideVanity: false, hideNoSecurity: false, includeSpecial: true, includeFW: true } as const;
+const allRows = { hideVanity: false, hideNoSecurity: false } as const;
 
 // Contract prices are fresh for 30 days from now, so the clock is the copy's.
 function atFixtureTime(t: TestContext): void {

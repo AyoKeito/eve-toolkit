@@ -1,3 +1,35 @@
+// Item search and Manufacturer mode may be entered in either order. Remember the
+// filters underneath each one so clearing the search or leaving the mode restores
+// the previous choices. A new search always starts with the broad defaults.
+export function createOfferFilterViews() {
+  let active;
+  const saved = new Map();
+  return (search, manufacturer, previous) => {
+    // Same token characters as offer-search.ts. Spaces and punctuation alone never open a search.
+    const searching = /[\p{L}\p{N}\p{Co}]/u.test(search.normalize("NFD"));
+    const key = manufacturer ? (searching ? "buildSearch" : "build") : searching ? "search" : "board";
+    if (!previous) saved.clear();
+    else if (active === key) return null;
+    else if (active) saved.set(active, previous);
+    if (!searching) {
+      saved.delete("search");
+      saved.delete("buildSearch");
+    }
+    if (!manufacturer) {
+      saved.delete("build");
+      saved.delete("buildSearch");
+    }
+    active = key;
+    const defaults = {
+      bpc: manufacturer ? "manufacture" : searching ? "all" : "none",
+      hideSuspicious: !searching,
+      standardLpOnly: false,
+      hideNoSecurity: false
+    };
+    return { defaults, values: saved.get(key) ?? defaults };
+  };
+}
+
 const wholeNumberFormat = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 
 // Shared "missing value" guard for the numeric formatters (isk/ratio/compact + below).

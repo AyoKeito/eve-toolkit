@@ -361,7 +361,7 @@ test("canonicalOfferQuery rewrites each query to one that lists the same rows wi
     ["corporation search case and spaces", { corpSearch: "  FEDERATION navy " }],
     ["corp id with a corporation search", { corp: 1000035, corpSearch: "Federation" }],
     ["corp id with duplicate stores", { corp: 1000120, showDuplicateStores: true }],
-    ["owner scope with discovery toggles", { corpSearch: "State", hideNoSecurity: true, includeFW: false, includeSpecial: false }],
+    ["owner scope with discovery toggles", { corpSearch: "State", hideNoSecurity: true, standardLpOnly: true }],
     ["list size past the cap", { n: 99_999 }],
     ["list size below 1", { n: -4 }]
   ];
@@ -425,10 +425,11 @@ function seedFactionCatalog(db: Db): void {
   for (const corpId of [1000035, 1000180, 1000120]) seedOffer(db, corpId, 9_956, 5_250, 5_250_000);
 }
 
-/** The request defaults (parseOfferQuery) with every discovery guardrail on (FW and special
- * stores excluded, no-Security-agent corporations hidden), except hideSuspicious: this
- * fixture's one-order books flag most rows suspicious, and an owner scope does not relax it. */
-const requestDefaults: OfferQuery = { n: 1000, minVolume: 0, hideSuspicious: false, hideVanity: true, hideNoSecurity: true, maxRiskTier: "NULLSEC" };
+/** Use both optional store filters to exercise owner overrides. The fixture's one-order
+ * books flag most rows suspicious, so keep warned rows in this comparison. */
+const requestDefaults: OfferQuery = {
+  n: 1000, minVolume: 0, hideSuspicious: false, hideVanity: true, hideNoSecurity: true, standardLpOnly: true, maxRiskTier: "NULLSEC"
+};
 
 function summaries(rows: ReturnType<typeof listOfferCalcs>, basis: Basis): string {
   return JSON.stringify(rows.map((row) => summarizeOfferCalc(row, basis)));
@@ -513,7 +514,7 @@ test("a faction list groups its corporations' identical offers, and with duplica
   const names = (query: OfferQuery) => listOfferCalcs(db, { ...requestDefaults, ...query }).map((row) => `${row.corp_name}: ${row.offer_name}`);
   // The guardrail relaxation, as for a corporation: the militia's offers (no Security agents) and
   // its FW offer show in Caldari State, and both special stores in CONCORD Assembly, while the
-  // unscoped list hides all of them.
+  // unscoped list with both optional store filters hides all of them.
   const caldari = names({ faction: 500001 });
   assert.ok(caldari.includes("State Protectorate: Shaqil's Modified Gyrostabilizer"), caldari.join("\n"));
   assert.ok(caldari.includes("State Protectorate: Cybernetic Subprocessor - Basic"), caldari.join("\n"));
@@ -566,7 +567,7 @@ test("a faction list groups its corporations' identical offers, and with duplica
     ["corp with duplicate stores", { corp: 1000137, showDuplicateStores: true }],
     ["faction with a name search and duplicate stores", { faction: 500006, corpSearch: "Federation", showDuplicateStores: true }],
     ["faction with duplicate stores", { faction: 500001, showDuplicateStores: true }],
-    ["faction scope with discovery toggles", { faction: 500001, hideNoSecurity: true, includeFW: false, includeSpecial: false }]
+    ["faction scope with discovery toggles", { faction: 500001, hideNoSecurity: true, standardLpOnly: true }]
   ];
   for (const [label, query] of cases) {
     const canonical = canonicalOfferQuery({ ...requestDefaults, ...query });

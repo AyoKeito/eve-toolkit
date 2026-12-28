@@ -63,6 +63,37 @@ function importWebModule(relativePath: string): Promise<Record<string, unknown>>
   return import(pathToFileURL(path.resolve(relativePath)).href) as Promise<Record<string, unknown>>;
 }
 
+test("search and Manufacturer mode agree with the API on fresh pages and restore prior filters on exit", () => {
+  for (const search of ["", " - . ", "capital", "Éos", "北", "123"]) {
+    for (const manufacturer of [false, true]) {
+      const current = uiModel.createOfferFilterViews()(search, manufacturer);
+      assert.ok(current);
+      const query = parseOfferQuery({ query: { search, mode: manufacturer ? "manufacturer" : "" } } as never);
+      assert.deepEqual(current.defaults, {
+        bpc: query.bpc ?? "none", hideSuspicious: query.hideSuspicious,
+        standardLpOnly: query.standardLpOnly, hideNoSecurity: query.hideNoSecurity
+      });
+    }
+  }
+  const change = uiModel.createOfferFilterViews();
+  const defaults = change("", false)!.values;
+  const board = { ...defaults, bpc: "sell" as const, standardLpOnly: true, hideNoSecurity: true };
+  const broad = { ...defaults, hideSuspicious: false, bpc: "all" as const };
+  assert.deepEqual(change("cap", false, board)?.values, broad);
+  const narrowed = { ...broad, hideSuspicious: true, bpc: "none" as const };
+  assert.equal(change("capital", false, narrowed), null, "typing keeps explicit search filters");
+  const buildSearch = change("capital", true, narrowed)!.values;
+  assert.deepEqual(buildSearch, { ...broad, bpc: "manufacture" });
+  assert.deepEqual(change("capital", false, buildSearch)?.values, narrowed);
+  assert.deepEqual(change("", false, narrowed)?.values, board);
+  const build = change("", true, board)!.values;
+  assert.deepEqual(build, { ...defaults, bpc: "manufacture" });
+  assert.deepEqual(change("capital", true, build)?.values, buildSearch);
+  assert.deepEqual(change("capital", false, buildSearch)?.values, broad, "new search forgets old overrides");
+  assert.deepEqual(change(".", false, broad)?.values, board);
+  assert.deepEqual(change("", false)?.values, defaults, "reset clears the snapshot");
+});
+
 test("offerIskPerLp uses explicit API value before display fallback", () => {
   assert.equal(offerIskPerLp({ isk_per_lp: 3910, isk_per_lp_instant: 2732.41, isk_per_lp_patient: 3842.18 }), 3910);
   assert.equal(offerIskPerLp({ isk_per_lp_instant: 2732.41, isk_per_lp_patient: 3842.18 }), 3842.18);
@@ -368,7 +399,7 @@ test("app.js applies the owner view before it reads or writes its query paramete
   assert.ok(controls, "controls array not found");
   assert.doesNotMatch(controls[1]!, /ownerView/);
   assert.match(appJs, /function buildParams\(\) \{[\s\S]*?const params = new URLSearchParams\(\);\s*for \(const id of controls\)/);
-  assert.match(appJs, /function readParams\(\) \{\s*const params = new URLSearchParams\(window\.location\.search\);\s*for \(const id of controls\)/);
+  assert.match(appJs, /function readParams\(\) \{\s*const params = new URLSearchParams\(window\.location\.search\);[\s\S]*?for \(const id of controls\)/);
   // The switch is applied, and the parameter dropped from the address, before any of that runs.
   const applied = appJs.indexOf("\nconst ownerView = initializeOwnerView();\n");
   assert.ok(applied > 0, "initializeOwnerView() is not called at the top level");
@@ -1871,7 +1902,7 @@ test("Show duplicate stores is disabled, with the reason as its title, only whil
     /for \(const button of document\.querySelectorAll\("\[data-quality-toggle\]"\)\) \{\s*button\.addEventListener\("click", \(\) => \{\s*if \(button\.getAttribute\("aria-disabled"\) === "true"\) return;/
   );
   // The checkbox value still goes into the URL as before, so a link keeps the setting.
-  assert.match(appJs, /if \(input\.type === "checkbox"\) \{\s*if \(input\.checked !== input\.defaultChecked\) params\.set\(id, String\(input\.checked\)\);/);
+  assert.match(appJs, /if \(input\.type === "checkbox"\) \{\s*if \(input\.checked !== checkboxDefault\(input\)\) params\.set\(id, String\(input\.checked\)\);/);
 
   // Run the page's function against a stand-in button and checkbox.
   const html = fs.readFileSync(path.resolve("web/lp/index.html"), "utf8");
@@ -2433,7 +2464,7 @@ function offersBody(rowCount: number): string {
   return JSON.stringify({ rows: Array.from({ length: rowCount }, (_, index) => ({ ...antipharmakonToxot, rank: index + 1 })) });
 }
 
-const cachePrefix = "eve-lp-offers:v6:";
+const cachePrefix = "eve-lp-offers:v7:";
 
 test("row cache keeps at most maxEntries bodies and evicts the least recently used first", () => {
   const storage = new QuotaStorage(10_000_000);
@@ -2502,7 +2533,7 @@ test("the page uses the bounded row cache with the measured budget and caches re
   const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
   assert.match(appJs, /import \{ createRowCache, loadCachedThenNetwork \} from "\.\/row-cache\.js";/);
   assert.match(appJs, /const rowsCacheOwnedPrefix = "eve-lp-offers:";/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v6:";/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v7:";/);
   assert.match(appJs, /const rowsCacheMaxEntries = 6;/);
   assert.match(appJs, /const rowsCacheMaxSize = 2_000_000;/);
   assert.doesNotMatch(appJs, /sessionStorage\.setItem/);

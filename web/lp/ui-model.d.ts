@@ -1,3 +1,16 @@
+export interface OfferViewFilters {
+  bpc: "all" | "none" | "manufacture" | "sell";
+  hideSuspicious: boolean;
+  standardLpOnly: boolean;
+  hideNoSecurity: boolean;
+}
+
+export function createOfferFilterViews(): (
+  search: string,
+  manufacturer: boolean,
+  previous?: OfferViewFilters
+) => { defaults: OfferViewFilters; values: OfferViewFilters } | null;
+
 export interface OfferFlag {
   code?: string;
   severity?: string;

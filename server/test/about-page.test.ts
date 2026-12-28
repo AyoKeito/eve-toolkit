@@ -163,8 +163,8 @@ test("about page: the flag table groups its 21 rows under five headings, and thr
     return cell.text();
   };
   assert.match(visibleRule("flag-no-sell-orders"), /^An output has no sell order and no contract ask.*the buy-order values do not change\.$/);
-  assert.match(visibleRule("flag-contract-priced"), /^The product cannot be listed on the regular market.*no instant-sell value exists\.$/);
-  assert.match(visibleRule("flag-contract-priced-input"), /^A required input or build material has no sell order in Jita.*the day they were read\.$/);
+  assert.match(visibleRule("flag-contract-priced"), /^The sale uses public-contract asks in The Forge.*priced per run.*no instant price, sales tax or percentage broker fee\.$/);
+  assert.match(visibleRule("flag-contract-priced-input"), /^A required input or build material has no sell order in The Forge.*the day they were read\.$/);
 });
 
 test("about page: the ISK per LP ledger restates the formulas as steps", () => {

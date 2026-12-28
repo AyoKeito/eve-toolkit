@@ -49,7 +49,7 @@ test("job installation cost deducts from net and adds to capital on a manufactur
   migrate(db);
   seedManufactureOffer(db, { adjustedPrice: 6 }); // EIV = 100 × 6 = 600
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
 
   const expectedJob = 600 * DEFAULT_RATE; // 40.5
@@ -75,7 +75,7 @@ test("job cost is zero when CCP publishes no adjusted price for the materials", 
   migrate(db);
   seedManufactureOffer(db); // no adjusted_prices row
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
   assert.equal(row.job_cost, 0);
   assert.equal(row.capital_required, 500); // materials only, no install fee
@@ -100,12 +100,12 @@ test("job cost stays zero for the (sell) variant and for non-manufacture rows", 
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (2, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (2, 200, 1)").run();
 
-  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false, includeSpecial: true });
+  const sell = calculateOffer(db, 1 + SELL_VARIANT_OFFSET, { hideVanity: false });
   assert.ok(sell);
   assert.equal(sell.offer_name, "Some Blueprint (sell)");
   assert.equal(sell.job_cost, 0); // selling the copy runs no job
 
-  const plain = calculateOffer(db, 2, { hideVanity: false, includeSpecial: true });
+  const plain = calculateOffer(db, 2, { hideVanity: false });
   assert.ok(plain);
   assert.equal(plain.job_cost, 0); // no recipe, no materials
 
@@ -122,7 +122,7 @@ test("an ISK budget caps (sell) rows by the ISK they front, not by build materia
   db.prepare(
     "INSERT INTO contract_prices(type_id, ask_count, ask_min, ask_median, is_bpc, runs_modal, updated_at) VALUES (15676, 4, 50000000, 52000000, 1, 1, ?)"
   ).run(new Date().toISOString());
-  const base = { hideVanity: false, includeSpecial: true };
+  const base = { hideVanity: false };
 
   // 300 ISK cannot fund one 640.5 ISK manufacture run, but funds three 100 ISK (sell) runs.
   assert.equal(calculateOffer(db, 1, { ...base, iskBudget: 300 }), null);
@@ -164,24 +164,24 @@ test("a facility ME preset reduces build materials but leaves EIV-based job cost
   seedManufactureOffer(db, { adjustedPrice: 6 }); // 100× material 34, sell 5, adjusted 6
 
   // null-T2 ME: 100 × 0.940104 = 94.0104 → round2 94.01 → ceil 95 units consumed.
-  const nullT2 = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, facility: "null-t2" });
+  const nullT2 = calculateOffer(db, 1, { hideVanity: false, facility: "null-t2" });
   assert.ok(nullT2);
   assert.equal(nullT2.build_cost, 95 * 5); // 475 — fewer materials bought
   // EIV ignores ME: still 100 × 6 = 600, so job cost is unchanged by the preset.
   assert.ok(Math.abs(nullT2.job_cost - 600 * (0.025 + 0.0025 + 0.04)) < 1e-6);
 
   // highsec-T2 ME: 100 × 0.96624 = 96.624 → round2 96.62 → ceil 97.
-  const hsT2 = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, facility: "highsec-t2" });
+  const hsT2 = calculateOffer(db, 1, { hideVanity: false, facility: "highsec-t2" });
   assert.ok(hsT2);
   assert.equal(hsT2.build_cost, 97 * 5); // 485
 
   // NPC (default) is a no-op: full 100 units, unchanged from ME-0.
-  const npc = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, facility: "npc" });
+  const npc = calculateOffer(db, 1, { hideVanity: false, facility: "npc" });
   assert.ok(npc);
   assert.equal(npc.build_cost, 100 * 5); // 500
 
   // A custom cost index scales only the job fee, not materials.
-  const richIndex = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, facility: "null-t2", costIndex: 5 });
+  const richIndex = calculateOffer(db, 1, { hideVanity: false, facility: "null-t2", costIndex: 5 });
   assert.ok(richIndex);
   assert.equal(richIndex.build_cost, 95 * 5); // materials unchanged by index
   assert.ok(Math.abs(richIndex.job_cost - 600 * (0.05 + 0.0025 + 0.04)) < 1e-6);
@@ -209,7 +209,7 @@ test("partial EIV: an unpriced material is skipped, the priced one still drives 
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 15676, 1)").run();
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
   // EIV = 100×6 (Tritanium) only; Pyerite contributes 0, not NaN.
   assert.ok(Math.abs(row.job_cost - 600 * DEFAULT_RATE) < 1e-6, `job_cost=${row.job_cost}`);
@@ -238,14 +238,14 @@ test("multi-product offer sums EIV across both recipes and flags it as a manufac
   db.prepare("INSERT INTO offers(offer_id, corp_id, lp_cost, isk_cost, fetched_at, raw_json) VALUES (1, 1, 1000, 0, 'now', '{}')").run();
   db.prepare("INSERT INTO offer_products(offer_id, type_id, quantity) VALUES (1, 15676, 1), (1, 15678, 1)").run();
 
-  const row = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
+  const row = calculateOffer(db, 1, { hideVanity: false });
   assert.ok(row);
   // EIV sums both recipes' base material: (100 + 50) × 6 = 900.
   assert.ok(Math.abs(row.job_cost - 900 * DEFAULT_RATE) < 1e-6, `job_cost=${row.job_cost}`);
   assert.equal(row.build_cost, 150 * 5); // 750, ME-0 at the default facility
 
   // null-T2 applies ME per material term: 100→95 and 50→48, summed = 143 units.
-  const nullT2 = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, facility: "null-t2" });
+  const nullT2 = calculateOffer(db, 1, { hideVanity: false, facility: "null-t2" });
   assert.ok(nullT2);
   assert.equal(nullT2.build_cost, (95 + 48) * 5); // per-term ceil, not ceil of the 150 total
   // EIV still uses ME-0 base, so job cost is unchanged by the facility.
@@ -261,8 +261,8 @@ test("realistic-patient mode counts the job fee exactly once", () => {
   // History gives the patient-fill estimate something to work with.
   db.prepare("INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, max_price_28d, days, updated_at) VALUES (15677, 50, 60000000, 61000000, 28, 'now')").run();
 
-  const plain = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true });
-  const realistic = calculateOffer(db, 1, { hideVanity: false, includeSpecial: true, realisticPatient: true });
+  const plain = calculateOffer(db, 1, { hideVanity: false });
+  const realistic = calculateOffer(db, 1, { hideVanity: false, realisticPatient: true });
   assert.ok(plain && realistic);
 
   // The job fee is identical and counted once: capital and net_instant are unchanged,

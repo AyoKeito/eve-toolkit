@@ -73,7 +73,102 @@ function seedOffer(db: Db, esiOfferId: number, lpCost: number, iskCost: number, 
   return offerId;
 }
 
-const allRows = { hideVanity: false, hideNoSecurity: false, includeSpecial: true, includeFW: true } as const;
+const allRows = { hideVanity: false, hideNoSecurity: false } as const;
+
+test("build minerals prefer Jita stock, then price only the shortfall regionally on both budget and final walks", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  seedType(db, 100, "Navy Ship Blueprint");
+  seedType(db, 101, "Navy Ship");
+  seedType(db, 34, "Tritanium");
+  seedType(db, 35, "Pyerite");
+  seedType(db, 40, "Regular Component");
+  db.exec("UPDATE types SET group_id=18, group_name='Mineral' WHERE type_id IN (34, 35)");
+  seedDeepMarket(db, 101, 100_000, 95_000);
+  db.exec("UPDATE prices_book SET qty=100 WHERE type_id=101 AND side='sell'");
+  for (const id of [34, 35, 40]) {
+    // The first regional ask is a bargain. At the hub 150 units are available.
+    seedSellBook(db, id, [[1, 200], [4, 50], [5, 50], [6, 50]]);
+    db.prepare("UPDATE prices_book SET is_jita44=0, location_id=60000001 WHERE type_id=? AND rank=0").run(id);
+    db.prepare("UPDATE prices SET sell_min_at_jita_44=0 WHERE type_id=?").run(id);
+    db.prepare("INSERT INTO history(type_id, avg_daily_volume_28d, median_price_28d, days) VALUES (?, 1000000, 4, 28)").run(id);
+  }
+  insertBlueprintRecipe(db, 100, 101, [{ type_id: 34, quantity: 100 }, { type_id: 35, quantity: 100 }]);
+  const ship = seedOffer(db, 1, 1000, 0, 100);
+  const single = calculateOffer(db, ship)!;
+  assert.equal(single.build_cost, 900);
+  assert.deepEqual(single.build_lines[0]?.walk.orders.map((order) => [order.price, order.consumed_qty]), [[4, 50], [5, 50]]);
+  assert.deepEqual(single.flags, [], "remote minimum cannot raise OFF_HUB for an entirely local build");
+  const two = calculateOffer(db, ship, { runs: 2 })!;
+  assert.equal(two.build_cost, 1600);
+  assert.deepEqual(two.build_lines[0]?.walk.orders.map((order) => order.price), [4, 5, 6, 1]);
+  assert.deepEqual(two.flags.map((flag) => [flag.code, flag.severity]), [["OFF_HUB", "strong"]]);
+  assert.equal(calculateOffer(db, ship, { iskBudget: 899 }), null);
+  assert.equal(calculateOffer(db, ship, { iskBudget: 1599 })?.runs, 1);
+  assert.equal(calculateOffer(db, ship, { iskBudget: 1600 })?.runs, 2);
+  // Four runs need another 50 units beyond each saved book. The final off-hub
+  // bargain at 1 ISK cannot price a shortfall after paying as much as 6 at Jita.
+  const four = calculateOffer(db, ship, { runs: 4 })!;
+  assert.ok(four.flags.some((flag) => flag.code === "INSUFFICIENT_DEPTH"));
+  assert.equal(four.build_cost, 2_500);
+  for (const { walk } of four.build_lines) {
+    assert.equal(walk.filled_qty, 350);
+    assert.equal(walk.missing_qty, 50);
+    assert.equal(walk.orders.at(-1)?.is_phantom, true);
+    assert.equal(walk.orders.at(-1)?.price, 6);
+  }
+  assert.equal(calculateOffer(db, ship, { iskBudget: 2_499 })?.runs, 3);
+  assert.equal(calculateOffer(db, ship, { iskBudget: 2_500 })?.runs, 4);
+
+  // Required inputs (even minerals) and non-mineral build components retain regional pricing.
+  seedType(db, 102, "Second Blueprint");
+  insertBlueprintRecipe(db, 102, 101, [{ type_id: 40, quantity: 100 }]);
+  const other = seedOffer(db, 2, 1000, 0, 102, [[34, 100]]);
+  const ordinary = calculateOffer(db, other)!;
+  assert.equal(ordinary.build_cost, 100);
+  assert.equal(ordinary.input_cost, 100);
+  assert.equal(ordinary.flags.filter((flag) => flag.code === "OFF_HUB").length, 2);
+
+  recomputeAndPersist(db);
+  const query = { bpc: "manufacture", jita44Only: true } as const;
+  for (const path of [{}, { runs: 1 }]) {
+    const rows = listOfferCalcs(db, { ...query, ...path });
+    assert.deepEqual(rows.map((row) => [row.offer_id, row.build_cost]), [[ship, 900]]);
+  }
+  assert.deepEqual(listOfferCalcs(db, { ...query, runs: 2 }), []);
+  assert.equal(listOfferCalcs(db, { bpc: "manufacture", iskBudget: 1600 }).find((row) => row.offer_id === ship)?.runs, 2);
+  assert.equal(db.prepare("SELECT sell_min FROM prices WHERE type_id=34").pluck().get(), 1);
+  db.close();
+});
+
+test("demand warnings on a required input or build material are independent of low output LP/day", () => {
+  const db = new Database(":memory:");
+  migrate(db);
+  seedCorp(db);
+  for (const [type, name] of [[100, "Navy Module"], [101, "Navy Blueprint"], [200, "Scarce component"]] as const) {
+    seedType(db, type, name);
+  }
+  seedDeepMarket(db, 100, 100_000, 95_000);
+  db.exec("UPDATE prices_book SET qty=100 WHERE type_id=100 AND side='sell'");
+  seedDeepMarket(db, 200, 1_000, 950);
+  db.exec("UPDATE history SET avg_daily_volume_28d=10 WHERE type_id=200");
+  insertBlueprintRecipe(db, 101, 100, [{ type_id: 200, quantity: 1 }]);
+  const plain = seedOffer(db, 1, 10, 0, 100, [[200, 1]]);
+  const built = seedOffer(db, 2, 10, 0, 101);
+  for (const id of [plain, built]) {
+    const row = calculateOffer(db, id)!;
+    assert.deepEqual(row.flags.map((flag) => flag.code), ["LOW_VOLUME", "LOW_LP_PER_DAY"]);
+    assert.ok(suspicious(row.flags));
+  }
+  recomputeAndPersist(db);
+  assert.deepEqual(db.prepare("SELECT DISTINCT warn_flag_count, is_suspicious FROM calc").all(),
+    [{ warn_flag_count: 2, is_suspicious: 1 }]);
+  for (const path of [{}, { runs: 1 }]) {
+    assert.deepEqual(listOfferCalcs(db, { ...path, bpc: "all", hideSuspicious: true }), []);
+  }
+  db.close();
+});
 
 // The FW-militia pattern from the live data: a Navy hull offer that needs a State Military
 // Stockpile Supply Package, which has buy orders (75.15M) but not one sell order.

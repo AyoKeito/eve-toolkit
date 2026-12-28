@@ -103,12 +103,15 @@ export function listingValue(levels: OrderLevel[], quantity: number): ListingVal
   };
 }
 
-/**
- * Walk the levels for `requestedQty`: a purchase walks asks up, a sale into buy orders walks
- * bids down. The quantity the persisted levels do not cover (the phantom tail) is priced at
- * the last consumed level, the worst price seen, so the guess errs against the user.
- */
-export function walkOrders(levels: OrderLevel[], requestedQty: number): WalkResult {
+/** Ordinary books end at the worst price. A Jita-first purchase can end
+ * on a cheaper regional ask, so price missing units at the highest ask used. */
+type ShortfallPrice = "last" | "highest";
+
+export function walkOrders(
+  levels: OrderLevel[],
+  requestedQty: number,
+  shortfall: ShortfallPrice = "last"
+): WalkResult {
   const qty = isPositiveFinite(requestedQty) ? requestedQty : 0;
   let remaining = qty;
   let total = 0;
@@ -130,7 +133,9 @@ export function walkOrders(levels: OrderLevel[], requestedQty: number): WalkResu
 
   let phantomValue = 0;
   if (remaining > 0 && consumed.length > 0) {
-    const anchor = consumed[consumed.length - 1]!;
+    const anchor = shortfall === "highest"
+      ? consumed.reduce((a, b) => a.price > b.price ? a : b)
+      : consumed[consumed.length - 1]!;
     if (!isPositiveFinite(anchor.price)) {
       logInvalidBookRow();
     } else {
@@ -166,15 +171,19 @@ export function walkOrders(levels: OrderLevel[], requestedQty: number): WalkResu
 
 /**
  * What walking the book for `requestedQty` adds up to: walkOrders(levels, qty) total_value
- * and filled_qty with the phantom tail at the last level, computed with the same additions
+ * and filled_qty with the same shortfall pricing, computed with the same additions
  * in the same order (so the totals are identical), but without building the consumed-order
  * list. The ISK-budget search prices a row's capital with it several times per row.
  */
-export function walkCost(levels: OrderLevel[], requestedQty: number): { total: number; filled: number } {
+export function walkCost(
+  levels: OrderLevel[],
+  requestedQty: number,
+  shortfall: ShortfallPrice = "last"
+): { total: number; filled: number } {
   const qty = isPositiveFinite(requestedQty) ? requestedQty : 0;
   let remaining = qty;
   let total = 0;
-  let lastPrice = 0;
+  let tailPrice = 0;
   for (const level of levels) {
     if (remaining <= 0) break;
     if (!isPositiveFinite(level.price) || !isPositiveFinite(level.qty)) {
@@ -185,9 +194,9 @@ export function walkCost(levels: OrderLevel[], requestedQty: number): { total: n
     if (take <= 0) continue;
     total += take * level.price;
     remaining -= take;
-    lastPrice = level.price;
+    tailPrice = shortfall === "highest" ? Math.max(tailPrice, level.price) : level.price;
   }
-  // lastPrice stays 0 only when nothing filled, and then walkOrders adds no tail either.
-  if (remaining > 0 && lastPrice > 0) total += remaining * lastPrice;
+  // tailPrice stays 0 only when nothing filled, and then walkOrders adds no tail either.
+  if (remaining > 0 && tailPrice > 0) total += remaining * tailPrice;
   return { total, filled: qty - remaining };
 }
