@@ -243,7 +243,7 @@
   .data-row td[data-cell="flags"] { grid-area: flags; }
 
   /* the desktop expand chevron is keyed to the offer cell — meaningless in card form */
-  .data-row td:nth-child(2)::after {
+  tbody .data-row td:nth-child(2)::after {
     content: none;
   }
 
@@ -288,6 +288,20 @@
   .detail-grid section:last-child {
     border-bottom: 0;
     padding-bottom: 0;
+  }
+
+  .detail-grid:has(.build-price) section {
+    padding: 10px 12px;
+  }
+
+  .build-price input {
+    min-height: 40px;
+    font-size: 16px;
+  }
+
+  .build-price button {
+    min-height: 36px;
+    padding: 0 12px;
   }
 
   .flag-wrap {

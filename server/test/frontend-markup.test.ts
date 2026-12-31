@@ -737,7 +737,7 @@ test("quality filters no longer expose a level 5 agent checkbox", () => {
 
 test("leaderboard shows skeleton rows and reuses session-cached responses while fetching", () => {
   assert.match(appJs, /function renderLoadingRows/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v7:"/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v8:"/);
   assert.match(appJs, /const storage = window\.sessionStorage;/);
   assert.match(appJs, /await loadCachedThenNetwork\(\{\s*cache: rowCache,/);
   assert.match(appJs, /if \(cachedRows\) \{\s*showRows\(cachedRows\);\s*\} else \{\s*renderLoadingRows\(\);/);

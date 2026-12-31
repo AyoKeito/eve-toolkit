@@ -72,7 +72,8 @@ import { prepareCached } from "./prepare-cache.js";
 // having another warning alongside daily demand below 30,000 LP.
 // v22 includes every LP store by default, broadens item searches and revises demand flags,
 // copy-contract valuations and manufacturing mineral costs.
-const responsePayloadVersion = 22;
+// v23 carries the sell fee rate for the build drawer, including products with no ask.
+const responsePayloadVersion = 23;
 
 export interface ComputeDirtyMarker {
   seq: number;

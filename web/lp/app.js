@@ -87,7 +87,7 @@ const duplicateStoresTitle = duplicateStoresToggle?.title ?? "";
 // Every key under "eve-lp-offers:" that the current cache index does not list is deleted
 // at start-up, including the unbounded v4 entries older pages wrote.
 const rowsCacheOwnedPrefix = "eve-lp-offers:";
-const rowsCachePrefix = "eve-lp-offers:v7:";
+const rowsCachePrefix = "eve-lp-offers:v8:";
 // Measured n=100 bodies are 0.36M (default) to 0.81M (sortBy=isk) UTF-16 units, so this
 // keeps the last 2 to 5 filter states in well under half of Chrome's 5.24M-unit quota.
 const rowsCacheMaxEntries = 6;
@@ -111,6 +111,9 @@ let rowsRequestSeq = 0;
 // string, or null for "none open"); undefined until they click. Survives the second
 // render of a load that first drew cached rows.
 let userExpandedRowKey;
+// A price belongs to one offer on this page. Keep it through a fresh response
+// or a change of runs, outside the server rows, links and session cache.
+const buildPrices = new Map();
 
 initializeDiagnostics();
 
@@ -355,6 +358,7 @@ function normalizeLpPerHourInput() {
 }
 
 function resetFilters() {
+  buildPrices.clear();
   for (const id of controls) {
     const input = $(id);
     if (!input) continue;
@@ -818,6 +822,8 @@ function storeTitle(row) {
 
 function renderRows(rows) {
   const tbody = $("rows");
+  // A fresh response can replace the cached drawer halfway through typing.
+  const editingPrice = document.activeElement?.matches(".build-price input") ? document.activeElement : null;
   tbody.textContent = "";
   const template = $("rowTemplate");
 
@@ -870,7 +876,7 @@ function renderRows(rows) {
     let detailBuilt = false;
     const ensureDetail = () => {
       if (detailBuilt) return;
-      detailCell.append(detailBlock(row));
+      detailCell.append(detailBlock(row, buildPrices));
       detailBuilt = true;
     };
     const expanded = offerRowKey(row) === expandedKey;
@@ -895,6 +901,11 @@ function renderRows(rows) {
     });
     tbody.append(fragment);
   });
+  if (editingPrice) {
+    const replacement = $(editingPrice.id);
+    replacement?.focus({ preventScroll: true });
+    replacement?.setSelectionRange(editingPrice.selectionStart, editingPrice.selectionEnd, editingPrice.selectionDirection);
+  }
   scheduleTableChrome();
 }
 

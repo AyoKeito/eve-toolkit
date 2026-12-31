@@ -277,6 +277,12 @@ patient_effective = net_buy_order + (net_sell_order - relist_cost - net_buy_orde
         <section>
           <h2 id="bpc-manufacturing">BPC manufacturing</h2>
           <p class="about-lead">Search for a blueprint or its product to compare building the item with selling the copy. Manufacturer mode starts with build rows only.</p>
+          <p>Open a <strong>manufacture</strong> row and enter your expected <strong>Sell price (ISK/unit)</strong> under Products. Use the price of one finished item before fees, even when a run makes several. Clear the field or press <strong>Reset</strong> to return to market pricing.</p>
+          <details>
+            <summary>How your price changes the profit calculation</summary>
+            <p>The calculator multiplies your price by the full output quantity across all runs. It deducts the selected market fees, LP store ISK, required items, materials and job cost. You can enter a price even if nobody has a sell order. If a required item or material has no price, profit stays unknown.</p>
+            <p>The <strong>Your price</strong> column assumes you sell at that price. The fill estimate and Realistic discount apply only to the market quote. The Buy column, rankings, shared links and CSV export stay at market values. Each offer keeps its own price until you reset it, reset the filters or reload the page.</p>
+          </details>
           <details>
             <summary>Manufacture rows, sell rows and the BPC control</summary>
             <p>A <strong>manufacture</strong> row values the finished product after materials and the job fee. A <strong>sell</strong> row uses a fresh public-contract price per run of the copy. Market orders for the original can share the same type ID, so they provide neither a copy price nor a way to sell a copy instantly.</p>

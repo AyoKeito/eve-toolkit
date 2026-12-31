@@ -214,6 +214,43 @@ export function summarizeDetailDrawer(row) {
   };
 }
 
+// Accept pasted ISK amounts and decimal-comma keyboards. Check the entire
+// number before removing thousands separators so a typo cannot multiply a price.
+function unitPriceFromText(text) {
+  const raw = text.trim().replace(/[\u00a0\u202f]/g, " ");
+  if (/^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,3}(?: \d{3})+)(?:\.\d{1,2})?$/.test(raw)) {
+    return Number(raw.replace(/[, ]/g, ""));
+  }
+  if (/^(?:\d+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?: \d{3})+),\d{1,2}$/.test(raw)) {
+    return Number(raw.replace(/[. ]/g, "").replace(",", "."));
+  }
+  return null;
+}
+
+// A player's price is per finished unit. The product quantity and capital already
+// cover all runs. Only the Sell column of the open drawer uses these figures.
+export function manualBuildSale(row, summary, text) {
+  const quantity = summary.products.items[0]?.quantity;
+  const rate = summary.buildSaleFeeRate;
+  if (summary.products.total !== 1 || !Number.isSafeInteger(quantity) || quantity <= 0) return null;
+  if (!Number.isFinite(rate) || rate < 0 || rate >= 1) return null;
+  const unitPrice = unitPriceFromText(text);
+  if (!(unitPrice > 0 && unitPrice <= Number.MAX_SAFE_INTEGER)) return null;
+
+  const value = quantity * unitPrice;
+  const fees = value * rate;
+  const net = isNoValue(row.capital_required) ? null : value - fees - row.capital_required;
+  return {
+    product_value_patient: value,
+    sale_fees_patient: fees,
+    // The player's expected sale has no queue at the market ask to discount.
+    patient_adjustment: 0,
+    net_profit_patient: net,
+    isk_per_lp_patient: net !== null && row.lp_cost > 0 ? net / row.lp_cost : null,
+    roi_patient: net !== null && row.capital_required > 0 ? net / row.capital_required : null
+  };
+}
+
 // The sum behind a row's two ISK/LP figures, one column for each way to sell: at once into buy
 // orders (the table's Buy column) and as a sell order or contract (its Sell column). The costs
 // are the same in both. A cell is { value, unknown }:

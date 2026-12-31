@@ -1006,6 +1006,11 @@ export function summarizeOfferCalc(row: OfferCalc, basis: Basis = "patientSell",
   return {
     ...summary,
     detail_summary: {
+      // A missing ask makes the fee amount unknown, but the player can still price
+      // the build. Send the applicable rate even on a buy-order view of the drawer.
+      ...(row.sales_targets.length === 1 && row.sales_targets[0].is_bpc
+        ? { buildSaleFeeRate: row.contract_priced ? 0 : row.patient_fees.salesTaxRate + row.patient_fees.brokerFeeRate }
+        : {}),
       store: {
         corpName: row.corp_name,
         station: row.corp_station ?? "Unknown station",

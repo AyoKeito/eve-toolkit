@@ -788,6 +788,77 @@ const surgicalProbeRealistic = {
   isk_per_lp_patient: 31_888.35139281902
 };
 
+test("a build price is per finished unit and changes only the drawer's sell calculation", async () => {
+  // Three blueprint runs produce 30 units. The original listing includes a
+  // wait adjustment that does not describe the price the player expects.
+  const row = Object.freeze({
+    ...odysseusBuild, runs: 3, lp_cost: 1000, capital_required: 20_000,
+    isk_cost: 1_000, input_cost: 2_000, build_cost: 16_000, job_cost: 1_000,
+    product_value_patient: 60_000, sale_fees_patient: 6_300, patient_adjustment: 3_000,
+    net_profit_patient: 30_700, isk_per_lp_patient: 30.7,
+    sales_targets: [{ name: "Built product", quantity: 30 }]
+  });
+  const summary = { ...summarizeDetailDrawer(row)!, buildSaleFeeRate: 0.105 };
+  const sale = uiModel.manualBuildSale(row, summary, "1,000");
+  assert.deepEqual(sale, {
+    product_value_patient: 30_000, sale_fees_patient: 3_150, patient_adjustment: 0,
+    net_profit_patient: 6_850, isk_per_lp_patient: 6.85, roi_patient: 0.3425
+  });
+  const drawer = await importWebModule("web/lp/detail-drawer.js");
+  const profit = drawer.profitSectionHtml as (row: unknown, summary: unknown, sale?: unknown) => string;
+  const market = profit(row, summary);
+  const custom = loadHtml(profit(row, summary, sale));
+  assert.equal(custom(".profit-head span").last().text(), "Your price");
+  assert.equal(custom(".profit-wait").length, 0);
+  assert.match(custom(".profit-net .gain").last().text(), /^6[.,]85K$/);
+  assert.match(custom(".profit-ratio span").last().text(), /^6[.,]85$/);
+  const original = loadHtml(market);
+  for (const line of ["sale", "fees", "store", "required", "materials", "job", "net", "ratio"]) {
+    const buy = `.profit-${line} [role=cell]`;
+    assert.equal(custom(buy).first().text(), original(buy).first().text(), line);
+  }
+  assert.equal(profit(row, summary, uiModel.manualBuildSale(row, summary, "")), market);
+  const loss = uiModel.manualBuildSale(row, { ...summary, buildSaleFeeRate: 0 }, "500");
+  assert.equal(loss?.sale_fees_patient, 0);
+  assert.equal(loss?.net_profit_patient, -5000);
+  assert.equal(loss?.isk_per_lp_patient, -5);
+  assert.equal(loss?.roi_patient, -0.25);
+  assert.equal(loadHtml(profit(row, summary, loss))(".loss").length, 2);
+});
+
+test("manual build prices work without a market ask and never make missing costs free", () => {
+  const row = {
+    ...odysseusBuild, lp_cost: 100, capital_required: 4_000, product_value_patient: null,
+    sale_fees_patient: null, net_profit_patient: null, isk_per_lp_patient: null,
+    sales_targets: [{ name: "Built product", quantity: 5, walk: { ask: null } }]
+  };
+  const summary = { ...summarizeDetailDrawer(row)!, buildSaleFeeRate: 0.05 };
+  assert.equal(uiModel.manualBuildSale(row, summary, "1000")?.net_profit_patient, 750);
+  const unknown = uiModel.manualBuildSale({ ...row, build_cost: null, capital_required: null }, summary, "1000");
+  assert.equal(unknown?.sale_fees_patient, 250);
+  assert.equal(unknown?.net_profit_patient, null);
+  assert.equal(unknown?.isk_per_lp_patient, null);
+  assert.equal(unknown?.roi_patient, null);
+  const noCost = uiModel.manualBuildSale({ ...row, lp_cost: 0, capital_required: 0 }, summary, "1000");
+  assert.equal(noCost?.net_profit_patient, 4750);
+  assert.equal(noCost?.roi_patient, null);
+  assert.equal(noCost?.isk_per_lp_patient, null);
+  assert.equal(uiModel.manualBuildSale(row, summarizeDetailDrawer(row)!, "1000"), null, "no build fee rate");
+  assert.equal(uiModel.manualBuildSale(row, { ...summary, products: { ...summary.products, total: 2 } }, "1000"), null);
+});
+
+test("manual build prices parse grouped and fractional ISK without accepting partial numbers", () => {
+  const row = { ...odysseusBuild, capital_required: 500, sales_targets: [{ quantity: 1 }] };
+  const summary = { ...summarizeDetailDrawer(row)!, buildSaleFeeRate: 0 };
+  for (const text of ["1234.50", "1,234.5", " 1 234.50 ", "1\u202f234,50", "1.234,50", "1234,50"]) {
+    assert.equal(uiModel.manualBuildSale(row, summary, text)?.product_value_patient, 1234.5, text);
+  }
+  assert.equal(uiModel.manualBuildSale(row, summary, "0.01")?.product_value_patient, 0.01);
+  for (const text of ["", "  ", "-1", "0", "0.00", "Infinity", "1e12", "1.2345", "1234.56a", "2,34,500", "1 2", "99".repeat(12)]) {
+    assert.equal(uiModel.manualBuildSale(row, summary, text), null, text);
+  }
+});
+
 test("the profit lines of a row add up to its net profit, on both ways to sell", () => {
   const { profitLedger } = uiModel;
   const keysOf = (row: OfferRow) => profitLedger(row)?.lines.map((line) => line.key);
@@ -943,7 +1014,7 @@ test("a drawer is made of the blocks that have something in them, and they share
   assert.equal(drawerColumns(["store", "products"]), "minmax(0, 1.2fr) minmax(0, 0.95fr)");
   assert.equal(
     drawerColumns(["store", "products", "orders", "required", "build", "profit"]),
-    "minmax(0, 1.2fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 1.6fr) minmax(0, 1.2fr)"
+    "minmax(0, 1.2fr) minmax(205px, 0.95fr) minmax(0, 0.95fr) minmax(0, 0.95fr) minmax(0, 1.6fr) minmax(288px, 1.2fr)"
   );
 });
 
@@ -1985,7 +2056,7 @@ test("rendering rows builds only the open row's drawer; the rest are built when 
   assert.ok(renderRows, "renderRows not found");
   // detailBlock runs only inside ensureDetail, which runs for the expanded row and on click.
   assert.equal(renderRows.match(/detailBlock\(/g)?.length, 1);
-  assert.match(renderRows, /const ensureDetail = \(\) => \{\s*if \(detailBuilt\) return;\s*detailCell\.append\(detailBlock\(row\)\);/);
+  assert.match(renderRows, /const ensureDetail = \(\) => \{\s*if \(detailBuilt\) return;\s*detailCell\.append\(detailBlock\(row, buildPrices\)\);/);
   assert.match(renderRows, /if \(expanded\) ensureDetail\(\);/);
   assert.match(renderRows, /if \(isExpanding\) \{\s*ensureDetail\(\);/);
   // The expanded row comes from initiallyExpandedKey (tested below) and the user's clicks.
@@ -2464,7 +2535,7 @@ function offersBody(rowCount: number): string {
   return JSON.stringify({ rows: Array.from({ length: rowCount }, (_, index) => ({ ...antipharmakonToxot, rank: index + 1 })) });
 }
 
-const cachePrefix = "eve-lp-offers:v7:";
+const cachePrefix = "eve-lp-offers:v8:";
 
 test("row cache keeps at most maxEntries bodies and evicts the least recently used first", () => {
   const storage = new QuotaStorage(10_000_000);
@@ -2522,6 +2593,7 @@ test("row cache deletes bodies written by older page versions and never serves u
   const storage = new QuotaStorage(10_000_000);
   storage.setItem("eve-lp-offers:v4-basis:n=100", JSON.stringify({ rows: [antipharmakonToxot], cachedAt: 1 }));
   storage.setItem("eve-lp-offers:v5:n=100", offersBody(1));
+  storage.setItem("eve-lp-offers:v7:n=100", offersBody(1));
   storage.setItem(`${cachePrefix}n=100`, offersBody(1));
   storage.setItem("filtersCollapsed", "true");
   const cache = createRowCache(storage, { prefix: cachePrefix, ownedPrefix: "eve-lp-offers:", maxEntries: 6, maxSize: 2_000_000 });
@@ -2533,7 +2605,7 @@ test("the page uses the bounded row cache with the measured budget and caches re
   const appJs = fs.readFileSync(path.resolve("web/lp/app.js"), "utf8");
   assert.match(appJs, /import \{ createRowCache, loadCachedThenNetwork \} from "\.\/row-cache\.js";/);
   assert.match(appJs, /const rowsCacheOwnedPrefix = "eve-lp-offers:";/);
-  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v7:";/);
+  assert.match(appJs, /const rowsCachePrefix = "eve-lp-offers:v8:";/);
   assert.match(appJs, /const rowsCacheMaxEntries = 6;/);
   assert.match(appJs, /const rowsCacheMaxSize = 2_000_000;/);
   assert.doesNotMatch(appJs, /sessionStorage\.setItem/);

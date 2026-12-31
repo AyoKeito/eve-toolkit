@@ -366,6 +366,7 @@ test("the sale value less the fees, the listing's wait and every cost is the row
   const base = calculateOffer(db, offerId, allRows);
   assert.ok(base);
   assertProfitLinesAddUp(base, "default");
+  assert.equal(summarizeOfferCalc(base).detail_summary.buildSaleFeeRate, undefined);
   assert.ok(base.net_profit_instant !== null && base.net_profit_patient !== null);
   // Sales tax on the buy-order sale; sales tax and broker fee on the listing.
   assert.ok(base.sale_fees_instant > 0 && base.sale_fees_instant < 55_000_000 * 0.1);
@@ -421,7 +422,20 @@ test("the sale value less the fees, the listing's wait and every cost is the row
       assert.ok(built);
       assert.ok(built.job_cost > 0 && (built.build_cost ?? 0) > 0);
       assertProfitLinesAddUp(built, `manufacture at ${facility} with ${JSON.stringify(extra)}`);
+      assert.equal(summarizeOfferCalc(built).detail_summary.buildSaleFeeRate, extra.noMarketFees ? 0 : 0.105);
     }
+  }
+  // Without a listing the fee amount is unknown, but a custom price can still
+  // be charged at this pilot's rate, on either basis.
+  buildDb.exec(`
+    DELETE FROM prices_book WHERE type_id=17634 AND side='sell';
+    UPDATE prices SET sell_min=NULL, sell_order_count=0 WHERE type_id=17634;
+  `);
+  const missingAsk = calculateOffer(buildDb, buildOffer, { ...allRows, acc: 4, bro: 3 });
+  assert.ok(missingAsk);
+  assert.equal(missingAsk.sale_fees_patient, null);
+  for (const basis of ["instantSell", "patientSell"] as const) {
+    assert.equal(summarizeOfferCalc(missingAsk, basis).detail_summary.buildSaleFeeRate, missingAsk.fees.salesTaxRate + missingAsk.fees.brokerFeeRate);
   }
   buildDb.close();
 
@@ -433,6 +447,7 @@ test("the sale value less the fees, the listing's wait and every cost is the row
   assert.ok(sell);
   assert.equal(sell.contract_priced, true);
   assertProfitLinesAddUp(sell, "contract-priced (sell)");
+  assert.equal(summarizeOfferCalc(sell).detail_summary.buildSaleFeeRate, undefined);
   assert.equal(sell.sale_fees_patient, 0);
   assert.equal(sell.net_profit_patient, 18_000_000 - (sell.input_cost ?? NaN));
   contractDb.close();

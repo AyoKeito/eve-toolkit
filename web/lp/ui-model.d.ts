@@ -153,6 +153,7 @@ export interface FetcherFreshnessClassification {
 }
 
 export interface DetailDrawerSummary {
+  buildSaleFeeRate?: number;
   store: {
     corpName: string;
     station: string;
@@ -338,6 +339,10 @@ export interface ProfitLedger {
   lpCost: number | null;
   lines: LedgerLine[];
 }
+export type ManualBuildSale = Required<Pick<OfferRow,
+  "product_value_patient" | "sale_fees_patient" | "patient_adjustment" | "net_profit_patient" | "isk_per_lp_patient" | "roi_patient"
+>>;
+export function manualBuildSale(row: OfferRow, summary: DetailDrawerSummary, text: string): ManualBuildSale | null;
 export function profitLedger(row: OfferRow | null | undefined, summary?: DetailDrawerSummary | null): ProfitLedger | null;
 export function multibuyText(group: DetailLineGroup | null | undefined): string | null;
 export function resolveCorpOption(options: CorpOption[] | null | undefined, value: string | null | undefined): CorpOption | null;

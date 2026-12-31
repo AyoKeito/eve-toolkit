@@ -253,6 +253,9 @@ export interface SummaryGroup {
 }
 
 export interface OfferDetailSummary {
+  /** Sell-order tax plus broker fee on a single finished product, even if it has no
+   * current ask. Zero for a contract sale. Only builds have a manual price field. */
+  buildSaleFeeRate?: number;
   store: {
     corpName: string;
     station: string;

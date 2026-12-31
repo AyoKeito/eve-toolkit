@@ -332,7 +332,8 @@ test("materializeCanonicalResponses writes default JSON, CSV, and corps blobs", 
   db.close();
 });
 
-test("materializeCanonicalResponses bakes the manufacturer-mode preset, blueprints only", () => {
+test("the manufacturer preset includes build fees and rejects v22 bodies and ETags without them", async () => {
+  clearResponseCaches();
   const db = new Database(":memory:");
   migrate(db);
   const generation = bumpComputeGeneration(db);
@@ -384,9 +385,7 @@ test("materializeCanonicalResponses bakes the manufacturer-mode preset, blueprin
   assert.ok(keys.includes("/api/offers/top bpc=manufacture&facility=null-t2&n=500&noMarketFees=true"));
 
   const body = db.prepare("SELECT body FROM response_cache WHERE cache_key=?").pluck().get(manufacturerKey) as Buffer;
-  const payload = JSON.parse(body.toString("utf8")) as {
-    rows: Array<{ offer_name: string; isk_per_lp: number; isk_per_hour: number | null; contract_priced: boolean }>;
-  };
+  const payload = JSON.parse(body.toString("utf8")) as { rows: OfferSummary[] };
   // Blueprints only AND not suspicious: only the clean built blueprint survives — the
   // plain direct item (not buildable) and the spiky build row (suspicious) are both gone.
   assert.equal(payload.rows.length, 1);
@@ -396,9 +395,32 @@ test("materializeCanonicalResponses bakes the manufacturer-mode preset, blueprin
   // ISK/hr column is populated rather than null for this non-contract row.
   assert.equal(payload.rows[0].contract_priced, false);
   assert.ok((payload.rows[0].isk_per_hour ?? 0) > 0, "manufacturer row served a null/zero isk_per_hour");
-  assert.equal(payload.rows[0].isk_per_hour, payload.rows[0].isk_per_lp * 30000);
+  assert.equal(payload.rows[0].isk_per_hour, payload.rows[0].isk_per_lp! * 30000);
+  assert.equal(payload.rows[0].detail_summary.buildSaleFeeRate, 0);
 
-  db.close();
+  // The old preset had a fee amount but no rate. Revalidate both the server's
+  // saved body and a browser holding the old list while the generation is unchanged.
+  delete payload.rows[0].detail_summary.buildSaleFeeRate;
+  db.prepare("UPDATE response_cache SET etag=?, body=?, body_brotli=NULL WHERE cache_key=?").run(
+    `W/"gen-${generation}-v22"`, Buffer.from(JSON.stringify(payload)), manufacturerKey
+  );
+  assert.equal(readMaterializedResponse(db, manufacturerKey), null);
+  const app = Fastify();
+  try {
+    await registerOfferRoutes(app, db, createLiveComputeBudget());
+    const url = "/api/offers/top?bpc=manufacture&facility=null-t2&noMarketFees=true";
+    const etag = responseEtag(generation, offerListEtagInput(manufacturerKey, {}));
+    const response = await app.inject({ url, headers: { "if-none-match": etag.replace(/-v\d+-/, "-v22-") } });
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers.etag, etag);
+    assert.equal(response.json().rows[0].detail_summary.buildSaleFeeRate, 0);
+    const skilled = await app.inject("/api/offers/top?bpc=manufacture&basis=instantSell&acc=5&bro=5");
+    assert.ok(Math.abs(skilled.json().rows[0].detail_summary.buildSaleFeeRate - 0.04875) < 1e-12);
+  } finally {
+    await app.close();
+    db.close();
+    clearResponseCaches();
+  }
 });
 
 test("materializeCanonicalResponses logs build, compression, and database timings", () => {
@@ -1348,7 +1370,7 @@ test("one LP/day warning stays visible in lists, details and CSV, and previous b
   }
 
   const generation = currentComputeGeneration(db);
-  assert.match(computeGenerationEtag(generation), /-v22"$/);
+  assert.doesNotMatch(computeGenerationEtag(generation), /-v21"$/);
   const stale = JSON.parse(stored.body.toString("utf8")) as { rows: OfferSummary[] };
   stale.rows[0].flags = [];
   db.prepare("UPDATE response_cache SET etag=?, body=?, body_brotli=NULL WHERE cache_key=?").run(
@@ -1358,7 +1380,7 @@ test("one LP/day warning stays visible in lists, details and CSV, and previous b
   const app = Fastify();
   await registerOfferRoutes(app, db, createLiveComputeBudget());
   const etag = responseEtag(generation, offerListEtagInput(key, {}));
-  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": etag.replace("-v22-", "-v21-") } });
+  const response = await app.inject({ url: "/api/offers/top", headers: { "if-none-match": etag.replace(/-v\d+-/, "-v21-") } });
   assert.equal(response.statusCode, 200);
   assert.equal(response.headers.etag, etag);
   assert.deepEqual(warnings(response.json().rows), expected);

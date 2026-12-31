@@ -109,9 +109,9 @@ test("about page: every section but the list of limitations opens with a summary
 
 test("about page: a link never lands inside a closed detail block", () => {
   const blocks = about(".about-content details");
-  assert.equal(blocks.length, 35);
+  assert.equal(blocks.length, 36);
   // The contents list is a detail block too (closed on a narrow screen) and holds no id either.
-  assert.equal(about("details").length, 36);
+  assert.equal(about("details").length, 37);
   assert.equal(about("details [id]").length, 0);
   // Detail blocks start closed, each names its content in a summary, and none holds an element
   // with an id, so no #fragment can point into one.

@@ -1,6 +1,6 @@
 import { escapeHtml } from "./diagnostics.js";
-import { accessTierLabel, isNoValue, multibuyText, profitLedger, summarizeDetailDrawer } from "./ui-model.js";
-import { compact, isk, iskPerLp, numericFormat, ratio, ratioFormat } from "./format.js";
+import { accessTierLabel, isNoValue, manualBuildSale, multibuyText, profitLedger, summarizeDetailDrawer } from "./ui-model.js";
+import { compact, isk, iskPerLp, numericFormat, pctFormat, ratio, ratioFormat } from "./format.js";
 import { iconChip } from "./flags.js";
 
 // The expandable per-offer detail drawer: LP store facts, product/source/required/build
@@ -223,10 +223,13 @@ const ledgerTitles = {
 
 // The profit block: the sum behind the row's Buy and Sell ISK/LP, one column each. Null for a
 // row without the fee amounts (profitLedger), which then has no such block.
-export function profitSectionHtml(row, summary) {
-  const ledger = profitLedger(row, summary);
+export function profitSectionHtml(row, summary, sale = null) {
+  const ledger = profitLedger(sale ? { ...row, ...sale } : row, summary);
   if (!ledger) return null;
   const lpLabel = ledger.lpCost === null ? "" : `${isk(ledger.lpCost)} LP`;
+  const sellTitle = sale
+    ? "Your price per finished unit, with the selected fees and no discount for waiting or relisting."
+    : "Listed as a sell order at the cheapest ask, or sold by contract: the table's Sell column.";
   const cellHtml = (line, cell) => {
     const text = cell.unknown ? costTotal(null, true) : cell.value === null ? "-" : line.key === "ratio" ? iskPerLp(cell.value) : compact(cell.value);
     // A loss is red on both result lines; a gain is green on the net and the accent on the ratio.
@@ -235,14 +238,16 @@ export function profitSectionHtml(row, summary) {
   };
   const lines = ledger.lines
     .map((line) => {
-      const title = line.key === "ratio" ? (ledger.lpCost > 0 ? `Net profit divided by the ${lpLabel} the offer costs.` : "Net profit for each LP the offer costs. This offer costs no LP.") : ledgerTitles[line.key];
+      let title = ledgerTitles[line.key];
+      if (line.key === "sale" && sale) title = "Sale into buy orders compared with your price times the number of finished units.";
+      if (line.key === "ratio") title = ledger.lpCost > 0 ? `Net profit divided by the ${lpLabel} the offer costs.` : "Net profit for each LP the offer costs. This offer costs no LP.";
       return `<div role="row" class="profit-${line.key}"><span role="rowheader" title="${escapeHtml(title)}">${line.label}</span>${cellHtml(line, line.instant)}${cellHtml(line, line.patient)}</div>`;
     })
     .join("");
   return `
     ${detailSectionTitle("Profit", lpLabel)}
     <div class="profit-table" role="table" aria-label="Profit by way of selling">
-      <div role="row" class="profit-head"><span role="columnheader">Line</span><span role="columnheader" title="Sold at once into buy orders: the table's Buy column.">Buy</span><span role="columnheader" title="Listed as a sell order at the cheapest ask, or sold by contract: the table's Sell column.">Sell</span></div>
+      <div role="row" class="profit-head"><span role="columnheader">Line</span><span role="columnheader" title="Sold at once into buy orders: the table's Buy column.">Buy</span><span role="columnheader" title="${sellTitle}">${sale ? "Your price" : "Sell"}</span></div>
       ${lines}
     </div>
   `;
@@ -264,7 +269,9 @@ export function drawerBlockKeys(summary, row) {
 const blockWidths = { store: 1.2, products: 0.95, orders: 0.95, required: 0.95, build: 1.6, profit: 1.2 };
 
 export function drawerColumns(keys) {
-  return keys.map((key) => `minmax(0, ${blockWidths[key]}fr)`).join(" ");
+  // Leave space for a full price and for the two ISK/LP figures beside their labels.
+  const minimum = keys.includes("build") ? { products: "205px", profit: "288px" } : {};
+  return keys.map((key) => `minmax(${minimum[key] ?? 0}, ${blockWidths[key]}fr)`).join(" ");
 }
 
 // A button that copies a group's lines for the in-game Multibuy window (multibuyText). Null
@@ -306,7 +313,8 @@ function section(html) {
 }
 
 function productsSection(summary, row) {
-  const products = section(detailSectionTitle("Products", `${numericFormat.format(summary.products.total)} total`));
+  const label = Number.isFinite(summary.buildSaleFeeRate) ? "Market" : `${numericFormat.format(summary.products.total)} total`;
+  const products = section(detailSectionTitle("Products", label));
   products.append(renderDetailList(summary.products, productLineHtml, { unpricedChip: unpricedListingChip }));
   const fillEstimate = document.createElement("p");
   fillEstimate.className = "fill-estimate";
@@ -345,16 +353,84 @@ function buildSection(materials) {
   return build;
 }
 
-function detailSummaryBlock(summary, row) {
+// On a phone the full profit table can be several screens below the field.
+function buildSaleResultHtml(sale, adjusted) {
+  const net = sale.net_profit_patient;
+  const perLp = sale.isk_per_lp_patient;
+  const roi = sale.roi_patient;
+  const money = (value, tone = "") => {
+    const title = value === null ? "" : ` title="${ratio(value)} ISK"`;
+    return `<b class="${tone}"${title}>${costTotal(value, value === null)}</b>`;
+  };
+  return `
+    <span>Sale value ${money(sale.product_value_patient)}</span>
+    <span>Net profit ${money(net, net === null ? "" : net < 0 ? "loss" : "gain")}</span>
+    ${perLp === null ? "" : `<span>ISK per LP <b>${iskPerLp(perLp)}</b></span>`}
+    ${roi === null ? "" : `<span>ROI <b>${pctFormat.format(roi)}</b></span>`}
+    ${adjusted ? "Your price skips the wait and relist discount." : ""}
+  `;
+}
+
+// Keep the original quote, orders and fill estimate visible for comparison.
+function addBuildPrice(products, profit, row, summary, prices) {
+  const product = summary.products.items[0];
+  if (!Number.isFinite(summary.buildSaleFeeRate) || !(product?.quantity > 0)) return;
+  const editor = document.createElement("div");
+  editor.className = "build-price";
+  const id = `build-price-${Number(row.offer_id)}`;
+  editor.innerHTML = `
+    <label for="${id}">Sell price (ISK/unit)</label>
+    <input id="${id}" type="text" inputmode="decimal" autocomplete="off" maxlength="32" aria-describedby="${id}-result" />
+    <button type="button" title="Reset to market price" aria-label="Reset to market price">Reset</button>
+    <div id="${id}-result" role="status" aria-atomic="true"></div>
+  `;
+  const input = editor.querySelector("input");
+  const reset = editor.querySelector("button");
+  const result = editor.querySelector('[role="status"]');
+  const noAsk = isNoValue(row.product_value_patient);
+  input.placeholder = noAsk ? "Enter a price" : ratio(row.product_value_patient / product.quantity);
+  input.value = prices.get(row.offer_id) ?? "";
+  const hint = noAsk ? "Enter the price before fees." : "Enter a price before fees or leave blank to use the market price.";
+  const update = () => {
+    const text = input.value.trim();
+    const sale = manualBuildSale(row, summary, text);
+    // Keep drafts (including an unfinished decimal) through a cached-row refresh.
+    if (text) prices.set(row.offer_id, input.value);
+    else prices.delete(row.offer_id);
+    reset.disabled = !input.value;
+    input.setAttribute("aria-invalid", String(Boolean(text && !sale)));
+    if (sale) result.innerHTML = buildSaleResultHtml(sale, row.patient_adjustment);
+    else result.textContent = text ? "Enter a positive price like 1,250.50." : hint;
+    profit.innerHTML = profitSectionHtml(row, summary, sale);
+  };
+  input.addEventListener("input", update);
+  reset.addEventListener("click", () => {
+    input.value = "";
+    update();
+    input.focus();
+  });
+  if (input.value) update();
+  else {
+    reset.disabled = true;
+    result.textContent = hint;
+  }
+  products.append(editor);
+}
+
+function detailSummaryBlock(summary, row, prices) {
   const detail = document.createElement("div");
   detail.className = "detail-grid";
+  const products = productsSection(summary, row);
+  const profitHtml = profitSectionHtml(row, summary);
+  const profit = profitHtml ? section(profitHtml) : null;
+  if (profit) addBuildPrice(products, profit, row, summary, prices);
   const build = {
     store: () => section(storeSectionHtml(summary, row)),
-    products: () => productsSection(summary, row),
+    products: () => products,
     orders: () => ordersSection(summary.sourceOrders),
     required: () => requiredSection(summary.requiredItems),
     build: () => buildSection(summary.buildMaterials),
-    profit: () => section(profitSectionHtml(row, summary))
+    profit: () => profit
   };
   const keys = drawerBlockKeys(summary, row);
   // The columns of this drawer, over the five of the stylesheet's default.
@@ -363,6 +439,6 @@ function detailSummaryBlock(summary, row) {
   return detail;
 }
 
-export function detailBlock(row) {
-  return detailSummaryBlock(summarizeDetailDrawer(row), row);
+export function detailBlock(row, prices = new Map()) {
+  return detailSummaryBlock(summarizeDetailDrawer(row), row, prices);
 }

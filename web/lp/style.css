@@ -2250,6 +2250,119 @@ li {
   font-variant-numeric: tabular-nums;
 }
 
+.build-price {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 8px;
+  align-items: center;
+  margin-top: 12px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.build-price label {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.build-price button {
+  grid-area: 1 / 2;
+  min-height: 26px;
+  padding: 0 7px;
+  color: var(--accent);
+}
+
+.build-price button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
+.build-price input,
+.build-price [role="status"] {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.build-price input {
+  font-size: 14px;
+}
+
+.build-price input::placeholder,
+.build-price [role="status"] {
+  color: var(--muted);
+}
+
+.build-price input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.build-price input[aria-invalid="true"] ~ [role="status"] {
+  color: var(--warning);
+}
+
+.build-price [role="status"] span {
+  display: flex;
+  justify-content: space-between;
+  gap: 2px 6px;
+  flex-wrap: wrap;
+  margin-top: 3px;
+}
+
+.build-price b {
+  color: var(--text);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.build-price .gain {
+  color: var(--profit);
+}
+
+.build-price .loss {
+  color: var(--danger);
+}
+
+/* The leaderboard scrolls sideways. Keep the editor and its result together
+   within the visible width, even when only a few columns are switched on. */
+.detail-grid:has(.build-price) .profit-table {
+  grid-template-columns: minmax(60px, 1fr) max-content max-content;
+  overflow-x: auto;
+}
+
+.detail-grid:has(.build-price) .profit-table [role="row"] {
+  column-gap: 8px;
+}
+
+@media (min-width: 701px) {
+  .table-wrap {
+    container: offers / inline-size;
+  }
+
+  .detail-row .detail:has(.build-price) {
+    position: sticky;
+    left: 0;
+    width: min(100%, 100cqw);
+  }
+
+  .detail-grid:has(.build-price) section {
+    padding-inline: 11px;
+  }
+
+  @container offers (width < 1250px) {
+    .detail-row .detail-grid:has(.build-price) {
+      display: flex;
+      flex-wrap: wrap;
+    }
+
+    .detail-grid:has(.build-price) section {
+      flex: 1 1 315px;
+      border-bottom: 1px solid var(--line);
+    }
+  }
+}
+
 .chip {
   display: inline-flex;
   align-items: center;

@@ -550,6 +550,14 @@ with at least one term defaults to `bpc=all` and `hideSuspicious=false`. Manufac
 defaults to `bpc=manufacture` even during a search. Explicit BPC and warning selections
 override these defaults. The page restores the previous filters when leaving each view.
 
+Open a manufacture row and enter a **Sell price (ISK/unit)** under **Products** to
+calculate profit at your expected price per finished unit before fees. The drawer
+uses the full output across all runs and the selected sale fees, even without a
+market ask. The market quote's fill time and relist discount do not apply to a
+manual price. Clear the field or click **Reset** to restore the market calculation.
+Prices stay in memory per offer until reset or reload. They never enter requests,
+leaderboard rankings, shared links or CSV exports.
+
 A direct sale of a blueprint copy requires a fresh `is_bpc=1` contract quote per run.
 Originals can share the same type ID. Their bids, asks and trading history provide no price
 or volume estimate for the copy. Build minerals (SDE group 18) use saved Jita 4-4 asks
